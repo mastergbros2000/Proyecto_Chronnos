@@ -27,7 +27,14 @@ from control_sistema import (
     subir_volumen,
     bajar_volumen,
     silenciar_audio,
-    pausar_multimedia
+    pausar_multimedia,
+    listar_ventanas_activas,
+    listar_ventanas_abiertas,
+    obtener_ventana_activa,
+    cerrar_ventana_especifica,
+    cerrar_grupo_ventanas,
+    resolver_confirmacion_cierre,
+    obtener_especificaciones_hardware
 )
 from navegador_web import (
     buscar_y_reproducir_youtube, 
@@ -49,12 +56,23 @@ from gestor_archivos import (
 )
 from agenda_y_tiempo import (
     obtener_fecha_y_hora_actual,
+    obtener_ubicacion_actual,
     consultar_clima,
     establecer_temporizador,
     agendar_evento,
     consultar_agenda
 )
 from vision import capturar_imagen, capturar_pantalla, cargar_imagen_segura, inspeccionar_imagen_local
+# Fase 4 (Parte 1): Memoria a Corto Plazo Volátil en RAM
+from memoria import (
+    memoria_activa,
+    agregar_turno_usuario,
+    agregar_turno_asistente,
+    agregar_resultado_herramienta,
+    obtener_historial_formateado,
+    limpiar_buffer,
+    obtener_resumen_sesion
+)
 
 load_dotenv() 
 
@@ -88,7 +106,41 @@ PROMPT_SISTEMA_BASE = (
     "1. Usa las herramientas especializadas cuando la tarea lo amerite.\n"
     "2. Responde en español de forma directa, concisa y profesional.\n"
 )
-historial_conversacion = []
+# Fase 4 (Parte 1): Buffer de memoria a corto plazo en RAM
+historial_conversacion = memoria_activa
+
+# Fase 4 (Parte 3): Módulo RAG de Memoria Cognitiva
+from rag_memoria import (
+    formatear_memoria_para_prompt,
+    registrar_uso_herramienta,
+    notificar_actividad,
+    inicializar_rag
+)
+
+def _obtener_resumen_ventanas() -> str:
+    """Genera un listado resumido de ventanas activas para inyección de contexto situacional."""
+    try:
+        ventanas = listar_ventanas_activas()
+        if not ventanas:
+            return "Ninguna ventana de aplicación visible en primer plano."
+        resumen = [f"'{v['titulo']}' (proceso: {v['proceso']})" for v in ventanas[:12]]
+        return ", ".join(resumen)
+    except Exception:
+        return "Información de ventanas no disponible."
+
+def _armar_prompt_sistema_actualizado() -> str:
+    """Construye el prompt de sistema inyectando dinámicamente la conciencia situacional del escritorio."""
+    ventanas_str = _obtener_resumen_ventanas()
+    return (
+        f"{PROMPT_SISTEMA_BASE}\n"
+        f"[Conciencia Situacional del Entorno Windows]\n"
+        f"Ventanas actualmente abiertas en el escritorio: {ventanas_str}.\n"
+        f"- Para listar ventanas abiertas en detalle, invoca 'listar_ventanas_activas'.\n"
+        f"- Para cerrar cualquier ventana específica o grupo de ventanas, invoca 'cerrar_ventana_especifica' o 'cerrar_grupo_ventanas'.\n"
+        f"- Ante un retorno de 'REQUIERE_CONFIRMACION_GUARDADO', pregunta al usuario si desea Guardar, No guardar / Descartar o Cancelar.\n"
+        f"- Cuando el usuario responda a esa pregunta con 'guardar', 'descartar', 'no guardar' o 'cancelar', invoca 'resolver_confirmacion_cierre'.\n"
+        f"- Para consultar especificaciones detalladas de hardware (CPU, GPU, RAM, placa), invoca 'obtener_especificaciones_hardware'.\n"
+    )
 
 class RespuestaFalsa:
     def __init__(self, mensaje):
@@ -96,12 +148,19 @@ class RespuestaFalsa:
         self.function_calls = None
 
 def _convertir_herramientas_a_json():
-    """Registra todas las herramientas de la Fase 3 en formato compatible con OpenAI."""
+    """Registra todas las herramientas en formato compatible con OpenAI."""
     return [
         {"type": "function", "function": {"name": "abrir_aplicacion", "description": "Abre programas locales de Windows (Bloc de notas, Calculadora, Paint, Terminal).", "parameters": {"type": "object", "properties": {"aplicacion": {"type": "string"}}, "required": ["aplicacion"]}}},
         {"type": "function", "function": {"name": "escribir_texto", "description": "Escribe texto en la aplicacion activa.", "parameters": {"type": "object", "properties": {"texto": {"type": "string"}}, "required": ["texto"]}}},
         {"type": "function", "function": {"name": "presionar_tecla", "description": "Presiona una tecla especial.", "parameters": {"type": "object", "properties": {"tecla": {"type": "string"}}, "required": ["tecla"]}}},
-        {"type": "function", "function": {"name": "cerrar_ventana", "description": "Cierra la aplicacion activa.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "cerrar_ventana", "description": "Cierra la aplicación activa o una ventana específica por nombre.", "parameters": {"type": "object", "properties": {"nombre_ventana": {"type": "string", "description": "Nombre o patrón opcional de la ventana a cerrar."}}}}},
+        {"type": "function", "function": {"name": "listar_ventanas_activas", "description": "Lista todas las ventanas visibles actualmente abiertas en el escritorio de Windows.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "listar_ventanas_abiertas", "description": "Detecta en tiempo real todas las ventanas y programas abiertos en Windows.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "obtener_ventana_activa", "description": "Obtiene los datos de la ventana que actualmente tiene el foco en primer plano.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "cerrar_ventana_especifica", "description": "Cierra una ventana específica identificada por coincidencia de nombre en su título o proceso.", "parameters": {"type": "object", "properties": {"nombre_o_patron": {"type": "string", "description": "Texto presente en el título o proceso de la ventana a cerrar."}}, "required": ["nombre_o_patron"]}}},
+        {"type": "function", "function": {"name": "cerrar_grupo_ventanas", "description": "Cierra múltiples ventanas que coincidan con un patrón o tipo común.", "parameters": {"type": "object", "properties": {"nombre_o_patron": {"type": "string", "description": "Patrón o nombre del grupo de ventanas a cerrar."}}, "required": ["nombre_o_patron"]}}},
+        {"type": "function", "function": {"name": "resolver_confirmacion_cierre", "description": "Resuelve un diálogo de confirmación de guardado de una ventana enviando la opción elegida: 'guardar', 'descartar' o 'cancelar'.", "parameters": {"type": "object", "properties": {"accion": {"type": "string", "description": "Acción a ejecutar: 'guardar', 'descartar' (o 'no guardar'), o 'cancelar'."}, "ruta_guardado": {"type": "string", "description": "Ruta o nombre de archivo opcional para guardar."}}, "required": ["accion"]}}},
+        {"type": "function", "function": {"name": "obtener_especificaciones_hardware", "description": "Obtiene las especificaciones detalladas del hardware del PC (CPU, GPU, RAM, placa madre, almacenamiento).", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "buscar_y_reproducir_youtube", "description": "Busca y reproduce videos en YouTube.", "parameters": {"type": "object", "properties": {"busqueda": {"type": "string"}}, "required": ["busqueda"]}}},
         {"type": "function", "function": {"name": "buscar_mercadolibre", "description": "Busca un producto en Mercado Libre.", "parameters": {"type": "object", "properties": {"producto": {"type": "string"}}, "required": ["producto"]}}},
         {"type": "function", "function": {"name": "navegar_a_url", "description": "Abre y navega a un sitio web en el navegador.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
@@ -114,6 +173,7 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "crear_o_modificar_archivo", "description": "Crea o anexa contenido a un archivo.", "parameters": {"type": "object", "properties": {"ruta": {"type": "string"}, "contenido": {"type": "string"}, "modo": {"type": "string"}}, "required": ["ruta", "contenido"]}}},
         {"type": "function", "function": {"name": "comparar_archivos_locales", "description": "Compara el contenido de dos archivos.", "parameters": {"type": "object", "properties": {"ruta1": {"type": "string"}, "ruta2": {"type": "string"}}, "required": ["ruta1", "ruta2"]}}},
         {"type": "function", "function": {"name": "obtener_fecha_y_hora_actual", "description": "Obtiene la fecha y hora exacta actual.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "obtener_ubicacion_actual", "description": "Obtiene la geolocalización actual mediante arquitectura de 3 escalones (Windows API, IP y Anclaje Local).", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "consultar_clima", "description": "Consulta el clima actual o pronóstico.", "parameters": {"type": "object", "properties": {"dias_adelante": {"type": "integer"}}, "required": []}}},
         {"type": "function", "function": {"name": "establecer_temporizador", "description": "Establece un temporizador con alarma de voz.", "parameters": {"type": "object", "properties": {"minutos": {"type": "number"}, "motivo": {"type": "string"}}, "required": ["minutos"]}}},
         {"type": "function", "function": {"name": "agendar_evento", "description": "Agenda una cita o recordatorio.", "parameters": {"type": "object", "properties": {"titulo": {"type": "string"}, "fecha": {"type": "string"}, "hora": {"type": "string"}}, "required": ["titulo", "fecha", "hora"]}}},
@@ -159,15 +219,35 @@ class AdaptadorRespuestaOpenAI:
             self.function_calls = None
 
 def _armar_mensajes_openai(texto_prompt):
-    """Genera una ventana de contexto limpia sin duplicaciones."""
-    mensajes = [{"role": "system", "content": PROMPT_SISTEMA_BASE}]
-    for h in historial_conversacion[-6:]:
-        mensajes.append(h)
+    """Genera una ventana de contexto limpia sin duplicaciones usando memoria a corto plazo e inyección situacional."""
+    prompt_dinamico = _armar_prompt_sistema_actualizado()
+    historial = obtener_historial_formateado(
+        proveedor="openai",
+        system_prompt=prompt_dinamico,
+        incluir_sistema=True
+    )
+    if historial and historial[-1].get("content") == str(texto_prompt) and historial[-1].get("role") == "user":
+        return historial
+    mensajes = list(historial)
     mensajes.append({"role": "user", "content": str(texto_prompt)})
     return mensajes
 
 def llamar_api_gemini(contenido_a_enviar, config_herramientas, modelo):
     if not client_gemini: raise Exception("API Key de Gemini no configurada")
+    if config_herramientas is None:
+        config_herramientas = types.GenerateContentConfig(system_instruction=_armar_prompt_sistema_actualizado())
+    elif not getattr(config_herramientas, 'system_instruction', None):
+        config_herramientas.system_instruction = _armar_prompt_sistema_actualizado()
+
+    if isinstance(contenido_a_enviar, list) and len(contenido_a_enviar) > 1:
+        return client_gemini.models.generate_content(model=modelo, contents=contenido_a_enviar, config=config_herramientas)
+    
+    historial_gemini = obtener_historial_formateado(proveedor="gemini")
+    if historial_gemini:
+        try:
+            return client_gemini.models.generate_content(model=modelo, contents=historial_gemini, config=config_herramientas)
+        except Exception as eg:
+            print(f"[Gemini Memoria Fallback]: {eg}")
     return client_gemini.models.generate_content(model=modelo, contents=contenido_a_enviar, config=config_herramientas)
 
 def llamar_api_sambanova(contenido_a_enviar, config_herramientas, modelo):
@@ -212,7 +292,7 @@ def llamar_api_github(contenido_a_enviar, config_herramientas, modelo):
         buffered = io.BytesIO()
         imagen.save(buffered, format="JPEG")
         img_str = base64.b64encode(buffered.getvalue()).decode("utf-8")
-        mensajes = [{"role": "system", "content": PROMPT_SISTEMA_BASE}, {"role": "user", "content": [{"type": "text", "text": texto}, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_str}"}}]}]
+        mensajes = [{"role": "system", "content": _armar_prompt_sistema_actualizado()}, {"role": "user", "content": [{"type": "text", "text": texto}, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{img_str}"}}]}]
     else:
         mensajes = _armar_mensajes_openai(texto_prompt)
     
@@ -222,7 +302,7 @@ def llamar_api_github(contenido_a_enviar, config_herramientas, modelo):
 def llamar_api_cohere(contenido_a_enviar, config_herramientas, modelo):
     if not client_cohere: raise Exception("API Key de Cohere no configurada")
     texto_prompt = contenido_a_enviar[0] if isinstance(contenido_a_enviar, list) else contenido_a_enviar
-    mensajes = [{"role": "system", "content": PROMPT_SISTEMA_BASE}, {"role": "user", "content": str(texto_prompt)}]
+    mensajes = [{"role": "system", "content": _armar_prompt_sistema_actualizado()}, {"role": "user", "content": str(texto_prompt)}]
     respuesta = client_cohere.chat(model=modelo, messages=mensajes)
     class AdaptadorRespuestaCohere:
         def __init__(self, texto):
@@ -233,7 +313,7 @@ def llamar_api_cohere(contenido_a_enviar, config_herramientas, modelo):
 def llamar_api_huggingface(contenido_a_enviar, config_herramientas, modelo):
     if not client_hf: raise Exception("API Key de Hugging Face no configurada")
     texto_prompt = contenido_a_enviar[0] if isinstance(contenido_a_enviar, list) else contenido_a_enviar
-    mensajes = [{"role": "system", "content": PROMPT_SISTEMA_BASE}, {"role": "user", "content": str(texto_prompt)}]
+    mensajes = [{"role": "system", "content": _armar_prompt_sistema_actualizado()}, {"role": "user", "content": str(texto_prompt)}]
     respuesta = client_hf.chat_completion(model=modelo, messages=mensajes, max_tokens=600)
     class AdaptadorRespuestaHF:
         def __init__(self, texto):
@@ -257,15 +337,8 @@ def _consultar_cache_o_ejecutar(clave: str, funcion_ejecutar):
     return resultado
 
 def _trimming_dinamico_historial():
-    """Elimina automáticamente turnos antiguos al superar 3,500 caracteres acumulados en RAM."""
-    global historial_conversacion
-    longitud_total = sum(len(str(m.get("content", ""))) for m in historial_conversacion)
-    while longitud_total > 3500 and len(historial_conversacion) > 2:
-        historial_conversacion.pop(0)
-        if historial_conversacion:
-            historial_conversacion.pop(0)
-        longitud_total = sum(len(str(m.get("content", ""))) for m in historial_conversacion)
-        print(f"[Cerebro RAM: Trimming dinámico ejecutado (historial reducido a {longitud_total} caracteres)]")
+    """El recorte dinámico es gestionado automáticamente por BufferMemoriaCortoPlazo en memoria.py."""
+    pass
 
 def analizar_complejidad(texto_prompt):
     palabras_clave_complejas = ["analiza", "profundidad", "informe", "código", "programa", "resume", "compara", "explica", "describe la imagen"]
@@ -379,7 +452,25 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     if fn == "abrir_aplicacion": resultado = abrir_aplicacion(args.get("aplicacion", ""))
     elif fn == "escribir_texto": resultado = escribir_texto(args.get("texto", ""))
     elif fn == "presionar_tecla": resultado = presionar_tecla(args.get("tecla", ""))
-    elif fn == "cerrar_ventana": resultado = cerrar_ventana()
+    elif fn == "cerrar_ventana": resultado = cerrar_ventana(args.get("nombre_ventana"))
+    elif fn == "listar_ventanas_activas" or fn == "listar_ventanas_abiertas":
+        ventanas = listar_ventanas_activas()
+        if ventanas:
+            titulos = [f"- {v['titulo']} ({v['proceso']})" for v in ventanas]
+            resultado = f"Ventanas visibles activas ({len(ventanas)}):\n" + "\n".join(titulos)
+        else:
+            resultado = "No se detectaron ventanas visibles abiertas en la barra de tareas."
+    elif fn == "obtener_ventana_activa":
+        v_act = obtener_ventana_activa()
+        if v_act:
+            resultado = f"Ventana en primer plano: '{v_act['titulo']}' (Proceso: {v_act['proceso']}, PID: {v_act['pid']})"
+        else:
+            resultado = "No se detectó ninguna ventana activa con foco en este momento."
+    elif fn == "cerrar_ventana_especifica": resultado = cerrar_ventana_especifica(args.get("nombre_o_patron", ""))
+    elif fn == "cerrar_grupo_ventanas": resultado = cerrar_grupo_ventanas(args.get("nombre_o_patron", ""))
+    elif fn == "resolver_confirmacion_cierre": resultado = resolver_confirmacion_cierre(args.get("accion", ""), args.get("ruta_guardado"))
+    elif fn == "obtener_especificaciones_hardware":
+        resultado = _consultar_cache_o_ejecutar("hw_specs", obtener_especificaciones_hardware)
     elif fn == "consultar_estado_pc": resultado = consultar_estado_pc()
     elif fn == "subir_volumen": resultado = subir_volumen()
     elif fn == "bajar_volumen": resultado = bajar_volumen()
@@ -406,6 +497,9 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     elif fn == "comparar_archivos_locales": resultado = comparar_archivos_locales(args.get("ruta1", ""), args.get("ruta2", ""))
     elif fn == "obtener_fecha_y_hora_actual":
         resultado = _consultar_cache_o_ejecutar("fecha_hora", obtener_fecha_y_hora_actual)
+    elif fn == "obtener_ubicacion_actual":
+        ub = _consultar_cache_o_ejecutar("ubicacion_actual", obtener_ubicacion_actual)
+        resultado = f"Ubicación actual: {ub.get('ciudad')}, {ub.get('pais')} (Lat: {ub.get('lat')}, Lon: {ub.get('lon')}, Fuente: {ub.get('fuente')})"
     elif fn == "consultar_clima":
         dias = args.get("dias_adelante", 0)
         resultado = _consultar_cache_o_ejecutar(f"clima_{dias}", lambda: consultar_clima(dias))
@@ -413,7 +507,7 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     elif fn == "agendar_evento": resultado = agendar_evento(args.get("titulo", ""), args.get("fecha", "hoy"), args.get("hora", ""))
     elif fn == "consultar_agenda": resultado = consultar_agenda(args.get("fecha_busqueda", "hoy"))
     elif fn == "capturar_pantalla":
-        ruta_p = capturar_pantalla()
+        ruta_p = capturar_pantalla(en_base64=False)
         if ruta_p and os.path.exists(ruta_p):
             imagen_extraida = cargar_imagen_segura(ruta_p)
             resultado = "Captura de pantalla realizada exitosamente."
@@ -425,8 +519,32 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     return resultado, imagen_extraida
 
 def procesar_respuesta(comando):
-    global historial_conversacion
+    # Registrar el turno del usuario en la memoria viva de corto plazo
+    agregar_turno_usuario(comando)
     comando_limpio = comando.lower()
+
+    # Verificación rápida de respuesta a confirmación pendiente de guardado
+    historial_reciente = memoria_activa.obtener_ultimos_turnos(n=3)
+    ultimo_asistente = ""
+    for turno in reversed(historial_reciente):
+        if turno.rol in ["assistant", "model"]:
+            ultimo_asistente = turno.contenido.lower()
+            break
+    
+    if "cambios sin guardar" in ultimo_asistente or "¿deseas guardar" in ultimo_asistente:
+        comando_directo = comando_limpio.strip()
+        if any(k in comando_directo for k in ["no guardar", "descartar", "no", "desechar"]):
+            res_res = resolver_confirmacion_cierre("descartar")
+            agregar_turno_asistente(res_res)
+            return res_res
+        elif "cancelar" in comando_directo:
+            res_res = resolver_confirmacion_cierre("cancelar")
+            agregar_turno_asistente(res_res)
+            return res_res
+        elif "guardar" in comando_directo and not any(neg in comando_directo for neg in ["no", "sin"]):
+            res_res = resolver_confirmacion_cierre("guardar")
+            agregar_turno_asistente(res_res)
+            return res_res
     
     # 1. Comprobación de si el comando cita directamente un archivo de imagen en el disco
     imagen_directa = None
@@ -437,7 +555,14 @@ def procesar_respuesta(comando):
             imagen_directa = cargar_imagen_segura(posible_ruta)
             
     palabras_vision = ["mira", "observa", "qué es esto", "que es esto", "qué tengo en la mano", "ves esto", "analiza esta imagen", "cámara", "camara", "foto", "fotografía"]
-    palabras_pantalla = ["pantalla", "screen", "mi monitor", "qué se ve", "que se ve", "error sale", "este código", "este programa"]
+    palabras_pantalla = [
+        "pantalla", "screen", "mi monitor", "el monitor", "qué se ve", "que se ve", 
+        "error sale", "qué error", "que error", "este código", "este codigo", 
+        "este programa", "este artículo", "este articulo", "revisa la pantalla", 
+        "mira la pantalla", "mira mi pantalla", "revisa este código", "revisa este codigo",
+        "revisa este artículo", "revisa este articulo", "qué dice aquí", "que dice aqui",
+        "captura la pantalla", "toma una captura"
+    ]
     
     requiere_vision = imagen_directa is not None or any(palabra in comando_limpio for palabra in palabras_vision)
     requiere_pantalla = any(palabra in comando_limpio for palabra in palabras_pantalla)
@@ -447,7 +572,7 @@ def procesar_respuesta(comando):
     if imagen_directa:
         contenido_a_enviar = [comando, imagen_directa]
     elif requiere_pantalla:
-        ruta_pantalla = capturar_pantalla()
+        ruta_pantalla = capturar_pantalla(en_base64=False)
         if ruta_pantalla and os.path.exists(ruta_pantalla):
             img_scr = cargar_imagen_segura(ruta_pantalla)
             if img_scr:
@@ -463,16 +588,25 @@ def procesar_respuesta(comando):
     if requiere_vision and len(contenido_a_enviar) > 1:
         configuracion_herramientas = None
     else:
+        # Inyección de memoria cognitiva (RAG) en el system prompt
+        bloque_memoria = formatear_memoria_para_prompt(comando)
+        prompt_sistema_completo = _armar_prompt_sistema_actualizado()
+        if bloque_memoria:
+            prompt_sistema_completo = f"{prompt_sistema_completo}\n\n{bloque_memoria}"
         configuracion_herramientas = types.GenerateContentConfig(
+            system_instruction=prompt_sistema_completo,
             tools=[
                 abrir_aplicacion, escribir_texto, presionar_tecla, cerrar_ventana,
+                listar_ventanas_activas, listar_ventanas_abiertas, obtener_ventana_activa,
+                cerrar_ventana_especifica, cerrar_grupo_ventanas,
+                resolver_confirmacion_cierre, obtener_especificaciones_hardware,
                 consultar_estado_pc, subir_volumen, bajar_volumen, silenciar_audio, pausar_multimedia,
                 buscar_y_reproducir_youtube, buscar_mercadolibre,
                 navegar_a_url, hacer_clic_web, escribir_y_buscar_web,
                 cerrar_pestanas_secundarias, leer_pagina_actual,
                 buscar_archivo_en_disco, explorar_carpeta, explorar_archivo_comprimido,
                 leer_archivo_local, crear_o_modificar_archivo, comparar_archivos_locales,
-                obtener_fecha_y_hora_actual, consultar_clima, establecer_temporizador,
+                obtener_fecha_y_hora_actual, obtener_ubicacion_actual, consultar_clima, establecer_temporizador,
                 agendar_evento, consultar_agenda, capturar_pantalla
             ]
         )
@@ -494,8 +628,21 @@ def procesar_respuesta(comando):
                 args = fc.args if isinstance(fc.args, dict) else {}
                 res_accion, img = _ejecutar_herramienta_individual(fc.name, args)
                 pasos_resumen.append(res_accion)
+                # Registrar el resultado de la herramienta en memoria a corto plazo
+                agregar_resultado_herramienta(fc.name, res_accion, args=args)
+                # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación
+                try:
+                    arg_principal = next(iter(args.values()), "") if args else ""
+                    registrar_uso_herramienta(fc.name, str(arg_principal)[:40])
+                    notificar_actividad(f"[Herramienta: {fc.name}] {res_accion[:200]}")
+                except Exception:
+                    pass
                 if img:
                     imagen_contexto = img
+                if "REQUIERE_CONFIRMACION_GUARDADO" in res_accion:
+                    pregunta_cierre = res_accion.replace("REQUIERE_CONFIRMACION_GUARDADO:", "").strip()
+                    agregar_turno_asistente(pregunta_cierre, herramientas=pasos_resumen)
+                    return pregunta_cierre
                     
             resumen_acciones = " ".join(pasos_resumen)
             
@@ -519,9 +666,7 @@ def procesar_respuesta(comando):
             respuesta_actual = generar_con_respaldo(contenido_siguiente, config_siguiente)
             
         texto_respuesta = getattr(respuesta_actual, 'text', '') or resumen_acciones
-        historial_conversacion.append({"role": "user", "content": comando})
-        historial_conversacion.append({"role": "assistant", "content": texto_respuesta})
-        _trimming_dinamico_historial()
+        agregar_turno_asistente(texto_respuesta, herramientas=pasos_resumen)
         return texto_respuesta
                 
     # --- Ruta conversacional (sin Function Calling): emite oraciones para streaming TTS ---
@@ -535,9 +680,7 @@ def procesar_respuesta(comando):
             texto_acumulado.append(oracion)
             yield oracion
         texto_completo = " ".join(texto_acumulado)
-        historial_conversacion.append({"role": "user", "content": comando})
-        historial_conversacion.append({"role": "assistant", "content": texto_completo})
-        _trimming_dinamico_historial()
+        agregar_turno_asistente(texto_completo)
 
     return _generador_con_historial()
 
@@ -601,7 +744,13 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
             print(f"[Coordinador: ¡Éxito con {nombre_api}!]")
             return respuesta
         except Exception as e:
-            print(f"[Coordinador: Fallo en {nombre_api} - {e}]")
+            msg_err = str(e).lower()
+            es_rate_limit_o_sobrecarga = any(c in msg_err for c in ["429", "rate limit", "quota", "503", "overloaded", "unavailable", "resource exhausted"])
+            if es_rate_limit_o_sobrecarga:
+                print(f"[Coordinador: {nombre_api} reportó saturación/límite de cuota (429/503). Aplicando retroceso de 1.5s...]")
+                time.sleep(1.5)
+            else:
+                print(f"[Coordinador: Fallo en {nombre_api} - {e}]")
             penalizaciones_api[nombre_api] = time.time()
             continue
                 

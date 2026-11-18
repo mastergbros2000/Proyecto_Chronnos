@@ -1,13 +1,25 @@
 import os
 import json
 import time
+import asyncio
 import requests
 import threading
 from datetime import datetime, timedelta
 
 DIRECTORIO_ACTUAL = os.path.dirname(os.path.abspath(__file__))
 ARCHIVO_AGENDA = os.path.join(DIRECTORIO_ACTUAL, "agenda.json")
+ARCHIVO_PERFIL = os.path.join(DIRECTORIO_ACTUAL, "perfil_usuario.json")
 funcion_hablar_callback = None
+
+# Anclaje local por defecto (Escalón 3) — Villa Alemana, Valparaíso, Chile
+_UBICACION_ANCLAJE_DEFAULT = {
+    "ciudad": "Villa Alemana",
+    "region": "Valparaíso",
+    "pais": "Chile",
+    "lat": -33.0458,
+    "lon": -71.3733,
+    "fuente": "Anclaje Local"
+}
 
 def registrar_callback_voz(funcion_hablar):
     global funcion_hablar_callback
@@ -21,19 +33,139 @@ def obtener_fecha_y_hora_actual() -> str:
     mes = meses[ahora.month - 1]
     return f"Hoy es {dia_semana} {ahora.day} de {mes} de {ahora.year}, y son las {ahora.strftime('%H:%M')}."
 
-def obtener_ubicacion_actual() -> dict:
+# =========================================================================
+# GEOLOCALIZACIÓN HÍBRIDA DE ALTA PRECISIÓN EN 3 ESCALONES
+# =========================================================================
+
+def _escalon1_windows_geolocation() -> dict | None:
+    """
+    Escalón 1 (Prioridad Máxima): API Nativa de Windows Geolocation.
+    Usa el runtime nativo winrt para obtener coordenadas trianguladas por hardware/Wi-Fi.
+    Retorna dict con lat, lon, precision_metros, fuente o None si falla/no permitido.
+    """
     try:
-        res = requests.get("http://ip-api.com/json/", timeout=5).json()
-        if res.get("status") == "success":
+        import winrt.windows.devices.geolocation as geolocation
+
+        async def _obtener_posicion_async():
+            locator = geolocation.Geolocator()
+            locator.desired_accuracy = geolocation.PositionAccuracy.HIGH
+            position = await locator.get_geoposition_async()
+            coord = position.coordinate
             return {
-                "ciudad": res.get("city"),
-                "pais": res.get("country"),
-                "lat": res.get("lat"),
-                "lon": res.get("lon")
+                "lat": coord.point.position.latitude,
+                "lon": coord.point.position.longitude,
+                "precision_metros": coord.accuracy if coord.accuracy else None,
+                "fuente": "Windows Geolocation API"
             }
-    except Exception:
-        pass
-    return {"ciudad": "Desconocida", "pais": "Desconocido", "lat": 0.0, "lon": 0.0}
+
+        resultado = [None]
+        excepcion = [None]
+
+        def _run_in_thread():
+            try:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                resultado[0] = loop.run_until_complete(asyncio.wait_for(_obtener_posicion_async(), timeout=5.0))
+                loop.close()
+            except Exception as e:
+                excepcion[0] = e
+
+        hilo = threading.Thread(target=_run_in_thread, daemon=True)
+        hilo.start()
+        hilo.join(timeout=6.0)
+
+        if resultado[0]:
+            print(f"[Geolocalización: Escalón 1 (Windows API) → lat={resultado[0]['lat']:.4f}, lon={resultado[0]['lon']:.4f}, precisión={resultado[0].get('precision_metros')}m]")
+            return resultado[0]
+        if excepcion[0]:
+            print(f"[Geolocalización: Escalón 1 (Windows API) no disponible → {excepcion[0]}]")
+        return None
+
+    except ImportError:
+        print("[Geolocalización: Escalón 1 omitido — módulo 'winrt' no disponible en el entorno]")
+        return None
+    except Exception as e:
+        print(f"[Geolocalización: Escalón 1 falló → {e}]")
+        return None
+
+def _escalon2_ip_geolocation() -> dict | None:
+    """
+    Escalón 2 (Respaldo Dinámico por Red): Consulta ip-api.com con timeout de 4s.
+    Retorna dict con ciudad, region, pais, lat, lon, fuente o None.
+    """
+    try:
+        res = requests.get("http://ip-api.com/json/", timeout=4).json()
+        if res.get("status") == "success":
+            datos = {
+                "ciudad": res.get("city", "Desconocida"),
+                "region": res.get("regionName", ""),
+                "pais": res.get("country", "Desconocido"),
+                "lat": res.get("lat", 0.0),
+                "lon": res.get("lon", 0.0),
+                "fuente": "IP Geolocation"
+            }
+            print(f"[Geolocalización: Escalón 2 (IP-API) → {datos['ciudad']}, {datos['pais']} ({datos['lat']:.4f}, {datos['lon']:.4f})]")
+            return datos
+    except requests.exceptions.Timeout:
+        print("[Geolocalización: Escalón 2 (IP-API) → Timeout de 4s superado]")
+    except requests.exceptions.ConnectionError:
+        print("[Geolocalización: Escalón 2 (IP-API) → Sin conexión a Internet]")
+    except Exception as e:
+        print(f"[Geolocalización: Escalón 2 (IP-API) falló → {e}]")
+    return None
+
+def _escalon3_anclaje_local() -> dict:
+    """
+    Escalón 3 (Anclaje Local Persistente): Lee de perfil_usuario.json o usa default.
+    Siempre retorna un dict válido con coordenadas garantizadas.
+    """
+    if os.path.exists(ARCHIVO_PERFIL):
+        try:
+            with open(ARCHIVO_PERFIL, "r", encoding="utf-8") as f:
+                perfil = json.load(f)
+            if perfil.get("lat") and perfil.get("lon"):
+                perfil["fuente"] = perfil.get("fuente", "Anclaje Local (Perfil)")
+                print(f"[Geolocalización: Escalón 3 (Perfil local) → {perfil.get('ciudad', '?')}, lat={perfil['lat']}, lon={perfil['lon']}]")
+                return perfil
+        except (json.JSONDecodeError, KeyError) as e:
+            print(f"[Geolocalización: Escalón 3 — Error al leer perfil_usuario.json: {e}]")
+
+    print(f"[Geolocalización: Escalón 3 (Anclaje default) → {_UBICACION_ANCLAJE_DEFAULT['ciudad']}, {_UBICACION_ANCLAJE_DEFAULT['pais']}]")
+    return dict(_UBICACION_ANCLAJE_DEFAULT)
+
+def obtener_ubicacion_actual() -> dict:
+    """
+    Geolocalización Híbrida de Alta Precisión en 3 Escalones con fallback silencioso:
+      1. Windows Geolocation API (hardware/Wi-Fi, coords exactas)
+      2. IP-API (red, ciudad aproximada)
+      3. Anclaje Local Persistente (perfil_usuario.json o default)
+    Si el Escalón 1 obtiene coordenadas exactas, complementa con el nombre de ciudad del Escalón 2.
+    """
+    win_geo = _escalon1_windows_geolocation()
+    ip_geo = _escalon2_ip_geolocation()
+
+    if win_geo:
+        resultado = {
+            "lat": win_geo["lat"],
+            "lon": win_geo["lon"],
+            "precision_metros": win_geo.get("precision_metros"),
+            "fuente": win_geo["fuente"]
+        }
+        if ip_geo:
+            resultado["ciudad"] = ip_geo.get("ciudad", "Desconocida")
+            resultado["region"] = ip_geo.get("region", "")
+            resultado["pais"] = ip_geo.get("pais", "Desconocido")
+        else:
+            anclaje = _escalon3_anclaje_local()
+            resultado["ciudad"] = anclaje.get("ciudad", "Desconocida")
+            resultado["region"] = anclaje.get("region", "")
+            resultado["pais"] = anclaje.get("pais", "Desconocido")
+        return resultado
+
+    if ip_geo:
+        return ip_geo
+
+    return _escalon3_anclaje_local()
 
 def consultar_clima(dias_adelante: int = 0) -> str:
     ubicacion = obtener_ubicacion_actual()
