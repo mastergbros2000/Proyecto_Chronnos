@@ -371,6 +371,18 @@ def leer_archivo_local(ruta: str) -> str:
 def crear_o_modificar_archivo(ruta: str, contenido: str, modo: str = "sobreescribir") -> str:
     try:
         ruta_p = Path(ruta).expanduser()
+        
+        # Almacenamiento Centralizado de Informes:
+        # Si se solicita generar o guardar un informe, reporte o resumen sin una ruta absoluta
+        # o específica preexistente, se enruta automáticamente a ..\informes_Chronnos\
+        nombre_lower = ruta_p.name.lower()
+        es_informe = any(palabra in nombre_lower for palabra in ["informe", "reporte", "resumen"])
+        if es_informe and not ruta_p.is_absolute() and len(ruta_p.parts) <= 1:
+            dir_madre = Path(__file__).resolve().parent.parent
+            dir_informes = dir_madre / "informes_Chronnos"
+            dir_informes.mkdir(parents=True, exist_ok=True)
+            ruta_p = dir_informes / ruta_p.name
+
         os.makedirs(ruta_p.parent, exist_ok=True)
         modo_archivo = 'a' if modo.lower() == 'anexar' else 'w'
         with open(ruta_p, modo_archivo, encoding='utf-8') as f:

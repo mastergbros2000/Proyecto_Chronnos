@@ -1,5 +1,23 @@
+# Entorno y compilados de Python
 venv/
-.env
 __pycache__/
+*.pyc
+
+# Secretos, llaves y cifrado local
+.env
+.master_key.dpapi
+*.enc
+
+# Datos personales, memoria y sesiones locales de Chronnos
+.chronnos/
+.chronnos_opera_profile/
+chronnos_memoria.db
+chronnos_memoria.db-wal
+chronnos_memoria.db-shm
+agenda.json
+
+# Archivos temporales, capturas y editor
 captura_pantalla_temporal.jpg
+scratch_*.py
 *.tmp
+.vscode/

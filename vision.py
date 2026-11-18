@@ -1,8 +1,22 @@
 import cv2
 import time
 import os
+import io
+import base64
+import threading
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageGrab
+
+def _asegurar_escritorio_interactivo():
+    """Garantiza la vinculación a la estación de ventanas interactiva (winsta0/default)."""
+    try:
+        import win32service
+        hwinsta = win32service.OpenWindowStation('winsta0', False, 0x10000000)
+        hwinsta.SetProcessWindowStation()
+        hdesk = win32service.OpenDesktop('default', 0, False, 0x10000000)
+        hdesk.SetThreadDesktop()
+    except Exception:
+        pass
 
 def capturar_imagen() -> str | None:
     """Enciende la cámara, calibra la exposición, toma una fotografía y la guarda temporalmente."""
@@ -33,19 +47,64 @@ def capturar_imagen() -> str | None:
         print("[Sistema: Error al capturar imagen del sensor]")
         return None
 
-def capturar_pantalla() -> str | None:
-    """Captura la pantalla completa del sistema para análisis visual multimodal."""
+def capturar_pantalla(en_base64: bool = True, ruta_guardado: str = "captura_pantalla_temporal.jpg") -> str | None:
+    """
+    Captura la pantalla del monitor activo usando PIL.ImageGrab / pyautogui.screenshot()
+    y codifica la imagen a Base64 lista para envío multimodal.
+    Guarda además la captura en 'captura_pantalla_temporal.jpg' para persistencia local.
+    """
     try:
         print("\n[Visión: Capturando pantalla completa...]")
-        from PIL import ImageGrab
-        captura = ImageGrab.grab()
-        ruta = "captura_pantalla_temporal.jpg"
-        captura.convert("RGB").save(ruta, format="JPEG", quality=85)
-        print("[Visión: Captura de pantalla completada]")
-        return ruta
+        captura = None
+        
+        # Intentar captura en un hilo dedicado con vinculación al escritorio interactivo
+        def _worker_grab():
+            nonlocal captura
+            _asegurar_escritorio_interactivo()
+            try:
+                captura = ImageGrab.grab()
+            except Exception:
+                try:
+                    import pyautogui
+                    captura = pyautogui.screenshot()
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_worker_grab)
+        t.start()
+        t.join(timeout=3.0)
+        
+        # Fallback en el hilo principal si fue necesario
+        if captura is None:
+            try:
+                captura = ImageGrab.grab()
+            except Exception:
+                import pyautogui
+                captura = pyautogui.screenshot()
+                
+        if captura is None:
+            raise RuntimeError("No se pudo inicializar el buffer de captura de pantalla.")
+            
+        captura_rgb = captura.convert("RGB")
+        
+        # Persistencia en disco para respaldo local
+        captura_rgb.save(ruta_guardado, format="JPEG", quality=85)
+        
+        # Codificación directa a Base64 para consumo multimodal
+        buffer = io.BytesIO()
+        captura_rgb.save(buffer, format="JPEG", quality=85)
+        buffer.seek(0)
+        b64_str = base64.b64encode(buffer.getvalue()).decode("utf-8")
+        
+        print("[Visión: Captura de pantalla completada y codificada a Base64]")
+        return b64_str if en_base64 else ruta_guardado
     except Exception as e:
         print(f"[Visión: Error al capturar pantalla]: {e}")
         return None
+
+def capturar_pantalla_base64() -> str | None:
+    """Atajo explícito para captura de pantalla codificada en Base64."""
+    return capturar_pantalla(en_base64=True)
 
 def inspeccionar_imagen_local(ruta: str) -> dict | None:
     """Obtiene metadatos detallados de una imagen local sin bloquear el archivo."""

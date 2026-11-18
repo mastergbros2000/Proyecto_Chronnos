@@ -8,9 +8,13 @@ Actuar como Auditor de Software y Copiloto de Desarrollo para el Proyecto Chronn
 1. **Idioma Oficial:**
    - Responder e interactuar SIEMPRE en español en todos los análisis, comentarios de código e informes.
 
-2. **Barrera de Desarrollo Estricta (Fases Bloqueadas):**
-   - Las Fases 4 (Memoria Cognitiva Vectorial / SQLite) y 5 (Interfaz Gráfica UI / Ejecutable .exe) están BLOQUEADAS.
-   - NO sugieras, enlaces ni generes código para esas fases. Enfócate exclusivamente en consolidar y optimizar las Fases 1, 2 y 3.
+2. **Barrera de Desarrollo y Estado de Fases:**
+   - **Fases 1, 2 y 3:** Completadas, consolidadas y operativas al 100%.
+   - **Fase 4 (Parte 1: Memoria a Corto Plazo Volátil en RAM):** COMPLETADA. Buffer Thread-Safe en `memoria.py`.
+   - **Fase 4 (Parte 2: Persistencia Relacional SQLite):** ACTIVA. Módulo `persistencia_sqlite.py` con esquema relacional (sesiones/turnos), volcado Lazy Flush, autodiagnóstico y backups rotativos.
+   - **Fase 4 (Parte 3: RAG Vectorial, Memoria Cognitiva, Motor de Hábitos):** COMPLETADA. Módulo `rag_memoria.py` con almacén vectorial SQLite, jerarquía tripartita (episódica/semántica/procedimental), curva de Olvido (Memory Decay), Consolidación Cognitiva Asíncrona (Idle Worker 5 min) y Motor de Hábitos Proactivo. Integrado en `cerebro.py` y `main.py`.
+   - **Fase 4 (Parte 4: Blindaje Criptográfico DPAPI + Fernet):** COMPLETADA. Módulo `seguridad_memoria.py` con clave maestra DPAPI, Fernet cifrado/descifrado thread-safe. Blindaje aplicado en `rag_memoria.py` (perfil, hechos cognitivos), `persistencia_sqlite.py` (turnos, respaldos `.db.enc`) y `main.py` (arranque DPAPI-first). Auditoría de integridad: texto plano no detectable en disco.
+   - **Fase 4 (Parte 5: Recuperación Híbrida) y Fase 5 (UI / .exe):** BLOQUEADAS. NO avanzar hacia ellas hasta la validación y autorización explícita de cada etapa.
 
 3. **Preservación de Contratos y Esquemas JSON:**
    - NO modifiques firmas de funciones existentes ni alteres los esquemas JSON de *Function Calling* a menos que sea solicitado explícitamente.
@@ -44,3 +48,6 @@ Actuar como Auditor de Software y Copiloto de Desarrollo para el Proyecto Chronn
      * Nivel de adaptabilidad y resiliencia del sistema.
      * Sugerencias de mejoras futuras dentro de los límites de las Fases activas (1, 2 y 3).
 
+
+9. **Idempotencia y Omisión de Tareas Ya Implementadas (Ahorro de Tokens y Prevención de Errores):**
+   - Antes de modificar cualquier archivo, audita su contenido actual. Si el usuario solicita por error una función, ajuste o refactorización que ya existe y compila correctamente en el código, **omítela por completo** sin reescribirla ni generar diffs redundantes. Limítate a reportar brevemente qué puntos ya estaban implementados y ejecuta únicamente lo que realmente falte.

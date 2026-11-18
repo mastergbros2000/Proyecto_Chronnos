@@ -267,10 +267,10 @@ def escuchar(silencioso=False, es_wake_word=False) -> str | None:
                 timeout_escucha = 2.0
                 limite_tiempo_frase = 3.0
             else:
-                # 2. Modo Comando Activo: recalibración ambiental de 0.3s, dynamic activo y umbral 400
+                # 2. Modo Comando Activo: recalibración ambiental de 0.3s, dynamic activo y umbral anti-eco 1200
                 reconocedor.adjust_for_ambient_noise(fuente, duration=0.3)
                 reconocedor.dynamic_energy_threshold = True
-                reconocedor.energy_threshold = 400
+                reconocedor.energy_threshold = 1200
                 reconocedor.pause_threshold = 0.8
                 reconocedor.non_speaking_duration = 0.4
                 timeout_escucha = 5.0
