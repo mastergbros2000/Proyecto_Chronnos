@@ -23,9 +23,35 @@ PERFIL_PATH = os.path.join(CHRONNOS_DIR, "perfil_usuario.json")
 DB_MEMORIA_PATH = os.path.join(CHRONNOS_DIR, "chronnos_memoria.db")
 
 # Bloqueos para operaciones thread-safe
-_perfil_lock = threading.Lock()
+_perfil_lock = threading.RLock()
 _db_lock = threading.Lock()
 _modelo_lock = threading.Lock()
+
+# ==== Índice FTS5 en RAM ==== 
+# Conexión SQLite en memoria para búsquedas rápidas sin almacenar texto plano en disco.
+_fts5_conn: Optional[sqlite3.Connection] = None
+_fts5_lock = threading.Lock()
+_fts5_poblado = False
+
+def _crear_indice_fts5() -> None:
+    """Crea la tabla virtual FTS5 en RAM si no existe."""
+    global _fts5_conn
+    with _fts5_lock:
+        if _fts5_conn is None:
+            _fts5_conn = sqlite3.connect(":memory:", check_same_thread=False)
+            _fts5_conn.row_factory = sqlite3.Row
+            _fts5_conn.execute(
+                """
+                CREATE VIRTUAL TABLE indice_fts USING fts5(
+                    doc_id UNINDEXED,
+                    fuente UNINDEXED,
+                    contenido,
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+                """
+            )
+            _fts5_conn.commit()
+
 _consolidacion_lock = threading.Lock()
 
 # Variable global para lazy loading del modelo RAG
@@ -196,12 +222,54 @@ def inicializar_rag():
     """
     Carga diferida (lazy loading) del modelo de embeddings en CPU a costo $0 USD,
     inicializa seguridad, asegura creación y migración de tablas a formato cifrado en SQLite.
+    Además, crea un índice FTS5 en RAM y lo pobla con hechos y turnos descifrados.
     Retorna la instancia de SentenceTransformer.
     """
-    global _modelo_embeddings
+    global _modelo_embeddings, _fts5_poblado
     inicializar_seguridad()
     _crear_tablas_si_no_existen()
     migrar_hechos_planos_a_cifrado()
+    # Crear índice FTS5 en RAM y poblar una sola vez al inicializar
+    _crear_indice_fts5()
+    if not _fts5_poblado:
+        with _db_lock:
+            conn = _obtener_conexion_db()
+            try:
+                cursor = conn.cursor()
+                cursor.execute("SELECT id_hecho, contenido FROM hechos_cognitivos WHERE activo=1;")
+                hechos = cursor.fetchall()
+
+                turnos = []
+                try:
+                    cursor.execute("SELECT id_turno, rol, texto FROM turnos WHERE rol IN ('user', 'assistant');")
+                    turnos = cursor.fetchall()
+                except sqlite3.OperationalError:
+                    turnos = []
+
+                with _fts5_lock:
+                    if not _fts5_poblado and _fts5_conn is not None:
+                        for h in hechos:
+                            doc_id = str(h["id_hecho"])
+                            contenido_descifrado = descifrar_texto(h["contenido"])
+                            _fts5_conn.execute(
+                                "INSERT INTO indice_fts (doc_id, fuente, contenido) VALUES (?, ?, ?);",
+                                (doc_id, "hecho", contenido_descifrado),
+                            )
+                        for t in turnos:
+                            texto_raw = t["texto"]
+                            if not texto_raw:
+                                continue
+                            texto_descifrado = descifrar_texto(texto_raw)
+                            if len(texto_descifrado) < 15:
+                                continue
+                            _fts5_conn.execute(
+                                "INSERT INTO indice_fts (doc_id, fuente, contenido) VALUES (?, ?, ?);",
+                                (str(t["id_turno"]), "turno", texto_descifrado),
+                            )
+                        _fts5_conn.commit()
+                        _fts5_poblado = True
+            finally:
+                conn.close()
     if _modelo_embeddings is None:
         with _modelo_lock:
             if _modelo_embeddings is None:
@@ -212,6 +280,7 @@ def inicializar_rag():
                     print(f"[RAG_MEMORIA] Error al inicializar modelo de embeddings: {e}")
                     return None
     return _modelo_embeddings
+
 
 
 def _calcular_embedding(texto: str) -> np.ndarray:
@@ -240,6 +309,8 @@ def indexar_hecho(contenido: str, categoria: str = 'semantica', importancia: flo
 
     with _db_lock:
         conn = _obtener_conexion_db()
+        ids_desactivados: List[int] = []
+        id_nuevo: int = 0
         try:
             with conn:
                 cursor = conn.cursor()
@@ -252,109 +323,304 @@ def indexar_hecho(contenido: str, categoria: str = 'semantica', importancia: flo
                     sim = float(np.dot(vec_nuevo, vec_prev))
                     if sim > 0.85:
                         cursor.execute("UPDATE hechos_cognitivos SET activo = 0 WHERE id_hecho = ?;", (id_prev,))
+                        ids_desactivados.append(id_prev)
                 
                 cursor.execute("""
                     INSERT INTO hechos_cognitivos (categoria, contenido, embedding, importancia, accesos, creado_en, ultimo_acceso, activo)
                     VALUES (?, ?, ?, ?, 1, ?, ?, 1);
                 """, (categoria_limpia, contenido_cifrado, blob_nuevo, importancia_val, ahora_iso, ahora_iso))
-                return cursor.lastrowid
+                id_nuevo = cursor.lastrowid
         finally:
             conn.close()
+
+    with _fts5_lock:
+        if _fts5_conn is not None:
+            for id_prev in ids_desactivados:
+                _fts5_conn.execute(
+                    "DELETE FROM indice_fts WHERE fuente = 'hecho' AND doc_id = ?;",
+                    (str(id_prev),)
+                )
+            _fts5_conn.execute(
+                "INSERT INTO indice_fts (doc_id, fuente, contenido) VALUES (?, 'hecho', ?);",
+                (str(id_nuevo), contenido)
+            )
+            _fts5_conn.commit()
+
+    return id_nuevo
+
+
+def sincronizar_turnos_fts(turnos_nuevos: list) -> int:
+    """
+    Inserta de forma thread-safe nuevos turnos de conversación en indice_fts (en RAM)
+    para roles 'user' y 'assistant' con longitud >= 15 caracteres.
+    Retorna la cantidad de turnos indexados.
+    """
+    if not turnos_nuevos:
+        return 0
+
+    insertados = 0
+    with _fts5_lock:
+        if _fts5_conn is None:
+            return 0
+        for turno in turnos_nuevos:
+            if not isinstance(turno, dict):
+                continue
+            rol = turno.get("rol")
+            if rol is not None and rol not in ("user", "assistant"):
+                continue
+            texto = turno.get("texto") or turno.get("contenido") or ""
+            if not isinstance(texto, str) or len(texto) < 15:
+                continue
+            doc_id = turno.get("id_turno") or turno.get("doc_id")
+            if doc_id is None:
+                continue
+            _fts5_conn.execute(
+                "INSERT INTO indice_fts (doc_id, fuente, contenido) VALUES (?, 'turno', ?);",
+                (str(doc_id), texto)
+            )
+            insertados += 1
+        if insertados > 0:
+            _fts5_conn.commit()
+    return insertados
+
+
+def _sanitizar_consulta_fts(consulta: str) -> str:
+    """
+    Elimina operadores especiales de FTS5 y construye una consulta segura
+    uniendo los términos útiles con OR entre comillas dobles.
+    """
+    if not consulta or not isinstance(consulta, str):
+        return ""
+    limpia = consulta
+    for ch in ('"', '*', '(', ')', ':', '-', '^', '+', '/'):
+        limpia = limpia.replace(ch, ' ')
+    terminos = [t.strip() for t in limpia.split() if t.strip()]
+    if not terminos:
+        return ""
+    return " OR ".join(f'"{t}"' for t in terminos)
+
+
+def buscar_fts(consulta: str, limite: int = 8) -> List[Dict[str, Any]]:
+    """
+    Busca coincidencias léxicas exactas en indice_fts (en RAM) usando BM25.
+    Retorna lista de dicts con doc_id, fuente, contenido y score_lex en (0.0, 1.0].
+    """
+    query_fts = _sanitizar_consulta_fts(consulta)
+    if not query_fts:
+        return []
+
+    with _fts5_lock:
+        if _fts5_conn is None:
+            return []
+        try:
+            cursor = _fts5_conn.execute(
+                """
+                SELECT doc_id, fuente, contenido, bm25(indice_fts) AS rank
+                FROM indice_fts
+                WHERE indice_fts MATCH ?
+                ORDER BY rank ASC
+                LIMIT ?;
+                """,
+                (query_fts, limite)
+            )
+            filas = cursor.fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+    resultados: List[Dict[str, Any]] = []
+    for f in filas:
+        rank = float(f["rank"])
+        magnitud = abs(rank)
+        score_lex = round(max(0.01, magnitud / (1.0 + magnitud)), 4)
+        resultados.append({
+            "doc_id": f["doc_id"],
+            "fuente": f["fuente"],
+            "contenido": f["contenido"],
+            "score_lex": score_lex
+        })
+    return resultados
+
+
+import re as _re
+
+def recuperar_contexto_hibrido(consulta_usuario: str, top_k: int = 3) -> List[Dict[str, Any]]:
+    """
+    Motor híbrido semántico + léxico con fusión RRF y re-ranking contextual.
+    Devuelve hasta top_k hechos/turnos combinados por relevancia.
+    """
+    ahora = datetime.now()
+
+    # ── Canal Semántico ────────────────────────────────────────────────────────
+    sem_resultados: List[Dict[str, Any]] = []
+    try:
+        vec_q = _calcular_embedding(consulta_usuario)
+        with _db_lock:
+            conn = _obtener_conexion_db()
+            try:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id_hecho, categoria, contenido, embedding, importancia, accesos, ultimo_acceso "
+                    "FROM hechos_cognitivos WHERE activo = 1;"
+                )
+                filas = cursor.fetchall()
+            finally:
+                conn.close()
+
+        if filas:
+            ids, vecs, metas = [], [], []
+            for f in filas:
+                ids.append(f["id_hecho"])
+                vecs.append(np.frombuffer(f["embedding"], dtype=np.float32))
+                metas.append(dict(f))
+
+            matriz = np.vstack(vecs)
+            sims = np.dot(matriz, vec_q)
+
+            candidatos_sem = []
+            for i, sim in enumerate(sims):
+                meta = metas[i]
+                try:
+                    dt_u = datetime.fromisoformat(meta["ultimo_acceso"])
+                    dias = max(0.0, (ahora - dt_u).total_seconds() / 86400.0)
+                except Exception:
+                    dias = 0.0
+                decay = float(np.exp(-0.05 * dias))
+                f_imp = 0.8 + (meta["importancia"] / 5.0) * 0.4
+                f_acc = 1.0 + min(0.3, float(np.log1p(meta["accesos"])) * 0.1)
+                score = float(sim) * decay * f_imp * f_acc
+                contenido_descifrado = descifrar_texto(meta["contenido"])
+                candidatos_sem.append({
+                    "key": f"hecho_{meta['id_hecho']}",
+                    "doc_id": str(meta["id_hecho"]),
+                    "fuente": "hecho",
+                    "categoria": meta["categoria"],
+                    "contenido": contenido_descifrado,
+                    "score_sem": score,
+                    "embedding": vecs[i],
+                    "id_hecho": meta["id_hecho"],
+                })
+            candidatos_sem.sort(key=lambda x: x["score_sem"], reverse=True)
+            sem_resultados = candidatos_sem
+    except Exception:
+        pass
+
+    # ── Canal Léxico ───────────────────────────────────────────────────────────
+    lex_resultados = buscar_fts(consulta_usuario, limite=8)
+    candidatos_lex: List[Dict[str, Any]] = []
+    for item in lex_resultados:
+        candidatos_lex.append({
+            "key": f"{item['fuente']}_{item['doc_id']}",
+            "doc_id": item["doc_id"],
+            "fuente": item["fuente"],
+            "categoria": item["fuente"],
+            "contenido": item["contenido"],
+            "score_lex": item["score_lex"],
+            "embedding": None,
+        })
+
+    # ── Índices de rango (1-based) ─────────────────────────────────────────────
+    rank_sem: Dict[str, int] = {r["key"]: i + 1 for i, r in enumerate(sem_resultados)}
+    rank_lex: Dict[str, int] = {r["key"]: i + 1 for i, r in enumerate(candidatos_lex)}
+
+    # ── Mapa unificado de candidatos ───────────────────────────────────────────
+    todos: Dict[str, Dict[str, Any]] = {}
+    for r in sem_resultados:
+        todos[r["key"]] = r
+    for r in candidatos_lex:
+        if r["key"] not in todos:
+            todos[r["key"]] = r
+
+    # ── Tokens especiales de la consulta para bono de re-ranking ──────────────
+    tokens_especiales = set(
+        t for t in _re.findall(r'[A-Za-z0-9_\-]{4,}', consulta_usuario)
+        if any(c.isdigit() or c == '_' for c in t) or len(t) >= 6
+    )
+
+    # ── RRF + bono ────────────────────────────────────────────────────────────
+    scored: List[tuple] = []
+    for key, cand in todos.items():
+        r_s = rank_sem.get(key, None)
+        r_l = rank_lex.get(key, None)
+        rrf = 0.0
+        if r_s is not None:
+            rrf += 0.55 / (60 + r_s)
+        if r_l is not None:
+            rrf += 0.45 / (60 + r_l)
+        # Bono de re-ranking por coincidencia exacta de token especial
+        if tokens_especiales:
+            contenido_lower = cand["contenido"].lower()
+            if any(tok.lower() in contenido_lower for tok in tokens_especiales):
+                rrf *= 1.15
+        scored.append((rrf, cand))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    # ── Filtro de duplicados (similitud > 0.85 o contenido idéntico) ───────────
+    seleccionados: List[Dict[str, Any]] = []
+    embeddings_seleccionados: List[np.ndarray] = []
+    contenidos_seleccionados: List[str] = []
+
+    for rrf_score, cand in scored:
+        texto = cand["contenido"]
+        if texto in contenidos_seleccionados:
+            continue
+        # Deduplicación semántica solo para hechos con embedding
+        if cand.get("embedding") is not None and embeddings_seleccionados:
+            vec_c = cand["embedding"]
+            for vec_prev in embeddings_seleccionados:
+                if float(np.dot(vec_c, vec_prev)) > 0.85:
+                    break
+            else:
+                seleccionados.append({**cand, "score_hibrido": round(rrf_score, 6)})
+                embeddings_seleccionados.append(vec_c)
+                contenidos_seleccionados.append(texto)
+        else:
+            seleccionados.append({**cand, "score_hibrido": round(rrf_score, 6)})
+            if cand.get("embedding") is not None:
+                embeddings_seleccionados.append(cand["embedding"])
+            contenidos_seleccionados.append(texto)
+        if len(seleccionados) >= top_k:
+            break
+
+    # ── Actualizar accesos en BD para los hechos seleccionados ────────────────
+    ids_hecho_sel = [c["id_hecho"] for c in seleccionados if c.get("id_hecho")]
+    if ids_hecho_sel:
+        ahora_iso = ahora.isoformat()
+        with _db_lock:
+            conn = _obtener_conexion_db()
+            try:
+                with conn:
+                    for id_h in ids_hecho_sel:
+                        conn.execute(
+                            "UPDATE hechos_cognitivos SET accesos = accesos + 1, ultimo_acceso = ? WHERE id_hecho = ?;",
+                            (ahora_iso, id_h)
+                        )
+            finally:
+                conn.close()
+
+    # Limpiar campos internos antes de retornar
+    return [
+        {k: v for k, v in c.items() if k not in ("embedding", "key", "id_hecho")}
+        for c in seleccionados
+    ]
 
 
 def recuperar_contexto_relevante(consulta_usuario: str, top_k: int = 3, umbral: float = 0.35) -> List[Dict[str, Any]]:
     """
-    Calcula similitud coseno vectorizada ponderada con Memory Decay (días de inactividad,
-    importancia y frecuencia de accesos). Actualiza accesos y ultimo_acceso de los seleccionados.
+    Delega en el motor híbrido (semántico + léxico FTS5 con fusión RRF).
+    Mantiene la firma original para compatibilidad con cerebro.py.
     """
-    vec_q = _calcular_embedding(consulta_usuario)
-    ahora = datetime.now()
-
-    with _db_lock:
-        conn = _obtener_conexion_db()
-        try:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT id_hecho, categoria, contenido, embedding, importancia, accesos, ultimo_acceso
-                FROM hechos_cognitivos
-                WHERE activo = 1;
-            """)
-            filas = cursor.fetchall()
-            if not filas:
-                return []
-
-            ids = []
-            vecs = []
-            metadatos = []
-
-            for f in filas:
-                ids.append(f["id_hecho"])
-                vecs.append(np.frombuffer(f["embedding"], dtype=np.float32))
-                metadatos.append({
-                    "id_hecho": f["id_hecho"],
-                    "categoria": f["categoria"],
-                    "contenido": f["contenido"],
-                    "importancia": float(f["importancia"]),
-                    "accesos": int(f["accesos"]),
-                    "ultimo_acceso": f["ultimo_acceso"]
-                })
-
-            matriz_vecs = np.vstack(vecs)
-            similitudes = np.dot(matriz_vecs, vec_q)
-
-            candidatos = []
-            for i, sim in enumerate(similitudes):
-                if sim < umbral:
-                    continue
-                meta = metadatos[i]
-                
-                try:
-                    dt_ultimo = datetime.fromisoformat(meta["ultimo_acceso"])
-                    dias_inactivo = max(0.0, (ahora - dt_ultimo).total_seconds() / 86400.0)
-                except Exception:
-                    dias_inactivo = 0.0
-
-                factor_tiempo = np.exp(-0.05 * dias_inactivo)
-                factor_importancia = 0.8 + (meta["importancia"] / 5.0) * 0.4
-                factor_accesos = 1.0 + min(0.3, np.log1p(meta["accesos"]) * 0.1)
-
-                score_final = float(sim * factor_tiempo * factor_importancia * factor_accesos)
-                candidatos.append((score_final, float(sim), meta))
-
-            candidatos.sort(key=lambda x: x[0], reverse=True)
-            seleccionados = candidatos[:top_k]
-
-            if seleccionados:
-                ahora_iso = ahora.isoformat()
-                with conn:
-                    for _, _, meta in seleccionados:
-                        conn.execute("""
-                            UPDATE hechos_cognitivos
-                            SET accesos = accesos + 1, ultimo_acceso = ?
-                            WHERE id_hecho = ?;
-                        """, (ahora_iso, meta["id_hecho"]))
-
-            return [
-                {
-                    "id_hecho": meta["id_hecho"],
-                    "categoria": meta["categoria"],
-                    "contenido": descifrar_texto(meta["contenido"]),
-                    "score_ponderado": round(score, 4),
-                    "similitud_base": round(sim_base, 4)
-                }
-                for score, sim_base, meta in seleccionados
-            ]
-        finally:
-            conn.close()
+    return recuperar_contexto_hibrido(consulta_usuario, top_k=top_k)
 
 
 def formatear_memoria_para_prompt(consulta_usuario: str) -> str:
     """
     Devuelve un bloque de texto compacto con datos relevantes de perfil_usuario.json
-    + los top_k hechos recuperados (o cadena vacía si no hay coincidencias).
+    + los top_k recuerdos recuperados etiquetados ([Hecho] / [Historial]),
+    con presupuesto estricto de 900 caracteres máximo.
     """
     perfil = cargar_perfil()
-    hechos = recuperar_contexto_relevante(consulta_usuario, top_k=3, umbral=0.35)
+    recuerdos = recuperar_contexto_relevante(consulta_usuario, top_k=3)
 
     partes = []
 
@@ -375,14 +641,20 @@ def formatear_memoria_para_prompt(consulta_usuario: str) -> str:
     if detalles_perfil:
         partes.append("[PERFIL DE USUARIO]:\n" + "\n".join(f"- {d}" for d in detalles_perfil))
 
-    if hechos:
-        lineas_hechos = [f"- [{h['categoria'].upper()}] {h['contenido']} (relevancia: {h['score_ponderado']})" for h in hechos]
-        partes.append("[MEMORIA RELEVANTE (RAG)]:\n" + "\n".join(lineas_hechos))
+    if recuerdos:
+        lineas = []
+        for r in recuerdos:
+            etiqueta = "[Hecho]" if r.get("fuente", "hecho") == "hecho" else "[Historial]"
+            lineas.append(f"- {etiqueta} {r['contenido']}")
+        partes.append("[MEMORIA RELEVANTE (RAG)]:\n" + "\n".join(lineas))
 
     if not partes:
         return ""
 
-    return "\n\n".join(partes)
+    bloque = "\n\n".join(partes)
+    if len(bloque) > 900:
+        bloque = bloque[:897].rstrip() + "..."
+    return bloque
 
 
 # =========================================================================
@@ -540,8 +812,7 @@ def registrar_uso_herramienta(nombre_herramienta: str, argumento: str = "") -> N
         perfil["rutinas_detectadas"] = rutinas
 
         try:
-            with open(PERFIL_PATH, "w", encoding="utf-8") as f:
-                json.dump(perfil, f, indent=2, ensure_ascii=False)
+            guardar_json_cifrado(PERFIL_PATH, perfil)
         except Exception as e:
             print(f"[RAG_MEMORIA] Error al registrar rutina: {e}")
 

@@ -34,6 +34,11 @@ class TurnoConversacional:
         self.timestamp = timestamp or datetime.now().isoformat()
 
     @property
+    def contenido(self) -> str:
+        """Alias de compatibilidad para self.texto."""
+        return self.texto
+
+    @property
     def longitud_caracteres(self) -> int:
         longitud = len(self.texto)
         if self.herramientas:
@@ -205,6 +210,15 @@ class BufferMemoriaCortoPlazo:
 
             return formato_openai
 
+    def obtener_ultimos_turnos(self, n: int = 3) -> List[TurnoConversacional]:
+        """
+        Devuelve una copia de los últimos n turnos conversacionales en RAM de forma thread-safe.
+        """
+        with self._lock:
+            if n <= 0:
+                return []
+            return list(self._turnos[-n:])
+
     def limpiar_buffer(self):
         """Libera de forma total y limpia todos los turnos almacenados en memoria RAM."""
         with self._lock:
@@ -287,6 +301,9 @@ def obtener_historial_formateado(
 
 def limpiar_buffer():
     memoria_activa.limpiar_buffer()
+
+def obtener_ultimos_turnos(n: int = 3) -> List[TurnoConversacional]:
+    return memoria_activa.obtener_ultimos_turnos(n)
 
 def obtener_resumen_sesion() -> Dict[str, Any]:
     return memoria_activa.obtener_resumen_sesion()

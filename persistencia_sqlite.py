@@ -379,6 +379,7 @@ def volcar_buffer_a_sqlite(id_sesion: str, buffer_ram) -> int:
         return 0
 
     turnos_volcados = 0
+    turnos_para_fts = []
     inicializar_seguridad()
     with _lock_db:
         try:
@@ -429,6 +430,12 @@ def volcar_buffer_a_sqlite(id_sesion: str, buffer_ram) -> int:
                         metadatos_str
                     )
                 )
+                if rol in ("user", "assistant") and texto_limpio and len(texto_limpio) >= 15:
+                    turnos_para_fts.append({
+                        "id_turno": cursor.lastrowid,
+                        "rol": rol,
+                        "texto": texto_limpio
+                    })
                 turnos_volcados += 1
 
             # Actualizar el contador de turnos totales en la sesión
@@ -448,6 +455,14 @@ def volcar_buffer_a_sqlite(id_sesion: str, buffer_ram) -> int:
                 conn.close()
             except Exception:
                 pass
+            turnos_para_fts = []
+
+    if turnos_para_fts:
+        try:
+            from rag_memoria import sincronizar_turnos_fts
+            sincronizar_turnos_fts(turnos_para_fts)
+        except Exception:
+            pass
 
     return turnos_volcados
 

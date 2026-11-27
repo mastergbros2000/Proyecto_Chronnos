@@ -597,7 +597,7 @@ def procesar_respuesta(comando):
             system_instruction=prompt_sistema_completo,
             tools=[
                 abrir_aplicacion, escribir_texto, presionar_tecla, cerrar_ventana,
-                listar_ventanas_activas, listar_ventanas_abiertas, obtener_ventana_activa,
+                listar_ventanas_activas, obtener_ventana_activa,
                 cerrar_ventana_especifica, cerrar_grupo_ventanas,
                 resolver_confirmacion_cierre, obtener_especificaciones_hardware,
                 consultar_estado_pc, subir_volumen, bajar_volumen, silenciar_audio, pausar_multimedia,
