@@ -7,6 +7,7 @@ import base64
 import io
 import re
 import queue
+from types import SimpleNamespace
 from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
@@ -98,7 +99,7 @@ client_gemini = genai.Client(api_key=GOOGLE_API_KEY, http_options=types.HttpOpti
 client_openrouter = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1", timeout=TIMEOUT_RED, max_retries=0) if OPENROUTER_API_KEY else None
 client_cohere = cohere.ClientV2(COHERE_API_KEY, timeout=TIMEOUT_RED) if COHERE_API_KEY else None
 client_hf = InferenceClient(api_key=HUGGINGFACE_API_KEY, timeout=TIMEOUT_RED) if HUGGINGFACE_API_KEY else None
-client_github = OpenAI(api_key=GITHUB_MODELS_API_KEY, base_url="https://models.inference.ai.azure.com", timeout=TIMEOUT_RED, max_retries=0) if GITHUB_MODELS_API_KEY else None
+client_github = OpenAI(api_key=GITHUB_MODELS_API_KEY, base_url="https://models.github.ai/inference", timeout=TIMEOUT_RED, max_retries=0) if GITHUB_MODELS_API_KEY else None
 client_sambanova = OpenAI(api_key=SAMBANOVA_API_KEY, base_url="https://api.sambanova.ai/v1", timeout=TIMEOUT_RED, max_retries=0) if SAMBANOVA_API_KEY else None
 
 # Modelos de Gemini (misma clave, cuota independiente por modelo).
@@ -399,12 +400,14 @@ def llamar_api_cohere(contenido_a_enviar, config_herramientas, modelo):
     if not client_cohere: raise Exception("API Key de Cohere no configurada")
     texto_prompt = contenido_a_enviar[0] if isinstance(contenido_a_enviar, list) else contenido_a_enviar
     mensajes = [{"role": "system", "content": _armar_prompt_sistema_actualizado()}, {"role": "user", "content": str(texto_prompt)}]
-    respuesta = client_cohere.chat(model=modelo, messages=mensajes)
-    class AdaptadorRespuestaCohere:
-        def __init__(self, texto):
-            self.text = texto
-            self.function_calls = None
-    return AdaptadorRespuestaCohere(respuesta.message.content[0].text)
+    kwargs = {"model": modelo, "messages": mensajes}
+    if config_herramientas:
+        # Cohere v2 usa el mismo esquema de tools que OpenAI.
+        kwargs["tools"] = _convertir_herramientas_a_json()
+    respuesta = client_cohere.chat(**kwargs)
+    # Con tool calls, content puede venir vacío; se normaliza al formato que espera AdaptadorRespuestaOpenAI.
+    texto = "".join(getattr(b, "text", "") or "" for b in (respuesta.message.content or []))
+    return AdaptadorRespuestaOpenAI(SimpleNamespace(content=texto, tool_calls=getattr(respuesta.message, "tool_calls", None)))
 
 def llamar_api_huggingface(contenido_a_enviar, config_herramientas, modelo):
     if not client_hf: raise Exception("API Key de Hugging Face no configurada")
@@ -1024,7 +1027,7 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
     modelo_gemini = MODELO_GEMINI_PRINCIPAL
     modelo_gemini_respaldo = MODELO_GEMINI_RESPALDO
     modelo_sambanova = "Meta-Llama-3.3-70B-Instruct"
-    modelo_github = "gpt-4o" if nivel_complejidad == "COMPLEJO" else "gpt-4o-mini"
+    modelo_github = "openai/gpt-4o" if nivel_complejidad == "COMPLEJO" else "openai/gpt-4o-mini"
     modelo_openrouter = "openrouter/free"
     modelo_cloudflare = "@cf/meta/llama-3.1-8b-instruct-fp8"
     modelo_cohere = "command-r-plus-08-2024" if nivel_complejidad == "COMPLEJO" else "command-r-08-2024"
@@ -1038,18 +1041,18 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
             {"nombre": f"OpenRouter ({modelo_openrouter})", "funcion": lambda cont, conf: llamar_api_openrouter(cont, conf, modelo_openrouter)},
             {"nombre": f"SambaNova ({modelo_sambanova})", "funcion": lambda cont, conf: llamar_api_sambanova(cont, conf, modelo_sambanova)},
             {"nombre": f"GitHub Models ({modelo_github})", "funcion": lambda cont, conf: llamar_api_github(cont, conf, modelo_github)},
-            {"nombre": f"Cohere ({modelo_cohere})", "funcion": lambda cont, conf: llamar_api_cohere(cont, conf, modelo_cohere)},
-            {"nombre": f"Hugging Face ({modelo_hf})", "funcion": lambda cont, conf: llamar_api_huggingface(cont, conf, modelo_hf)}
+            {"nombre": f"Hugging Face ({modelo_hf})", "funcion": lambda cont, conf: llamar_api_huggingface(cont, conf, modelo_hf)},
+            {"nombre": f"Cohere ({modelo_cohere})", "funcion": lambda cont, conf: llamar_api_cohere(cont, conf, modelo_cohere)}
         ]
     else:
         apis_a_probar = [
             {"nombre": f"Gemini ({modelo_gemini})", "funcion": lambda cont, conf: llamar_api_gemini(cont, conf, modelo_gemini)},
             {"nombre": f"GitHub Models ({modelo_github})", "funcion": lambda cont, conf: llamar_api_github(cont, conf, modelo_github)},
             {"nombre": f"SambaNova ({modelo_sambanova})", "funcion": lambda cont, conf: llamar_api_sambanova(cont, conf, modelo_sambanova)},
-            {"nombre": f"Cohere ({modelo_cohere})", "funcion": lambda cont, conf: llamar_api_cohere(cont, conf, modelo_cohere)},
             {"nombre": f"OpenRouter ({modelo_openrouter})", "funcion": lambda cont, conf: llamar_api_openrouter(cont, conf, modelo_openrouter)},
             {"nombre": f"Cloudflare ({modelo_cloudflare})", "funcion": lambda cont, conf: llamar_api_cloudflare(cont, conf, modelo_cloudflare)},
-            {"nombre": f"Hugging Face ({modelo_hf})", "funcion": lambda cont, conf: llamar_api_huggingface(cont, conf, modelo_hf)}
+            {"nombre": f"Hugging Face ({modelo_hf})", "funcion": lambda cont, conf: llamar_api_huggingface(cont, conf, modelo_hf)},
+            {"nombre": f"Cohere ({modelo_cohere})", "funcion": lambda cont, conf: llamar_api_cohere(cont, conf, modelo_cohere)}
         ]
     
     # Segundo modelo de Gemini como proveedor separado (misma clave, cuota propia), justo tras el principal
@@ -1059,7 +1062,7 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
 
     # Excluye modelos que no soportan llamadas a funciones JSON
     if config_herramientas:
-        apis_a_probar = [api for api in apis_a_probar if "Cloudflare" not in api['nombre'] and "Cohere" not in api['nombre'] and "Hugging Face" not in api['nombre']]
+        apis_a_probar = [api for api in apis_a_probar if "Cloudflare" not in api['nombre'] and "Hugging Face" not in api['nombre']]
     
     # Visión multimodality: solo Gemini y GitHub soportan imágenes en este pipeline
     if isinstance(contenido_a_enviar, list) and len(contenido_a_enviar) > 1:
