@@ -9,9 +9,7 @@ Actuar como Auditor de Software y Copiloto de Desarrollo para el Proyecto Chronn
    - Responder e interactuar SIEMPRE en español en todos los análisis, comentarios de código e informes.
 
 2. **Barrera de Desarrollo y Estado de Fases:**
-   - **Fases 1, 2 y 3:** COMPLETADAS.
-   - **Fase 4 - Partes 1 a 5 (`memoria.py`, `persistencia_sqlite.py`, `rag_memoria.py`, `seguridad_memoria.py`, Búsqueda Híbrida FTS5 + Re-ranking):** COMPLETADA AL 100%.
-   - **Fases 5, 6, 7 y Anexo:** BLOQUEADAS.
+- El estado de fases vigente está en `CLAUDE.md`, que es la fuente oficial. Resumen: Fases 1-4 COMPLETADAS, Fase 5 ACTIVA (por partes), Fases 6, 7 y Anexos BLOQUEADOS.
 
 3. **Preservación de Contratos y Esquemas JSON:**
    - NO modifiques firmas de funciones existentes ni alteres los esquemas JSON de *Function Calling* a menos que sea solicitado explícitamente.
@@ -22,7 +20,7 @@ Actuar como Auditor de Software y Copiloto de Desarrollo para el Proyecto Chronn
    - Obligatorio incluir la liberación limpia de recursos (`.close()`, `.unload()`, `.stop()`) en buffers de memoria RAM, hilos de audio (`pygame.mixer`) e instancias de Playwright para evitar fugas o procesos zombies.
 
 5. **Seguridad, Entorno Virtual y Cero Costos:**
-   - JAMÁS expongas, leas en texto plano para mostrar ni alteres las claves reales dentro del archivo `.env`.
+   - JAMÁS expongas, leas en texto plano para mostrar ni alteres las claves reales dentro del archivo `.env`, `.chronnos/` y `.master_key.dpapi`.
    - Toda ejecución de terminal o verificación de librerías debe utilizar estrictamente el intérprete del entorno virtual (`.\venv\Scripts\python.exe`).
    - Mantener el proyecto dentro del margen de librerías locales y cuotas gratuitas de APIs.
 
@@ -43,7 +41,7 @@ Actuar como Auditor de Software y Copiloto de Desarrollo para el Proyecto Chronn
      * Métricas de usabilidad y funcionalidad del sistema.
      * Monitoreo del entorno de ejecución y hardware.
      * Nivel de adaptabilidad y resiliencia del sistema.
-     * Sugerencias de mejoras futuras dentro de los límites de las Fases activas (1, 2 y 3).
+     * Sugerencias de mejoras futuras dentro de los límites de las fases activas según CLAUDE.md.
 
 
 9. **Idempotencia y Omisión de Tareas Ya Implementadas (Ahorro de Tokens y Prevención de Errores):**
@@ -55,3 +53,5 @@ Actuar como Auditor de Software y Copiloto de Desarrollo para el Proyecto Chronn
      * Validar la compilación con `.\venv\Scripts\python.exe -m py_compile`.
      * Completar o regenerar los informes técnicos pendientes en `..\informes_Chronnos\` en formato PDF, utilizando `reportlab.platypus.Paragraph` con `wordWrap='CJK'` y `repeatRows=1` en tablas para evitar desbordes.
      * Gestionar ramas `feature/...` y fusiones (`merge`) a `main` en GitHub, respetando `.gitignore`.
+
+11. **Métricas Honestas en Informes:** solo incluir porcentajes o tiempos efectivamente medidos, indicando el método (ej. '47/50 intentos'). Lo no medido se describe de forma cualitativa.

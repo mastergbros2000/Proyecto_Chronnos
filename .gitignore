@@ -21,3 +21,10 @@ captura_pantalla_temporal.jpg
 scratch_*.py
 *.tmp
 .vscode/
+
+# Fase 5: logs, empaquetado y configuración local de agentes
+logs/
+*.log
+build/
+dist/
+.claude/settings.local.json
