@@ -17,6 +17,10 @@ except ImportError:
     genai_types = None
 
 
+# Máximo de caracteres de un resultado de herramienta almacenado en el buffer de RAM.
+MAX_RESULTADO_HERRAMIENTA = 800
+
+
 class TurnoConversacional:
     """Representa una unidad atómica de interacción en la memoria a corto plazo."""
     def __init__(
@@ -117,6 +121,10 @@ class BufferMemoriaCortoPlazo:
         metadatos: Optional[Dict[str, Any]] = None
     ) -> TurnoConversacional:
         """Registra la ejecución y retorno de una herramienta física."""
+        # Un resultado largo (búsquedas de disco, lecturas) desplazaría todo el contexto: se trunca en el buffer.
+        resultado = str(resultado)
+        if len(resultado) > MAX_RESULTADO_HERRAMIENTA:
+            resultado = resultado[:MAX_RESULTADO_HERRAMIENTA] + "… [truncado]"
         with self._lock:
             self._ultimo_acceso = datetime.now()
             meta = dict(metadatos or {})

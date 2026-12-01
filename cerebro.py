@@ -546,6 +546,21 @@ def _clasificar_confirmacion_guardado(texto: str) -> str | None:
         return "descartar"
     return None
 
+def _registrar_ruta_accion(fn: str, args: dict, resultado: str):
+    """Deja en el buffer un turno breve con la última ruta guardada/abierta para responder
+    '¿dónde guardaste ese archivo?' sin buscar en disco."""
+    ruta = ""
+    verbo = ""
+    guardada = obtener_ultima_ruta_guardada()
+    if fn == "resolver_confirmacion_cierre" and guardada and guardada in resultado:
+        ruta, verbo = guardada, "Guardé el archivo en"
+    elif fn == "crear_o_modificar_archivo" and "con éxito" in resultado:
+        ruta, verbo = str(args.get("ruta", "")), "Escribí el archivo en"
+    elif fn == "leer_archivo_local" and not resultado.lower().startswith("error"):
+        ruta, verbo = str(args.get("ruta", "")), "Abrí el archivo"
+    if ruta:
+        agregar_turno_asistente(f"[Acción] {verbo}: {ruta}")
+
 def _extraer_destino_guardado(texto: str) -> str:
     """Devuelve el texto si menciona nombre/carpeta/ruta de guardado; '' si solo dice 'guárdalo'."""
     if (re.search(r"\b(?:como|llam\w*|nombre)\b", texto, re.IGNORECASE)
@@ -1022,6 +1037,7 @@ def procesar_respuesta(comando):
                 pasos_resumen.append(res_accion)
                 # Registrar el resultado de la herramienta en memoria a corto plazo
                 agregar_resultado_herramienta(fc.name, res_accion, args=args)
+                _registrar_ruta_accion(fc.name, args, res_accion)
                 # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación
                 try:
                     arg_principal = next(iter(args.values()), "") if args else ""
