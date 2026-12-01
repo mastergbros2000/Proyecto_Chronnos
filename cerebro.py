@@ -7,6 +7,7 @@ import base64
 import io
 import re
 import queue
+import unicodedata
 from types import SimpleNamespace
 from pathlib import Path
 from dotenv import load_dotenv
@@ -35,6 +36,8 @@ from control_sistema import (
     cerrar_ventana_especifica,
     cerrar_grupo_ventanas,
     resolver_confirmacion_cierre,
+    estado_guardado_pendiente,
+    obtener_ultima_ruta_guardada,
     obtener_especificaciones_hardware
 )
 from navegador_web import (
@@ -236,6 +239,7 @@ def _armar_prompt_sistema_actualizado() -> str:
         f"- Para cerrar cualquier ventana específica o grupo de ventanas, invoca 'cerrar_ventana_especifica' o 'cerrar_grupo_ventanas'.\n"
         f"- Ante un retorno de 'REQUIERE_CONFIRMACION_GUARDADO', pregunta al usuario si desea Guardar, No guardar / Descartar o Cancelar.\n"
         f"- Cuando el usuario responda a esa pregunta con 'guardar', 'descartar', 'no guardar' o 'cancelar', invoca 'resolver_confirmacion_cierre'.\n"
+        f"- Ante 'REQUIERE_NOMBRE_GUARDADO', pregunta nombre y carpeta; al responder, invoca 'resolver_confirmacion_cierre' con accion 'guardar' y ruta_guardado con lo dicho. Dile al usuario la ruta completa que devuelva la herramienta.\n"
         f"- Para consultar especificaciones detalladas de hardware (CPU, GPU, RAM, placa), invoca 'obtener_especificaciones_hardware'.\n"
     )
 
@@ -484,20 +488,71 @@ _PATRONES_CAMARA = [
 def _pide_camara(texto: str) -> bool:
     return any(re.search(p, texto) for p in _PATRONES_CAMARA)
 
+_NEGADORES_GUARDADO = frozenset({"no", "sin", "nunca", "ni", "tampoco"})
+_RELLENO_GUARDADO = frozenset({"eh", "ehh", "ehm", "mm", "mmm", "bueno", "pues", "este", "ya", "oye", "okay"})
+VENTANA_NEGACION = 4  # palabras previas a la raíz verbal en las que una negación se considera aplicada
+
+def _sin_tildes(texto: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", texto) if unicodedata.category(c) != "Mn")
+
+def _tipo_verbo_guardado(tok: str) -> str | None:
+    """Raíz verbal (con formas conjugadas y enclíticos): 'C' cancelar, 'D' descartar, 'G' guardar."""
+    if re.fullmatch(r"cancel\w*", tok):
+        return "C"
+    if re.fullmatch(r"(?:descart|desech|borr|elimin)\w*|tir(?:a|e|ar)(?:l[oa]s?)?", tok):
+        return "D"
+    if re.fullmatch(r"guard\w*", tok):
+        return "G"
+    return None
+
 def _clasificar_confirmacion_guardado(texto: str) -> str | None:
-    """Clasifica la respuesta a '¿Deseas guardar?' -> 'descartar' | 'cancelar' | 'guardar' | None (ambigua)."""
-    if _tiene_palabra(texto, ["no guardar", "sin guardar", "descartar", "desechar"]):
-        return "descartar"
-    if _tiene_palabra(texto, ["cancelar"]):
+    """
+    Clasifica la respuesta a '¿Deseas guardar?' -> 'descartar' | 'cancelar' | 'guardar' | None (ambigua).
+    Usa raíces verbales + negación (hasta VENTANA_NEGACION palabras antes, sin cruzar comas/puntos).
+    Negación sobre 'guardar' = descartar. Cancelar prima sobre todo; descartar+guardar sin negación = ambiguo.
+    """
+    t = _sin_tildes((texto or "").lower())
+    hay_c = hay_d = hay_g = ambiguo = False
+    todas = []
+    for clausula in re.split(r"[,;.:!?¿¡]+", t):
+        toks = re.findall(r"[a-zñ0-9']+", clausula)
+        todas.extend(toks)
+        for i, tok in enumerate(toks):
+            tipo = _tipo_verbo_guardado(tok)
+            if not tipo:
+                continue
+            negado = any(p in _NEGADORES_GUARDADO for p in toks[max(0, i - VENTANA_NEGACION):i])
+            if tipo == "G":
+                if negado: hay_d = True
+                else: hay_g = True
+            elif tipo == "D":
+                if negado: ambiguo = True      # 'no lo descartes' = mantener: no se asume nada
+                else: hay_d = True
+            else:
+                if negado: ambiguo = True      # 'no canceles'
+                else: hay_c = True
+    if hay_c:
         return "cancelar"
-    if _tiene_palabra(texto, ["guardar", "guárdalo", "guardalo", "sí"]):
+    if ambiguo or (hay_d and hay_g):
+        return None
+    if hay_d:
+        return "descartar"
+    if hay_g:
         return "guardar"
-    solo = " ".join(re.findall(r'\w+', texto))
-    if solo == "si":
+    filtradas = [w for w in todas if w not in _RELLENO_GUARDADO]
+    if filtradas and set(filtradas) <= {"si", "claro", "dale", "vale", "ok", "por", "favor", "gracias"} and set(filtradas) - {"por", "favor", "gracias"}:
         return "guardar"
-    if solo in ("no", "no gracias"):
+    if filtradas and "no" in filtradas and set(filtradas) <= {"no", "gracias", "por", "favor"}:
         return "descartar"
     return None
+
+def _extraer_destino_guardado(texto: str) -> str:
+    """Devuelve el texto si menciona nombre/carpeta/ruta de guardado; '' si solo dice 'guárdalo'."""
+    if (re.search(r"\b(?:como|llam\w*|nombre)\b", texto, re.IGNORECASE)
+            or re.search(r"\b(?:escritorio|desktop|documentos|documents|descargas|downloads)\b", texto, re.IGNORECASE)
+            or re.search(r"[a-zA-Z]:[\\/]", texto)):
+        return texto.strip()
+    return ""
 
 def _clave_consulta_estado(comando_limpio: str) -> str | None:
     """Identifica consultas directas de estado inmediato elegibles para respuesta instantánea en caché."""
@@ -757,14 +812,22 @@ def procesar_respuesta(comando):
             ultimo_asistente = turno.contenido.lower()
             break
     
-    if "cambios sin guardar" in ultimo_asistente or "¿deseas guardar" in ultimo_asistente:
+    fase_guardado = estado_guardado_pendiente()
+    if fase_guardado and ("cambios sin guardar" in ultimo_asistente or "¿deseas guardar" in ultimo_asistente
+                          or "con qué nombre" in ultimo_asistente):
         comando_directo = comando_limpio.strip()
-        # Principio: ante la duda NUNCA descartar. Orden de evaluación fijo.
+        # Principio: ante la duda NUNCA descartar. Cancelar > descartar > guardar; ambiguo -> repreguntar.
         accion_conf = _clasificar_confirmacion_guardado(comando_directo)
-        if accion_conf:
+        if fase_guardado == "nombre" and accion_conf not in ("cancelar", "descartar"):
+            # Se pidió nombre/carpeta: la respuesta completa es el destino (conserva mayúsculas).
+            res_res = resolver_confirmacion_cierre("guardar", comando.strip())
+        elif accion_conf == "guardar":
+            res_res = resolver_confirmacion_cierre("guardar", _extraer_destino_guardado(comando) or None)
+        elif accion_conf:
             res_res = resolver_confirmacion_cierre(accion_conf)
         else:
             res_res = "No te entendí. ¿Deseas guardar los cambios, descartarlos o cancelar?"
+        res_res = res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
         agregar_turno_asistente(res_res)
         return res_res
     
@@ -968,8 +1031,9 @@ def procesar_respuesta(comando):
                     pass
                 if img:
                     imagen_contexto = img
-                if "REQUIERE_CONFIRMACION_GUARDADO" in res_accion:
-                    pregunta_cierre = res_accion.replace("REQUIERE_CONFIRMACION_GUARDADO:", "").strip()
+                if "REQUIERE_CONFIRMACION_GUARDADO" in res_accion or "REQUIERE_NOMBRE_GUARDADO" in res_accion:
+                    pregunta_cierre = (res_accion.replace("REQUIERE_CONFIRMACION_GUARDADO:", "")
+                                       .replace("REQUIERE_NOMBRE_GUARDADO:", "").strip())
                     agregar_turno_asistente(pregunta_cierre, herramientas=pasos_resumen)
                     return pregunta_cierre
 

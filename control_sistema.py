@@ -431,11 +431,11 @@ def _norm_boton(texto: str) -> str:
     t = (texto or "").replace("&", "").replace("’", "'").strip().lower()
     return "".join(c for c in unicodedata.normalize("NFD", t) if unicodedata.category(c) != "Mn")
 
-def _fijar_pendiente(hwnd: int, pid: int, titulo: str, fase: str = "confirmar", dialogo: int = 0):
+def _fijar_pendiente(hwnd: int, pid: int, titulo: str, fase: str = "confirmar", dialogo: int = 0, carpeta: str = ""):
     global _CIERRE_PENDIENTE
     with _ESTADO_LOCK:
         _CIERRE_PENDIENTE = {"hwnd": hwnd, "pid": pid, "titulo": titulo,
-                             "fase": fase, "dialogo": dialogo, "ts": time.time()}
+                             "fase": fase, "dialogo": dialogo, "carpeta": carpeta, "ts": time.time()}
 
 def _leer_pendiente() -> dict | None:
     with _ESTADO_LOCK:
@@ -612,7 +612,7 @@ def _interpretar_destino(texto: str):
             break
 
     nombre = None
-    m = re.search(r"\b(?:como|llamad[oa]|con el nombre(?: de)?|con nombre|de nombre|nombre)\s+(.+)$", t, re.IGNORECASE)
+    m = re.search(r"\b(?:como|llam\w*|con el nombre(?: de)?|con nombre|de nombre|nombre)\s+(.+)$", t, re.IGNORECASE)
     if m:
         nombre = m.group(1)
         if alias_usado:  # quita una carpeta final: 'quien soy en el escritorio'
@@ -649,8 +649,11 @@ def _completar_guardar_como(pend: dict, destino: str) -> str:
         _limpiar_pendiente()
         return "El diálogo 'Guardar como' ya no está abierto. No he pulsado nada."
     carpeta, nombre = _interpretar_destino(destino)
+    carpeta = carpeta or pend.get("carpeta") or None   # carpeta dicha en un turno anterior
     if not nombre:
-        _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre", dialogo=dlg)
+        _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre", dialogo=dlg, carpeta=carpeta or "")
+        if carpeta:
+            return f"REQUIERE_NOMBRE_GUARDADO: ¿Con qué nombre lo guardo en {carpeta}?"
         return _MSG_PEDIR_NOMBRE
     carpeta = carpeta or _carpeta_conocida("docs")
     if not os.path.isdir(carpeta):
