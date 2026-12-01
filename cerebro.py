@@ -106,7 +106,7 @@ client_sambanova = OpenAI(api_key=SAMBANOVA_API_KEY, base_url="https://api.samba
 MODELO_GEMINI_PRINCIPAL = "gemini-3.6-flash"
 # Completar con un modelo "flash" listado por: python scratch_test_gemini.py --listar
 # Vacío = no se agrega el respaldo a la cascada.
-MODELO_GEMINI_RESPALDO = ""
+MODELO_GEMINI_RESPALDO = "gemini-3.5-flash-lite"
 
 # penalizaciones_api[nombre] = instante (time.time()) en que vence la penalización.
 penalizaciones_api = {}
@@ -180,6 +180,7 @@ PROMPT_SISTEMA_BASE = (
     "4. Tus respuestas se escuchan en voz alta: no uses markdown, listas ni símbolos; responde en frases naturales.\n"
     "5. Si el usuario pide apagar, cerrar o desconectar el sistema o a Chronnos, usa 'apagar_chronnos' (NO apaga el PC). "
     "Si pide que descanses o te quedes en segundo plano, usa 'entrar_en_reposo'.\n"
+    "6. Si la orden es incompleta o ambigua (falta el objeto, ej. 'cierra la', 'abre el'), pregunta antes de llamar una herramienta.\n"
 )
 
 # Órdenes de ciclo de vida solicitadas por el LLM; main.py las consume tras procesar_respuesta().
@@ -249,7 +250,7 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "abrir_aplicacion", "description": "Abre programas locales de Windows (Bloc de notas, Calculadora, Paint, Terminal).", "parameters": {"type": "object", "properties": {"aplicacion": {"type": "string"}}, "required": ["aplicacion"]}}},
         {"type": "function", "function": {"name": "escribir_texto", "description": "Escribe texto en la aplicacion activa.", "parameters": {"type": "object", "properties": {"texto": {"type": "string"}}, "required": ["texto"]}}},
         {"type": "function", "function": {"name": "presionar_tecla", "description": "Presiona una tecla especial.", "parameters": {"type": "object", "properties": {"tecla": {"type": "string"}}, "required": ["tecla"]}}},
-        {"type": "function", "function": {"name": "cerrar_ventana", "description": "Cierra la aplicación activa o una ventana específica por nombre.", "parameters": {"type": "object", "properties": {"nombre_ventana": {"type": "string", "description": "Nombre o patrón opcional de la ventana a cerrar."}}}}},
+        {"type": "function", "function": {"name": "cerrar_ventana", "description": "Cierra una ventana identificada por nombre. NUNCA cierra la ventana activa por defecto: si el usuario no dijo qué ventana cerrar, NO llames esta herramienta y pregúntale.", "parameters": {"type": "object", "properties": {"nombre_ventana": {"type": "string", "description": "Nombre o patrón de la ventana a cerrar (obligatorio; ej. 'calculadora')."}}, "required": ["nombre_ventana"]}}},
         {"type": "function", "function": {"name": "listar_ventanas_activas", "description": "Lista todas las ventanas visibles actualmente abiertas en el escritorio de Windows.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "obtener_ventana_activa", "description": "Obtiene los datos de la ventana que actualmente tiene el foco en primer plano.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "cerrar_ventana_especifica", "description": "Cierra una ventana específica identificada por coincidencia de nombre en su título o proceso.", "parameters": {"type": "object", "properties": {"nombre_o_patron": {"type": "string", "description": "Texto presente en el título o proceso de la ventana a cerrar."}}, "required": ["nombre_o_patron"]}}},

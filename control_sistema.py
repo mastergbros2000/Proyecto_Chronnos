@@ -252,27 +252,62 @@ def _detectar_dialogo_modal(hwnd_padre: int, pid_padre: int) -> bool:
         
     return dialogo_encontrado
 
+# Procesos que NINGUNA herramienta puede cerrar (editor, terminales e intérprete donde corre Chronnos).
+PROCESOS_PROTEGIDOS = frozenset({
+    "code.exe", "code - insiders.exe", "cursor.exe",
+    "windowsterminal.exe", "wt.exe", "openconsole.exe", "conhost.exe",
+    "powershell.exe", "pwsh.exe", "cmd.exe",
+    "python.exe", "pythonw.exe", "py.exe",
+})
+
+def _pids_propios() -> set[int]:
+    """PID del proceso de Chronnos y de toda su cadena de procesos padre (terminal, VS Code, etc.)."""
+    pids = {os.getpid()}
+    try:
+        for ancestro in psutil.Process(os.getpid()).parents():
+            pids.add(ancestro.pid)
+    except (psutil.NoSuchProcess, psutil.AccessDenied) as e:
+        print(f"[Protección de ventanas: no se pudo leer la cadena de padres]: {e}")
+    return pids
+
+def _es_ventana_protegida(proceso: str, pid: int) -> bool:
+    """True si la ventana pertenece a un proceso protegido o al propio Chronnos (PID o ancestros)."""
+    if (proceso or "").lower() in PROCESOS_PROTEGIDOS:
+        return True
+    return bool(pid) and pid in _pids_propios()
+
+def _mensaje_protegida(titulo: str) -> str:
+    return (f"No puedo cerrar '{titulo}': es una ventana protegida (editor, terminal o el propio Chronnos). "
+            f"No la he tocado.")
+
 def cerrar_ventana_especifica(nombre_o_patron: str) -> str:
     """
     Cierra de forma segura una ventana coincidente con el nombre o patrón indicado.
     Implementa el protocolo Human-in-the-Loop ante cambios sin guardar.
+    Nunca cierra ventanas protegidas (VS Code, terminales, Python, el propio Chronnos).
     """
+    patron_min = (nombre_o_patron or "").lower().strip()
+    if not patron_min:
+        return "¿Qué ventana quieres que cierre?"
+
     ventanas = listar_ventanas_activas()
-    patron_min = nombre_o_patron.lower().strip()
-    
+
     coincidencias = [
-        v for v in ventanas 
+        v for v in ventanas
         if patron_min in v["titulo"].lower() or patron_min in v["proceso"].lower()
     ]
-    
+
     if not coincidencias:
         return f"No se encontró ninguna ventana activa que coincida con '{nombre_o_patron}'."
-        
+
     target = coincidencias[0]
     hwnd = target["hwnd"]
     titulo = target["titulo"]
     pid = target["pid"]
-    
+
+    if _es_ventana_protegida(target["proceso"], pid):
+        return _mensaje_protegida(titulo)
+
     try:
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
@@ -296,7 +331,10 @@ def cerrar_ventana_especifica(nombre_o_patron: str) -> str:
     if not win32gui.IsWindow(hwnd):
         return f"He cerrado la ventana '{titulo}' exitosamente."
         
-    # Segundo intento con Alt+F4 si sigue abierta y no hay modal visible
+    # Segundo intento con Alt+F4 solo si el foco está realmente en la ventana objetivo
+    # (si SetForegroundWindow falló, Alt+F4 cerraría otra ventana, p. ej. VS Code).
+    if win32gui.GetForegroundWindow() != hwnd:
+        return f"He enviado la orden de cierre para '{titulo}', pero la ventana sigue abierta."
     pyautogui.hotkey('alt', 'f4')
     time.sleep(0.4)
     if _detectar_dialogo_modal(hwnd, pid):
@@ -321,8 +359,12 @@ def cerrar_grupo_ventanas(nombre_o_patron: str) -> str:
         
     cerradas = []
     pendientes_confirmacion = []
-    
-    for v in coincidencias:
+
+    candidatas = [v for v in coincidencias if not _es_ventana_protegida(v["proceso"], v["pid"])]
+    if not candidatas:
+        return _mensaje_protegida(coincidencias[0]["titulo"])
+
+    for v in candidatas:
         res = cerrar_ventana_especifica(v["titulo"])
         if "REQUIERE_CONFIRMACION_GUARDADO" in res:
             pendientes_confirmacion.append(v["titulo"])
@@ -655,15 +697,12 @@ def presionar_tecla(tecla: str) -> str:
 
 def cerrar_ventana(nombre_ventana: str = None) -> str:
     """
-    Cierra la ventana activa (en primer plano) por defecto o, si se especifica nombre_ventana,
-    la ventana que coincida con ese título/patrón utilizando cerrar_ventana_especifica().
+    Cierra la ventana cuyo título o proceso coincida con nombre_ventana (OBLIGATORIO).
+    Nunca cierra la ventana activa por defecto: si falta el nombre, devuelve una pregunta.
     """
     if nombre_ventana and nombre_ventana.strip():
         return cerrar_ventana_especifica(nombre_ventana)
-    print(f"\n[Sistema: Cerrando ventana activa...]")
-    time.sleep(0.1)
-    pyautogui.hotkey('alt', 'f4')
-    return "He cerrado la ventana activa."
+    return "¿Qué ventana quieres que cierre?"
 
 def subir_volumen() -> str:
     """Aumenta el volumen general del sistema."""

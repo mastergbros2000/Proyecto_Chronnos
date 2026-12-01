@@ -19,6 +19,9 @@ pygame.mixer.init()
 reproduciendo_audio = False
 interrupcion_solicitada = False
 
+# Silencio (s) que cierra una frase en modo comando; evita cortar órdenes como "cierra la calculadora".
+PAUSA_COMANDO_S = 0.8
+
 def _crear_chime_wav(frecuencias: list[tuple[float, float]], duracion_total: float = 0.15) -> io.BytesIO:
     """Genera en memoria RAM un micro-buffer WAV senoidal con envolvente suave para chimes en 0 ms."""
     samplerate = 22050
@@ -316,7 +319,7 @@ def escuchar(silencioso=False, es_wake_word=False) -> str | None:
                 reconocedor.adjust_for_ambient_noise(fuente, duration=0.2)
                 reconocedor.dynamic_energy_threshold = True
                 reconocedor.energy_threshold = 1200
-                reconocedor.pause_threshold = 1.2
+                reconocedor.pause_threshold = PAUSA_COMANDO_S
                 reconocedor.non_speaking_duration = 0.5
                 timeout_escucha = 5.0
                 limite_tiempo_frase = 10.0
