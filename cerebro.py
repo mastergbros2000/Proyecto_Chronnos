@@ -1124,6 +1124,18 @@ def procesar_respuesta(comando):
 
     return _generador_con_historial()
 
+def procesar_respuesta_texto(comando: str) -> str:
+    """
+    Punto de entrada por TEXTO para pruebas automáticas (sin voz ni TTS). Ejecuta exactamente el mismo
+    flujo que procesar_respuesta() y, si devuelve un generador de oraciones, lo consume y lo une.
+    No forma parte del flujo de voz de main.py.
+    """
+    interrupcion_stream.clear()
+    respuesta = procesar_respuesta(comando)
+    if isinstance(respuesta, str):
+        return respuesta
+    return " ".join(respuesta)
+
 def generar_con_respaldo(contenido_a_enviar, config_herramientas):
     global penalizaciones_api, _ultimo_proveedor_sano
     texto_prompt = contenido_a_enviar[0] if isinstance(contenido_a_enviar, list) else contenido_a_enviar

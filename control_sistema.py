@@ -630,6 +630,16 @@ def _sanear_nombre(nombre: str) -> str | None:
         n += ".txt"
     return n
 
+def _leer_texto_control(h: int) -> str:
+    """Texto de un control Edit de OTRO proceso con WM_GETTEXT (GetWindowText devuelve '' en esos controles)."""
+    enviar = ctypes.windll.user32.SendMessageW
+    enviar.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p]
+    enviar.restype = ctypes.c_ssize_t
+    n = enviar(h, win32con.WM_GETTEXTLENGTH, 0, None)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    enviar(h, win32con.WM_GETTEXT, n + 1, ctypes.cast(buf, ctypes.c_void_p))
+    return buf.value
+
 def _editor_nombre(dialogo: int) -> int:
     """Control Edit del nombre de archivo en 'Guardar como' (id 1001 o hijo de ComboBox). 0 si no hay."""
     editores = [h for h, _ in _hijos_clase(dialogo, "Edit")]
@@ -664,7 +674,7 @@ def _completar_guardar_como(pend: dict, destino: str) -> str:
     if not edit:
         return "No encontré el cuadro de nombre en 'Guardar como'. Lo dejo como está."
     win32gui.SendMessage(edit, win32con.WM_SETTEXT, 0, ruta)
-    if win32gui.GetWindowText(edit) != ruta:
+    if _leer_texto_control(edit) != ruta:
         return "No pude escribir el nombre en 'Guardar como'. Lo dejo como está."
 
     r = _pulsar_boton(dlg, "guardar")
