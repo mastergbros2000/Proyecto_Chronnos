@@ -25,6 +25,11 @@ PAUSA_COMANDO_S = 1.2
 # Imprime el energy_threshold en modo comando (tras calibrar y tras listen) para diagnosticar cortes de frase.
 DIAGNOSTICO_AUDIO = True
 
+# Umbral de energía en modo comando relativo al ruido ambiente: clamp(calibrado * FACTOR, MIN, MAX).
+FACTOR_UMBRAL = 2.5
+UMBRAL_MIN = 400
+UMBRAL_MAX = 900
+
 def _crear_chime_wav(frecuencias: list[tuple[float, float]], duracion_total: float = 0.15) -> io.BytesIO:
     """Genera en memoria RAM un micro-buffer WAV senoidal con envolvente suave para chimes en 0 ms."""
     samplerate = 22050
@@ -322,7 +327,7 @@ def escuchar(silencioso=False, es_wake_word=False) -> str | None:
                 reconocedor.adjust_for_ambient_noise(fuente, duration=0.2)
                 umbral_calibrado = reconocedor.energy_threshold
                 reconocedor.dynamic_energy_threshold = True
-                reconocedor.energy_threshold = 1200
+                reconocedor.energy_threshold = max(UMBRAL_MIN, min(UMBRAL_MAX, umbral_calibrado * FACTOR_UMBRAL))
                 if DIAGNOSTICO_AUDIO:
                     print(f"[Diagnóstico audio] umbral tras adjust_for_ambient_noise={umbral_calibrado:.0f}, "
                           f"umbral aplicado={reconocedor.energy_threshold:.0f}, pausa={PAUSA_COMANDO_S}s")

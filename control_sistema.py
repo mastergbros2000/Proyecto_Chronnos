@@ -252,6 +252,32 @@ def _detectar_dialogo_modal(hwnd_padre: int, pid_padre: int) -> bool:
         
     return dialogo_encontrado
 
+def _ventana_sigue_abierta(hwnd: int) -> bool:
+    """True solo si el hwnd existe, es visible y no está oculto por DWM (cloaked).
+    Descarta el marco ApplicationFrameHost residual que dejan las apps UWP al cerrarse."""
+    if not win32gui.IsWindow(hwnd) or not win32gui.IsWindowVisible(hwnd):
+        return False
+    cloaked = ctypes.c_int(0)
+    try:
+        ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+        if cloaked.value != 0:
+            return False
+    except OSError as e:
+        print(f"[Cierre: DwmGetWindowAttribute no disponible]: {e}")
+    return True
+
+def _esperar_cierre_o_dialogo(hwnd: int, pid: int, max_s: float = 2.0, intervalo: float = 0.15) -> str:
+    """Polling del mismo hwnd. Devuelve 'cerrada', 'dialogo' (confirmación de guardado) o 'abierta'."""
+    limite = time.time() + max_s
+    while True:
+        if not _ventana_sigue_abierta(hwnd):
+            return "cerrada"
+        if _detectar_dialogo_modal(hwnd, pid):
+            return "dialogo"
+        if time.time() >= limite:
+            return "abierta"
+        time.sleep(intervalo)
+
 # Procesos que NINGUNA herramienta puede cerrar (editor, terminales e intérprete donde corre Chronnos).
 PROCESOS_PROTEGIDOS = frozenset({
     "code.exe", "code - insiders.exe", "cursor.exe",
@@ -316,30 +342,31 @@ def cerrar_ventana_especifica(nombre_o_patron: str) -> str:
     except Exception:
         pass
         
-    # 1. Enviar cierre suave (WM_CLOSE / Alt+F4) y esperar 300-500 ms
+    # 1. Enviar cierre suave (WM_CLOSE / Alt+F4)
     try:
         win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-    except Exception:
+    except Exception as e:
+        print(f"[Cierre: PostMessage falló, uso Alt+F4]: {e}")
         pyautogui.hotkey('alt', 'f4')
-        
-    time.sleep(0.4)
-    
-    # 2. Inspeccionar si surgió un diálogo modal hijo de confirmación de guardado
-    if _detectar_dialogo_modal(hwnd, pid):
-        return f"REQUIERE_CONFIRMACION_GUARDADO: La ventana '{titulo}' contiene cambios sin guardar. ¿Deseas Guardar, No guardar / Descartar o Cancelar?"
-        
-    if not win32gui.IsWindow(hwnd):
+
+    # 2. Polling: esperar a que la ventana desaparezca o surja un diálogo modal de guardado.
+    estado = _esperar_cierre_o_dialogo(hwnd, pid)
+    if estado == "cerrada":
         return f"He cerrado la ventana '{titulo}' exitosamente."
-        
+    if estado == "dialogo":
+        return f"REQUIERE_CONFIRMACION_GUARDADO: La ventana '{titulo}' contiene cambios sin guardar. ¿Deseas Guardar, No guardar / Descartar o Cancelar?"
+
     # Segundo intento con Alt+F4 solo si el foco está realmente en la ventana objetivo
     # (si SetForegroundWindow falló, Alt+F4 cerraría otra ventana, p. ej. VS Code).
     if win32gui.GetForegroundWindow() != hwnd:
         return f"He enviado la orden de cierre para '{titulo}', pero la ventana sigue abierta."
     pyautogui.hotkey('alt', 'f4')
-    time.sleep(0.4)
-    if _detectar_dialogo_modal(hwnd, pid):
+    estado = _esperar_cierre_o_dialogo(hwnd, pid)
+    if estado == "cerrada":
+        return f"He cerrado la ventana '{titulo}' exitosamente."
+    if estado == "dialogo":
         return f"REQUIERE_CONFIRMACION_GUARDADO: La ventana '{titulo}' contiene cambios sin guardar. ¿Deseas Guardar, No guardar / Descartar o Cancelar?"
-        
+
     return f"He enviado la orden de cierre para '{titulo}'."
 
 def cerrar_grupo_ventanas(nombre_o_patron: str) -> str:
