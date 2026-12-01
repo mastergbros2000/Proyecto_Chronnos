@@ -7,6 +7,8 @@ import psutil
 import os
 import ctypes
 import threading
+import re
+import unicodedata
 import pygetwindow as gw
 import win32gui
 import win32con
@@ -354,6 +356,7 @@ def cerrar_ventana_especifica(nombre_o_patron: str) -> str:
     if estado == "cerrada":
         return f"He cerrado la ventana '{titulo}' exitosamente."
     if estado == "dialogo":
+        _fijar_pendiente(hwnd, pid, titulo)
         return f"REQUIERE_CONFIRMACION_GUARDADO: La ventana '{titulo}' contiene cambios sin guardar. ¿Deseas Guardar, No guardar / Descartar o Cancelar?"
 
     # Segundo intento con Alt+F4 solo si el foco está realmente en la ventana objetivo
@@ -365,6 +368,7 @@ def cerrar_ventana_especifica(nombre_o_patron: str) -> str:
     if estado == "cerrada":
         return f"He cerrado la ventana '{titulo}' exitosamente."
     if estado == "dialogo":
+        _fijar_pendiente(hwnd, pid, titulo)
         return f"REQUIERE_CONFIRMACION_GUARDADO: La ventana '{titulo}' contiene cambios sin guardar. ¿Deseas Guardar, No guardar / Descartar o Cancelar?"
 
     return f"He enviado la orden de cierre para '{titulo}'."
@@ -404,54 +408,223 @@ def cerrar_grupo_ventanas(nombre_o_patron: str) -> str:
         
     return f"Se han cerrado {len(cerradas)} ventana(s) correspondientes a '{nombre_o_patron}'."
 
+# -------------------------------------------------------------------------
+# Resolución de la confirmación de guardado SIN TECLADO: se localiza el diálogo
+# (#32770) de la ventana objetivo y se pulsa el botón con BM_CLICK. Si no se
+# encuentra el diálogo o el botón, se informa y NO se pulsa ninguna tecla.
+# -------------------------------------------------------------------------
+
+_ESTADO_LOCK = threading.Lock()
+_CIERRE_PENDIENTE: dict | None = None   # {hwnd, pid, titulo, fase: 'confirmar'|'nombre', dialogo, ts}
+_ULTIMA_RUTA_GUARDADA = ""
+_PENDIENTE_TTL_S = 180
+
+_BOTONES = {
+    "guardar": {"guardar", "save", "si", "yes"},
+    "descartar": {"no guardar", "don't save", "dont save", "discard", "no"},
+    "cancelar": {"cancelar", "cancel"},
+}
+
+def _norm_boton(texto: str) -> str:
+    """Texto de botón normalizado: sin '&' (atajo), sin tildes, minúsculas."""
+    t = (texto or "").replace("&", "").replace("’", "'").strip().lower()
+    return "".join(c for c in unicodedata.normalize("NFD", t) if unicodedata.category(c) != "Mn")
+
+def _fijar_pendiente(hwnd: int, pid: int, titulo: str, fase: str = "confirmar", dialogo: int = 0):
+    global _CIERRE_PENDIENTE
+    with _ESTADO_LOCK:
+        _CIERRE_PENDIENTE = {"hwnd": hwnd, "pid": pid, "titulo": titulo,
+                             "fase": fase, "dialogo": dialogo, "ts": time.time()}
+
+def _leer_pendiente() -> dict | None:
+    with _ESTADO_LOCK:
+        p = _CIERRE_PENDIENTE
+        if p and time.time() - p["ts"] > _PENDIENTE_TTL_S:
+            return None
+        return dict(p) if p else None
+
+def _limpiar_pendiente():
+    global _CIERRE_PENDIENTE
+    with _ESTADO_LOCK:
+        _CIERRE_PENDIENTE = None
+
+def estado_guardado_pendiente() -> str | None:
+    """'confirmar' (esperando Guardar/No guardar/Cancelar), 'nombre' (esperando nombre/carpeta) o None."""
+    p = _leer_pendiente()
+    return p["fase"] if p else None
+
+def obtener_ultima_ruta_guardada() -> str:
+    """Última ruta completa donde Chronnos guardó un documento ('' si ninguna)."""
+    return _ULTIMA_RUTA_GUARDADA
+
+def _esperar(condicion, max_s: float = 2.0, intervalo: float = 0.1) -> bool:
+    limite = time.time() + max_s
+    while time.time() < limite:
+        if condicion():
+            return True
+        time.sleep(intervalo)
+    return bool(condicion())
+
+def _visible(h: int) -> bool:
+    return bool(h) and win32gui.IsWindow(h) and bool(win32gui.IsWindowVisible(h))
+
+def _hijos_clase(dialogo: int, clase: str) -> list[tuple[int, str]]:
+    """Controles hijos (recursivo) de una clase dada: [(hwnd, texto_normalizado)]."""
+    res = []
+    def _cb(h, _):
+        try:
+            if win32gui.GetClassName(h).lower() == clase.lower():
+                res.append((h, _norm_boton(win32gui.GetWindowText(h))))
+        except win32gui.error:
+            pass
+        return True
+    try:
+        win32gui.EnumChildWindows(dialogo, _cb, None)
+    except win32gui.error as e:
+        print(f"[Diálogo: error al enumerar controles]: {e}")
+    return res
+
+def _dialogos_del_proceso(pid: int, excluir=()) -> list[int]:
+    """Diálogos #32770 visibles del proceso indicado."""
+    res = []
+    def _cb(h, _):
+        try:
+            if h not in excluir and win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770":
+                _, hp = win32process.GetWindowThreadProcessId(h)
+                if hp == pid:
+                    res.append(h)
+        except win32gui.error:
+            pass
+        return True
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except win32gui.error as e:
+        print(f"[Diálogo: error al enumerar ventanas]: {e}")
+    return res
+
+def _buscar_dialogo_guardado(hwnd: int, pid: int) -> int:
+    """Diálogo de confirmación hijo de la ventana objetivo (popup modal o #32770 del mismo proceso). 0 si no hay."""
+    if win32gui.IsWindow(hwnd):
+        popup = win32gui.GetWindow(hwnd, win32con.GW_ENABLEDPOPUP)
+        if popup and popup != hwnd and win32gui.IsWindowVisible(popup):
+            return popup
+    for d in _dialogos_del_proceso(pid):
+        if _hijos_clase(d, "Button"):
+            return d
+    return 0
+
+def _pulsar_boton(dialogo: int, clave: str) -> str:
+    """Pulsa con BM_CLICK el botón de la acción. Devuelve 'ok' | 'sin_boton' | 'sin_efecto'. Nunca usa teclado."""
+    variantes = _BOTONES[clave]
+    btn = next((h for h, t in _hijos_clase(dialogo, "Button") if t in variantes), 0)
+    if not btn:
+        return "sin_boton"
+    win32gui.PostMessage(btn, win32con.BM_CLICK, 0, 0)
+    return "ok" if _esperar(lambda: not _visible(dialogo), 2.0) else "sin_efecto"
+
+def _actuar_en_dialogo(clave: str):
+    """Localiza el diálogo pendiente y pulsa el botón. Devuelve (pendiente, mensaje_de_error|None)."""
+    pend = _leer_pendiente()
+    if not pend:
+        return None, "No hay ninguna confirmación de guardado pendiente. No he pulsado nada."
+    dlg = pend["dialogo"] if _visible(pend.get("dialogo", 0)) else _buscar_dialogo_guardado(pend["hwnd"], pend["pid"])
+    if not dlg:
+        if not win32gui.IsWindow(pend["hwnd"]):
+            _limpiar_pendiente()
+        return pend, f"No encuentro el diálogo de confirmación de '{pend['titulo']}'. No he pulsado nada."
+    r = _pulsar_boton(dlg, clave)
+    if r == "sin_boton":
+        return pend, f"No encontré el botón '{clave}' en el diálogo de '{pend['titulo']}'. Lo dejo como está."
+    if r == "sin_efecto":
+        return pend, f"Pulsé el botón '{clave}' pero el diálogo no respondió. Lo dejo como está."
+    return pend, None
+
 def descartar_cambios_cierre() -> str:
-    """Resuelve diálogo modal enviando No guardar / Descartar (Alt + N / N)."""
-    time.sleep(0.2)
-    pyautogui.hotkey('alt', 'n')
-    time.sleep(0.2)
-    pyautogui.press('n')
-    return "He indicado no guardar los cambios y procedido con el cierre."
+    """Resuelve la confirmación pulsando 'No guardar' (BM_CLICK). Sin teclado."""
+    pend = _leer_pendiente()
+    if pend and pend["fase"] == "nombre":
+        # En 'Guardar como' no existe 'No guardar': se cancela ese diálogo y el documento queda abierto.
+        _, err = _actuar_en_dialogo("cancelar")
+        if err:
+            return err
+        _limpiar_pendiente()
+        return (f"He cancelado el guardado de '{pend['titulo']}'; el documento sigue abierto. "
+                f"Si quieres descartarlo, pídeme cerrarlo de nuevo.")
+    pend, err = _actuar_en_dialogo("descartar")
+    if err:
+        return err
+    cerrada = _esperar(lambda: not _ventana_sigue_abierta(pend["hwnd"]), 2.0)
+    _limpiar_pendiente()
+    if cerrada:
+        return f"He descartado los cambios y cerrado '{pend['titulo']}'."
+    return f"Pulsé 'No guardar' pero '{pend['titulo']}' sigue abierta."
 
 def cancelar_cierre() -> str:
-    """Cancela el cierre de la ventana enviando Escape."""
-    time.sleep(0.2)
-    pyautogui.press('escape')
-    return "He cancelado el cierre de la ventana."
+    """Cancela el cierre pulsando 'Cancelar' (BM_CLICK). Sin teclado."""
+    pend, err = _actuar_en_dialogo("cancelar")
+    if err:
+        return err
+    _limpiar_pendiente()
+    return f"He cancelado el cierre de '{pend['titulo']}'; sigue abierta."
+
+def _completar_guardar_como(pend: dict, destino: str) -> str:
+    """Rellena 'Guardar como' (se implementa en el grupo 3)."""
+    return ("REQUIERE_NOMBRE_GUARDADO: El documento no tiene título. "
+            "¿Con qué nombre y en qué carpeta lo guardo? Si no dices carpeta, lo guardo en Documentos.")
 
 def guardar_y_cerrar(ruta_o_nombre: str = None) -> str:
     """
-    Guarda los cambios y procede con el cierre enviando Enter / Alt + G.
-    Si se abre 'Guardar como...', escribe la ruta/nombre con pyperclip y confirma.
+    Guarda pulsando 'Guardar' (BM_CLICK) en el diálogo de confirmación. Sin teclado.
+    Si el documento no tiene título se abre 'Guardar como': se pide nombre/carpeta (o se usan los dados).
     """
-    time.sleep(0.2)
-    pyautogui.hotkey('alt', 'g')
-    time.sleep(0.2)
-    pyautogui.press('enter')
-    time.sleep(0.5)
-    
-    if ruta_o_nombre:
-        pyperclip.copy(ruta_o_nombre)
-        pyautogui.hotkey('ctrl', 'v')
-        time.sleep(0.3)
-        pyautogui.press('enter')
-        time.sleep(0.3)
-        
-    return "He enviado la orden de guardar y cerrar el documento."
+    pend = _leer_pendiente()
+    if not pend:
+        return "No hay ninguna confirmación de guardado pendiente. No he pulsado nada."
+    if pend["fase"] == "nombre":
+        return _completar_guardar_como(pend, ruta_o_nombre)
+
+    confirm = pend.get("dialogo") if _visible(pend.get("dialogo", 0)) else _buscar_dialogo_guardado(pend["hwnd"], pend["pid"])
+    pend, err = _actuar_en_dialogo("guardar")
+    if err:
+        return err
+
+    # Resultado: la ventana se cierra (ya tenía nombre) o aparece 'Guardar como' (tiene un cuadro Edit).
+    resultado = {"d": 0}
+    def _evaluar():
+        if not _ventana_sigue_abierta(pend["hwnd"]):
+            return True
+        for d in _dialogos_del_proceso(pend["pid"], excluir=(confirm,)):
+            if _hijos_clase(d, "Edit"):
+                resultado["d"] = d
+                return True
+        return False
+    _esperar(_evaluar, 2.5, 0.15)
+
+    if resultado["d"]:
+        _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre", dialogo=resultado["d"])
+        return _completar_guardar_como(_leer_pendiente(), ruta_o_nombre)
+    _limpiar_pendiente()
+    if not _ventana_sigue_abierta(pend["hwnd"]):
+        return f"He guardado los cambios y cerrado '{pend['titulo']}'."
+    return f"Pulsé 'Guardar' en '{pend['titulo']}', pero la ventana sigue abierta."
 
 def resolver_confirmacion_cierre(accion: str, ruta_guardado: str = None) -> str:
     """
     Enrutador para resolver el diálogo de confirmación de guardado.
     Acciones soportadas: 'guardar', 'descartar' / 'no guardar', 'cancelar'.
     """
-    accion_min = accion.lower().strip()
-    if any(k in accion_min for k in ["descartar", "no guardar", "no", "desechar"]):
-        return descartar_cambios_cierre()
-    elif "cancelar" in accion_min:
+    palabras = set(re.findall(r"\w+", (accion or "").lower()))
+    # Prioridad: lo que no pierde datos ni guarda sin querer. Comparación por palabra completa
+    # (antes 'no' como subcadena confundía 'nombre' con 'no').
+    if palabras & {"cancelar", "cancela", "cancelo"}:
         return cancelar_cierre()
-    elif "guardar" in accion_min:
+    if palabras & {"descartar", "descarta", "desechar", "desecha"} or ("no" in palabras and palabras & {"guardar", "guardo", "guardes"}):
+        return descartar_cambios_cierre()
+    if palabras & {"guardar", "guarda", "guardo"}:
         return guardar_y_cerrar(ruta_guardado)
-    else:
-        return f"Acción de resolución '{accion}' no reconocida. Opciones: Guardar, No guardar o Cancelar."
+    if palabras == {"no"}:
+        return descartar_cambios_cierre()
+    return f"Acción de resolución '{accion}' no reconocida. Opciones: Guardar, No guardar o Cancelar."
 
 # =========================================================================
 # 3. TELEMETRÍA PROFUNDA DE HARDWARE Y TEMPERATURAS
