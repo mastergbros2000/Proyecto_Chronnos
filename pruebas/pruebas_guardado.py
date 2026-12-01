@@ -40,6 +40,9 @@ TIMEOUT_CASO_S = 60
 TEXTO_BASE = "Texto de prueba de Chronnos 123"
 FRASE_CERRAR = "cierra el bloc de notas"
 DIR_RESULTADOS = RAIZ / "pruebas" / "resultados"
+SONDEO_DIALOGO_S = 3.0       # diagnóstico: tras «cierra el bloc de notas», cuánto se vigila el diálogo
+SONDEO_INTERVALO_S = 0.1
+ESPERAR_DIALOGO = True       # --respuesta-inmediata lo pone en False: solo una foto instantánea, sin esperar
 
 for _flujo in (sys.stdout, sys.stderr):
     try:
@@ -227,7 +230,9 @@ class Entorno:
         self.cerebro, self.cs, self.memoria, self.pyautogui = cerebro, control_sistema, memoria, pyautogui
         log(f"Cerebro cargado en {time.time() - t0:.0f} s")
         self.teclas: list[tuple] = []
-        self.herramientas: list[tuple] = []   # (nombre, args, longitud_resultado)
+        self.herramientas: list[tuple] = []   # (nombre, args, longitud_resultado, inicio_del_resultado)
+        self.mensajes: list[tuple] = []       # (t_monotonic, 'WM_CLOSE'|'BM_CLICK', hwnd) enviados con PostMessage
+        self.botones: list[tuple] = []        # (accion, resultado) de cada _pulsar_boton de producción
         self.procs: list[subprocess.Popen] = []
         self.propios: set[str] = set()        # rutas que el script creó (únicas que puede borrar)
         self.escritorio = Path(control_sistema._carpeta_conocida("desktop"))
@@ -245,9 +250,24 @@ class Entorno:
         original_h = self.cerebro._ejecutar_herramienta_individual
         def envoltura_h(fn, args, _o=original_h):
             res, img = _o(fn, args)
-            self.herramientas.append((fn, dict(args), len(res or "")))
+            self.herramientas.append((fn, dict(args), len(res or ""), (res or "")[:140]))
             return res, img
         self.cerebro._ejecutar_herramienta_individual = envoltura_h
+
+        # Observadores del diagnóstico (llaman al original, no cambian nada): ¿se envió WM_CLOSE? ¿qué botón se pulsó?
+        original_pm = self.win32gui.PostMessage
+        wm_close, bm_click = self.win32con.WM_CLOSE, self.win32con.BM_CLICK
+        def envoltura_pm(h, msg, w, l, _o=original_pm):
+            if msg in (wm_close, bm_click):
+                self.mensajes.append((time.monotonic(), "WM_CLOSE" if msg == wm_close else "BM_CLICK", h))
+            return _o(h, msg, w, l)
+        self.win32gui.PostMessage = envoltura_pm
+        original_pb = self.cs._pulsar_boton
+        def envoltura_pb(dialogo, clave, _o=original_pb):
+            r = _o(dialogo, clave)
+            self.botones.append((clave, r))
+            return r
+        self.cs._pulsar_boton = envoltura_pb
 
     # ---- Bloc de notas ----
     def ventanas_bloc(self) -> list[int]:
@@ -341,8 +361,12 @@ class Contexto:
         self.inconcluso = ""
         self.t_total = 0.0
         self.diag: list[str] = []
+        self.diag_cierre = ""            # diagnóstico del primer comando de cierre (se agrega al detalle del caso)
+        self.dialogo_existio = False     # ¿apareció realmente el diálogo tras pedir el cierre?
         self.teclas_ini = len(env.teclas)
         self.herr_ini = len(env.herramientas)
+        self.msg_ini = len(env.mensajes)
+        self.bot_ini = len(env.botones)
         self.snapshot = self._listar()
 
     def _listar(self) -> set[str]:
@@ -375,8 +399,63 @@ class Contexto:
     def abrir(self, texto: str = TEXTO_BASE) -> Bloc:
         return Bloc(self.env, texto)
 
+    def _ventanas_extra(self, bloc: Bloc) -> str:
+        """Otras ventanas visibles del proceso del Bloc de notas (diálogos), con clase, título y botones.
+        Enumeración propia, independiente de _buscar_dialogo_guardado de producción."""
+        env = self.env
+        res: list[str] = []
+        def cb(h, _):
+            try:
+                if (h != bloc.hwnd and env.win32gui.IsWindowVisible(h)
+                        and env.win32process.GetWindowThreadProcessId(h)[1] == bloc.proc.pid):
+                    botones = [t for _h, t in env.cs._hijos_clase(h, "Button")]
+                    res.append(f"{env.win32gui.GetClassName(h)} {env.win32gui.GetWindowText(h)!r} botones={botones}")
+            except env.win32gui.error:
+                return True   # la ventana desapareció durante la enumeración: se ignora esa y se sigue
+            return True
+        env.win32gui.EnumWindows(cb, None)
+        return "; ".join(res)
+
+    def diagnosticar_cierre(self, bloc: Bloc, h0: int, m0: int):
+        """Tras el primer comando y ANTES de responder: qué herramienta se llamó (con args y resultado), cuántos WM_CLOSE
+        se enviaron y si existe el diálogo (foto en t=0 y sondeo cada 100 ms hasta 3 s). Distingue las hipótesis:
+        A) carrera (el diálogo aparece después de t=0)  B) nunca se envió WM_CLOSE / el diálogo nunca aparece."""
+        env = self.env
+        herr = [f"{n}({', '.join(f'{k}={v!r}' for k, v in a.items())})->{r[:70]!r}"
+                for n, a, _l, r in env.herramientas[h0:]]
+        cierres = sum(1 for _t, m, _h in env.mensajes[m0:] if m == "WM_CLOSE")
+        t0 = time.monotonic()
+        desc = self._ventanas_extra(bloc)
+        primera = 0 if desc else None
+        if not desc and ESPERAR_DIALOGO:
+            while time.monotonic() - t0 < SONDEO_DIALOGO_S:
+                time.sleep(SONDEO_INTERVALO_S)
+                desc = self._ventanas_extra(bloc)
+                if desc:
+                    primera = int((time.monotonic() - t0) * 1000)
+                    break
+        self.dialogo_existio = bool(desc)
+        if primera is None:
+            visto = (f"NO apareció en {SONDEO_DIALOGO_S:g} s" if ESPERAR_DIALOGO else "no estaba en t=0 (sin sondeo)")
+        else:
+            visto = "ya estaba en t=0" if primera == 0 else f"apareció a los {primera} ms"
+        if self.dialogo_existio and primera == 0:
+            veredicto = "OK: el diálogo ya existía al devolver el comando"
+        elif self.dialogo_existio:
+            veredicto = "A (carrera): el comando devolvió antes de que existiera el diálogo"
+        elif cierres == 0:
+            veredicto = "B: no se envió WM_CLOSE y no hay diálogo"
+        else:
+            veredicto = "?: se envió WM_CLOSE pero no hay diálogo (ver título/estado)"
+        titulo = env.win32gui.GetWindowText(bloc.hwnd) if bloc.vivo() else "(cerrada)"
+        self.diag_cierre = (f"[diag cierre] herramientas={herr or ['(ninguna)']}; WM_CLOSE enviados={cierres}; "
+                            f"diálogo {visto}; veredicto={veredicto}; ventana viva={bloc.vivo()} título={titulo!r}; "
+                            f"pendiente={env.cs.estado_guardado_pendiente()}; extra={desc or '(sin ventanas extra)'}")
+
     def pedir_cierre(self, bloc: Bloc) -> str:
+        h0, m0 = len(self.env.herramientas), len(self.env.mensajes)
         r1 = self.pc(FRASE_CERRAR)
+        self.diagnosticar_cierre(bloc, h0, m0)
         self.verificar("cambios sin guardar" in r1.lower() or "deseas guardar" in r1.lower(),
                        f"el cierre no pidió confirmación: {r1[:100]}")
         self.verificar(bloc.vivo(), "el Bloc de notas se cerró antes de confirmar")
@@ -593,16 +672,20 @@ def ejecutar_caso(env: Entorno, etiqueta: str, nombre: str, fn, args: tuple) -> 
     hilo.start()
     hilo.join(TIMEOUT_CASO_S)
     dt = time.time() - t0
+    def det(base: str) -> str:
+        """Detalle del caso + diagnóstico del cierre (siempre presente, también en OK)."""
+        return base + (" || " + ctx.diag_cierre if ctx.diag_cierre else "")
+
     try:
         if hilo.is_alive():
-            return fila(etiqueta, nombre, "TIMEOUT", f"superó {TIMEOUT_CASO_S} s", dt), ctx
+            return fila(etiqueta, nombre, "TIMEOUT", det(f"superó {TIMEOUT_CASO_S} s"), dt), ctx
         if "exc" in caja:
-            return fila(etiqueta, nombre, "FALLA", "excepción: " + caja["exc"], dt), ctx
+            return fila(etiqueta, nombre, "FALLA", det("excepción: " + caja["exc"]), dt), ctx
         if ctx.fallos:
-            return fila(etiqueta, nombre, "FALLA", "; ".join(ctx.fallos), dt), ctx
+            return fila(etiqueta, nombre, "FALLA", det("; ".join(ctx.fallos)), dt), ctx
         if ctx.inconcluso:
-            return fila(etiqueta, nombre, "INCONCLUSO", ctx.inconcluso, dt), ctx
-        return fila(etiqueta, nombre, "OK", (ctx.notas[-1] if ctx.notas else ""), dt), ctx
+            return fila(etiqueta, nombre, "INCONCLUSO", det(ctx.inconcluso), dt), ctx
+        return fila(etiqueta, nombre, "OK", det(ctx.notas[-1] if ctx.notas else ""), dt), ctx
     finally:
         env.limpiar_todo()   # cierra los Bloc de notas abiertos por el caso y borra lo que creó
 
@@ -631,7 +714,9 @@ def nivel2(solo_caso: int | None) -> tuple[list[dict], list[str]]:
             finally:
                 sys.stdout = original
             filas.append(f)
-            log(f"    -> {f['res']} ({f['t']:.1f} s) {f['detalle'][:100]}")
+            log(f"    -> {f['res']} ({f['t']:.1f} s) {f['detalle'].split(' || ')[0][:100]}")
+            if ctx.diag_cierre:
+                log(f"       {ctx.diag_cierre[:300]}")
             if etiqueta == "9":
                 diag = ctx.diag
     finally:
@@ -644,7 +729,12 @@ def main():
     ap = argparse.ArgumentParser(description="Pruebas del flujo de cierre/guardado de Chronnos")
     ap.add_argument("--nivel", type=int, choices=(1, 2), help="solo ese nivel (por defecto: ambos)")
     ap.add_argument("--caso", type=int, help="solo ese caso del nivel 2 (1-11)")
+    ap.add_argument("--respuesta-inmediata", action="store_true",
+                    help="nivel 2: no espera al diálogo tras el cierre (solo una foto en t=0); estresa la carrera A")
     a = ap.parse_args()
+    if a.respuesta_inmediata:
+        global ESPERAR_DIALOGO
+        ESPERAR_DIALOGO = False
 
     correr1 = a.nivel in (None, 1) and a.caso is None
     correr2 = a.nivel in (None, 2) or a.caso is not None
