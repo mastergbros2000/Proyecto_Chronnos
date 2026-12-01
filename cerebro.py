@@ -156,7 +156,6 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "presionar_tecla", "description": "Presiona una tecla especial.", "parameters": {"type": "object", "properties": {"tecla": {"type": "string"}}, "required": ["tecla"]}}},
         {"type": "function", "function": {"name": "cerrar_ventana", "description": "Cierra la aplicación activa o una ventana específica por nombre.", "parameters": {"type": "object", "properties": {"nombre_ventana": {"type": "string", "description": "Nombre o patrón opcional de la ventana a cerrar."}}}}},
         {"type": "function", "function": {"name": "listar_ventanas_activas", "description": "Lista todas las ventanas visibles actualmente abiertas en el escritorio de Windows.", "parameters": {"type": "object", "properties": {}}}},
-        {"type": "function", "function": {"name": "listar_ventanas_abiertas", "description": "Detecta en tiempo real todas las ventanas y programas abiertos en Windows.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "obtener_ventana_activa", "description": "Obtiene los datos de la ventana que actualmente tiene el foco en primer plano.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "cerrar_ventana_especifica", "description": "Cierra una ventana específica identificada por coincidencia de nombre en su título o proceso.", "parameters": {"type": "object", "properties": {"nombre_o_patron": {"type": "string", "description": "Texto presente en el título o proceso de la ventana a cerrar."}}, "required": ["nombre_o_patron"]}}},
         {"type": "function", "function": {"name": "cerrar_grupo_ventanas", "description": "Cierra múltiples ventanas que coincidan con un patrón o tipo común.", "parameters": {"type": "object", "properties": {"nombre_o_patron": {"type": "string", "description": "Patrón o nombre del grupo de ventanas a cerrar."}}, "required": ["nombre_o_patron"]}}},
@@ -342,6 +341,36 @@ def _obtener_memoria_con_timeout(comando: str, timeout_s: float = 2.0) -> str:
         return ""
     return resultado[0]
 
+
+def _tiene_palabra(texto: str, palabras) -> bool:
+    """True si alguna de las palabras/frases aparece como palabra completa (\\b), no como subcadena."""
+    return any(re.search(rf'\b{re.escape(p)}\b', texto) for p in palabras)
+
+# Frases explícitas que activan la cámara física (coincidencia de palabra completa, con/sin tilde).
+_PATRONES_CAMARA = [
+    r'\busa(?:r)? la c[aá]mara\b',
+    r'\btoma(?:r)? una foto(?:graf[ií]a)?\b',
+    r'\bmira la c[aá]mara\b',
+    r'\bqu[eé] tengo en la mano\b',
+]
+
+def _pide_camara(texto: str) -> bool:
+    return any(re.search(p, texto) for p in _PATRONES_CAMARA)
+
+def _clasificar_confirmacion_guardado(texto: str) -> str | None:
+    """Clasifica la respuesta a '¿Deseas guardar?' -> 'descartar' | 'cancelar' | 'guardar' | None (ambigua)."""
+    if _tiene_palabra(texto, ["no guardar", "sin guardar", "descartar", "desechar"]):
+        return "descartar"
+    if _tiene_palabra(texto, ["cancelar"]):
+        return "cancelar"
+    if _tiene_palabra(texto, ["guardar", "guárdalo", "guardalo", "sí"]):
+        return "guardar"
+    solo = " ".join(re.findall(r'\w+', texto))
+    if solo == "si":
+        return "guardar"
+    if solo in ("no", "no gracias"):
+        return "descartar"
+    return None
 
 def _clave_consulta_estado(comando_limpio: str) -> str | None:
     """Identifica consultas directas de estado inmediato elegibles para respuesta instantánea en caché."""
@@ -585,18 +614,14 @@ def procesar_respuesta(comando):
     
     if "cambios sin guardar" in ultimo_asistente or "¿deseas guardar" in ultimo_asistente:
         comando_directo = comando_limpio.strip()
-        if any(k in comando_directo for k in ["no guardar", "descartar", "no", "desechar"]):
-            res_res = resolver_confirmacion_cierre("descartar")
-            agregar_turno_asistente(res_res)
-            return res_res
-        elif "cancelar" in comando_directo:
-            res_res = resolver_confirmacion_cierre("cancelar")
-            agregar_turno_asistente(res_res)
-            return res_res
-        elif "guardar" in comando_directo and not any(neg in comando_directo for neg in ["no", "sin"]):
-            res_res = resolver_confirmacion_cierre("guardar")
-            agregar_turno_asistente(res_res)
-            return res_res
+        # Principio: ante la duda NUNCA descartar. Orden de evaluación fijo.
+        accion_conf = _clasificar_confirmacion_guardado(comando_directo)
+        if accion_conf:
+            res_res = resolver_confirmacion_cierre(accion_conf)
+        else:
+            res_res = "No te entendí. ¿Deseas guardar los cambios, descartarlos o cancelar?"
+        agregar_turno_asistente(res_res)
+        return res_res
     
     # 1. Comprobación de si el comando cita directamente un archivo de imagen en el disco
     imagen_directa = None
@@ -606,7 +631,6 @@ def procesar_respuesta(comando):
         if os.path.exists(posible_ruta) and os.path.isfile(posible_ruta):
             imagen_directa = cargar_imagen_segura(posible_ruta)
             
-    palabras_vision = ["mira", "observa", "qué es esto", "que es esto", "qué tengo en la mano", "ves esto", "analiza esta imagen", "cámara", "camara", "foto", "fotografía"]
     palabras_pantalla = [
         "pantalla", "screen", "mi monitor", "el monitor", "qué se ve", "que se ve", 
         "error sale", "qué error", "que error", "este código", "este codigo", 
@@ -616,7 +640,7 @@ def procesar_respuesta(comando):
         "captura la pantalla", "toma una captura"
     ]
     
-    requiere_vision = imagen_directa is not None or any(palabra in comando_limpio for palabra in palabras_vision)
+    requiere_vision = imagen_directa is not None or _pide_camara(comando_limpio)
     requiere_pantalla = any(palabra in comando_limpio for palabra in palabras_pantalla)
     
     contenido_a_enviar = [comando]

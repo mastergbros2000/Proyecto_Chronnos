@@ -106,6 +106,16 @@ def normalizar_wake_word(texto: str) -> list[str]:
     tokens = re.findall(r'[a-z0-9]+', texto_sin_acentos)
     return tokens
 
+_RELLENO_ORDEN = {"por", "favor", "muchas", "ok", "vale"} | VARIANTES_CRONOS
+_ORDENES_APAGAR = {"apaga", "apagar", "apagate", "desconecta", "desconectate", "desconectar", "salir", "finalizar", "ya puedes apagarte"}
+_ORDENES_DORMIR = {"gracias", "descansa", "eso es todo", "duerme", "adios",
+                   "gracias eso es todo", "eso es todo gracias", "puedes descansar"}
+
+def _es_orden_exacta(comando: str, ordenes: set[str]) -> bool:
+    """True solo si el comando es esencialmente la orden (ignorando relleno como 'Chronnos' o 'por favor')."""
+    tokens = [t for t in normalizar_wake_word(comando) if t not in _RELLENO_ORDEN]
+    return " ".join(tokens) in ordenes
+
 _detener_ejecucion = False
 
 def _manejar_sigint(signum, frame):
@@ -170,15 +180,10 @@ try:
                     
                     comando_min = comando.lower()
                     
-                    palabras_apagar = ["apaga", "apagar", "desconectar", "desconecta", "desconéctate", "salir", "finalizar"]
-                    es_orden_apagar = any(p in comando_min for p in palabras_apagar)
-                    no_es_cerrar_app = not any(app in comando_min for app in ["ventana", "calculadora", "bloc", "pestana", "pestaña"])
-                    
-                    if es_orden_apagar and no_es_cerrar_app:
+                    if _es_orden_exacta(comando_min, _ORDENES_APAGAR):
                         apagar_sistema()
-                        
-                    comandos_dormir = ["descansa", "eso es todo", "gracias", "duerme", "adiós", "adios"]
-                    if any(palabra in comando_min for palabra in comandos_dormir):
+
+                    if _es_orden_exacta(comando_min, _ORDENES_DORMIR):
                         hablar("De acuerdo, me quedo en segundo plano.")
                         break 
                         
