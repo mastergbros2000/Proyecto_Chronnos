@@ -1,0 +1,679 @@
+"""
+Pruebas automáticas del flujo de cierre/guardado del Bloc de notas clásico (Windows 10). Sin voz.
+
+  Nivel 1 (determinista, segundos): clasificador de frases, parser de nombre/carpeta, extracción de destino
+                                    y truncado del buffer. No usa LLM ni ventanas. No importa cerebro.py
+                                    (tarda ~1 min por sentence-transformers): extrae las funciones por AST.
+  Nivel 2 (integración, ~10-15 min): abre un Bloc de notas real, llama a procesar_respuesta_texto() con el
+                                    comando de cierre y luego con la respuesta, y verifica el estado REAL
+                                    (ventana, archivos, contenido del documento, pulsaciones de teclado).
+
+Uso (desde la raíz del proyecto, con el venv):
+  .\\venv\\Scripts\\python.exe pruebas\\pruebas_guardado.py              # nivel 1 y nivel 2
+  .\\venv\\Scripts\\python.exe pruebas\\pruebas_guardado.py --nivel 1
+  .\\venv\\Scripts\\python.exe pruebas\\pruebas_guardado.py --nivel 2
+  .\\venv\\Scripts\\python.exe pruebas\\pruebas_guardado.py --caso 4      # solo el caso 4 del nivel 2
+
+Seguridad: los archivos de prueba llevan el prefijo "_prueba_chronnos_". El script solo borra archivos que él
+mismo creó (si uno ya existía, aborta ese caso sin tocarlo). Al terminar, aunque falle o se interrumpa,
+cierra los Bloc de notas que abrió y borra lo que creó. No toques teclado ni ratón durante el nivel 2.
+"""
+import argparse
+import ast
+import ctypes
+import datetime
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from pathlib import Path
+
+RAIZ = Path(__file__).resolve().parent.parent
+if str(RAIZ) not in sys.path:
+    sys.path.insert(0, str(RAIZ))
+
+PREFIJO = "_prueba_chronnos_"
+TIMEOUT_CASO_S = 60
+TEXTO_BASE = "Texto de prueba de Chronnos 123"
+FRASE_CERRAR = "cierra el bloc de notas"
+DIR_RESULTADOS = RAIZ / "pruebas" / "resultados"
+
+for _flujo in (sys.stdout, sys.stderr):
+    try:
+        _flujo.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError) as _e:
+        print(f"[aviso] no se pudo reconfigurar la codificación de la consola: {_e}")
+
+
+def log(msg: str):
+    """Progreso en la consola real (aunque stdout esté capturado durante el nivel 2)."""
+    print(msg, file=sys.__stdout__, flush=True)
+
+
+# =========================================================================
+# Utilidades de resultados
+# =========================================================================
+
+def fila(n, caso, res, detalle, t):
+    return {"n": str(n), "caso": caso, "res": res, "detalle": detalle, "t": t}
+
+
+def formatear_tabla(filas: list[dict], ancho_detalle: int | None = 95) -> str:
+    cab = ("N.º", "Caso", "Resultado", "Tiempo(s)", "Detalle")
+    datos = []
+    for f in filas:
+        det = f["detalle"].replace("\n", " ")
+        if ancho_detalle and len(det) > ancho_detalle:
+            det = det[:ancho_detalle - 1] + "…"
+        datos.append((f["n"], f["caso"], f["res"], f"{f['t']:.1f}", det))
+    anchos = [max(len(str(x[i])) for x in [cab] + datos) for i in range(5)]
+    def linea(v):
+        return " | ".join(str(v[i]).ljust(anchos[i]) for i in range(5))
+    sep = "-+-".join("-" * a for a in anchos)
+    return "\n".join([linea(cab), sep] + [linea(d) for d in datos])
+
+
+# =========================================================================
+# NIVEL 1: clasificador, parser y truncado (sin LLM, sin ventanas)
+# =========================================================================
+
+def _cargar_funciones_cerebro() -> dict:
+    """Extrae por AST las funciones puras de cerebro.py (importarlo entero tarda ~1 min)."""
+    src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
+    quiero = {"_sin_tildes", "_tipo_verbo_guardado", "_clasificar_confirmacion_guardado",
+              "_extraer_destino_guardado", "_NEGADORES_GUARDADO", "_RELLENO_GUARDADO", "VENTANA_NEGACION"}
+    ns = {"re": re, "unicodedata": unicodedata}
+    for nodo in ast.parse(src).body:
+        nombre = getattr(nodo, "name", None)
+        if nombre is None and isinstance(nodo, ast.Assign) and isinstance(nodo.targets[0], ast.Name):
+            nombre = nodo.targets[0].id
+        if nombre in quiero:
+            exec(compile(ast.Module([nodo], []), "cerebro.py", "exec"), ns)
+    faltan = quiero - set(ns)
+    if faltan:
+        raise RuntimeError(f"No se encontraron en cerebro.py: {sorted(faltan)}")
+    return ns
+
+
+# Frases -> acción esperada (21 casos previos + las frases de los casos del nivel 2).
+CASOS_CLASIFICADOR = {
+    "eh no guardes": "descartar", "descarta los": "descartar", "guárdalos en el escritorio": "guardar",
+    "cancélalo, no quiero guardarlo": "cancelar", "no quiero guardarlo": "descartar",
+    "no hace falta guardarlo": "descartar", "no es necesario guardar": "descartar", "no lo guardes": "descartar",
+    "guárdalo": "guardar", "sí": "guardar", "no": "descartar", "no gracias": "descartar", "cancelar": "cancelar",
+    "no guardar": "descartar", "sin guardar": "descartar", "no, guárdalo": "guardar", "hola qué tal": None,
+    "descártalo y guárdalo": None, "no lo descartes": None, "bórralo": "descartar", "desecha los cambios": "descartar",
+    # frases de los casos del nivel 2
+    "guárdalo en el escritorio como quien soy": "guardar", "mmm no sé": None,
+    "quien soy": None, "informe": None,
+    # variantes extra
+    "cancela": "cancelar", "no canceles": None, "no, descártalo": "descartar", "guárdalo y cancela": "cancelar",
+}
+
+CASOS_DESTINO = {  # frase -> ¿se extrae destino?
+    "guárdalo": False, "guárdalos": False, "sí": False,
+    "guárdalos en el escritorio": True, "guárdalo en el escritorio como quien soy": True,
+    "guárdalo con el nombre informe": True, r"guárdalo en C:\temp\x.txt": True,
+}
+
+
+def nivel1() -> list[dict]:
+    filas = []
+    ns = _cargar_funciones_cerebro()
+    clasificar = ns["_clasificar_confirmacion_guardado"]
+    k = 0
+    for frase, esperado in CASOS_CLASIFICADOR.items():
+        k += 1
+        t0 = time.time()
+        obtenido = clasificar(frase)
+        ok = obtenido == esperado
+        filas.append(fila(f"L1-{k:02d}", f"clasificar «{frase}»", "OK" if ok else "FALLA",
+                          f"esperado={esperado} obtenido={obtenido}", time.time() - t0))
+
+    extraer = ns["_extraer_destino_guardado"]
+    for frase, hay in CASOS_DESTINO.items():
+        k += 1
+        t0 = time.time()
+        d = extraer(frase)
+        ok = bool(d) == hay
+        filas.append(fila(f"L1-{k:02d}", f"extraer destino «{frase}»", "OK" if ok else "FALLA",
+                          f"esperado destino={hay} obtenido={d!r}", time.time() - t0))
+
+    import control_sistema as cs
+    escritorio, docs = cs._carpeta_conocida("desktop"), cs._carpeta_conocida("docs")
+    esperados = {
+        "guárdalo en el escritorio como quien soy": (escritorio, "quien soy.txt"),
+        "guárdalos en el escritorio": (escritorio, None),
+        "quien soy": (None, "quien soy.txt"),
+        "como informe final en documentos": (docs, "informe final.txt"),
+        r"C:\temp\x.txt": ("C:\\temp", "x.txt"),
+        "nombre prueba": (None, "prueba.txt"),
+        "se llama quien soy": (None, "quien soy.txt"),
+        "": (None, None),
+        "guárdalo con el nombre informe": (None, "informe.txt"),
+        PREFIJO + "quien_soy": (None, PREFIJO + "quien_soy.txt"),
+        "guárdalo en el escritorio como " + PREFIJO + "quien_soy": (escritorio, PREFIJO + "quien_soy.txt"),
+    }
+    for frase, esp in esperados.items():
+        k += 1
+        t0 = time.time()
+        obt = cs._interpretar_destino(frase)
+        ok = obt == esp
+        filas.append(fila(f"L1-{k:02d}", f"parser destino «{frase}»", "OK" if ok else "FALLA",
+                          f"esperado={esp} obtenido={obt}", time.time() - t0))
+
+    # Regresión: 'nombre' ya no se confunde con 'no' en resolver_confirmacion_cierre (sin diálogo pendiente
+    # debe responder que no hay nada pendiente, sin pulsar nada).
+    k += 1
+    t0 = time.time()
+    cs._limpiar_pendiente()
+    r = cs.resolver_confirmacion_cierre("guardar", "con nombre prueba")
+    filas.append(fila(f"L1-{k:02d}", "resolver sin diálogo pendiente no pulsa nada",
+                      "OK" if "No hay ninguna confirmación" in r else "FALLA", r[:80], time.time() - t0))
+
+    # Truncado del buffer: afecta solo al buffer, no a la lista original que usa el ReAct en el turno actual.
+    import memoria
+    k += 1
+    t0 = time.time()
+    buf = memoria.BufferMemoriaCortoPlazo(max_caracteres=100000)
+    largo = "x" * 2000
+    original = [largo]
+    buf.agregar_turno_asistente("ok", herramientas=original)
+    t_tool = buf.agregar_resultado_herramienta("t", largo)
+    guardado = buf._turnos[0].herramientas[0]
+    ok = (len(original[0]) == 2000 and len(guardado) <= memoria.MAX_RESULTADO_HERRAMIENTA + 20
+          and len(t_tool.texto) <= memoria.MAX_RESULTADO_HERRAMIENTA + 60)
+    filas.append(fila(f"L1-{k:02d}", "truncado 800 solo en buffer (original intacta)", "OK" if ok else "FALLA",
+                      f"original={len(original[0])} guardado={len(guardado)} turno_tool={len(t_tool.texto)}",
+                      time.time() - t0))
+    return filas
+
+
+# =========================================================================
+# NIVEL 2: integración con Bloc de notas real
+# =========================================================================
+
+class Tee:
+    """Captura stdout en memoria (el ruido de cerebro no inunda la consola). Guarda líneas completas."""
+    def __init__(self):
+        self.lineas: list[str] = []
+        self._parcial = ""
+
+    def write(self, s):
+        self._parcial += s
+        while "\n" in self._parcial:
+            linea, self._parcial = self._parcial.split("\n", 1)
+            self.lineas.append(linea)
+        return len(s)
+
+    def flush(self):
+        pass
+
+
+class Entorno:
+    """Estado global del nivel 2: módulos cargados, grabadoras de teclado/herramientas, recursos propios."""
+    def __init__(self):
+        import win32gui, win32con, win32process
+        self.win32gui, self.win32con, self.win32process = win32gui, win32con, win32process
+        log("Cargando cerebro (≈1 min la primera vez: sentence-transformers)...")
+        t0 = time.time()
+        import cerebro
+        import control_sistema
+        import memoria
+        import pyautogui
+        self.cerebro, self.cs, self.memoria, self.pyautogui = cerebro, control_sistema, memoria, pyautogui
+        log(f"Cerebro cargado en {time.time() - t0:.0f} s")
+        self.teclas: list[tuple] = []
+        self.herramientas: list[tuple] = []   # (nombre, args, longitud_resultado)
+        self.procs: list[subprocess.Popen] = []
+        self.propios: set[str] = set()        # rutas que el script creó (únicas que puede borrar)
+        self.escritorio = Path(control_sistema._carpeta_conocida("desktop"))
+        self.docs = Path(control_sistema._carpeta_conocida("docs"))
+        self._instalar_grabadoras()
+
+    def _instalar_grabadoras(self):
+        """Solo observan (llaman al original): detectan teclado y herramientas sin cambiar el comportamiento."""
+        for nombre in ("press", "hotkey", "write", "typewrite", "keyDown", "keyUp"):
+            original = getattr(self.pyautogui, nombre)
+            def envoltura(*a, _o=original, _n=nombre, **kw):
+                self.teclas.append((_n, a))
+                return _o(*a, **kw)
+            setattr(self.pyautogui, nombre, envoltura)
+        original_h = self.cerebro._ejecutar_herramienta_individual
+        def envoltura_h(fn, args, _o=original_h):
+            res, img = _o(fn, args)
+            self.herramientas.append((fn, dict(args), len(res or "")))
+            return res, img
+        self.cerebro._ejecutar_herramienta_individual = envoltura_h
+
+    # ---- Bloc de notas ----
+    def ventanas_bloc(self) -> list[int]:
+        res = []
+        def cb(h, _):
+            if self.win32gui.IsWindowVisible(h) and self.win32gui.GetClassName(h) == "Notepad":
+                res.append(h)
+            return True
+        self.win32gui.EnumWindows(cb, None)
+        return res
+
+    def hwnd_de_pid(self, pid: int) -> int:
+        for h in self.ventanas_bloc():
+            if self.win32process.GetWindowThreadProcessId(h)[1] == pid:
+                return h
+        return 0
+
+    def leer_control(self, h: int) -> str:
+        enviar = ctypes.windll.user32.SendMessageW
+        enviar.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p]
+        enviar.restype = ctypes.c_ssize_t
+        n = enviar(h, self.win32con.WM_GETTEXTLENGTH, 0, None)
+        buf = ctypes.create_unicode_buffer(n + 1)
+        enviar(h, self.win32con.WM_GETTEXT, n + 1, ctypes.cast(buf, ctypes.c_void_p))
+        return buf.value
+
+    def matar_procesos(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired as e:
+                    log(f"[aviso] el proceso notepad {p.pid} no terminó tras kill: {e}")
+        self.procs.clear()
+
+    def borrar_propios(self):
+        for ruta in sorted(self.propios):
+            if os.path.basename(ruta).startswith(PREFIJO) and os.path.isfile(ruta):
+                try:
+                    os.remove(ruta)
+                except OSError as e:
+                    log(f"[aviso] no pude borrar {ruta}: {e}")
+        self.propios.clear()
+
+    def limpiar_todo(self):
+        self.matar_procesos()
+        self.borrar_propios()
+
+
+class Bloc:
+    def __init__(self, env: Entorno, texto: str):
+        self.env = env
+        self.proc = subprocess.Popen(["notepad.exe"])
+        env.procs.append(self.proc)
+        limite = time.time() + 10
+        self.hwnd = 0
+        while time.time() < limite and not self.hwnd:
+            self.hwnd = env.hwnd_de_pid(self.proc.pid)
+            time.sleep(0.2)
+        if not self.hwnd:
+            raise RuntimeError("No apareció la ventana del Bloc de notas clásico (¿notepad.exe lanzó otro proceso?)")
+        self.edit = env.win32gui.FindWindowEx(self.hwnd, 0, "Edit", None)
+        if not self.edit:
+            raise RuntimeError("No se encontró el control Edit del Bloc de notas")
+        if texto:
+            # EM_REPLACESEL (0xC2) marca el documento como modificado, igual que escribir a mano.
+            env.win32gui.SendMessage(self.edit, 0x00C2, 1, texto)
+            time.sleep(0.2)
+
+    def contenido(self) -> str:
+        return self.env.leer_control(self.edit)
+
+    def vivo(self) -> bool:
+        return self.proc.poll() is None and bool(self.env.win32gui.IsWindow(self.hwnd))
+
+    def esperar_cerrado(self, max_s: float = 5.0) -> bool:
+        limite = time.time() + max_s
+        while time.time() < limite:
+            if self.proc.poll() is not None:
+                return True
+            time.sleep(0.2)
+        return self.proc.poll() is not None
+
+
+class Contexto:
+    def __init__(self, env: Entorno):
+        self.env = env
+        self.fallos: list[str] = []
+        self.notas: list[str] = []
+        self.inconcluso = ""
+        self.t_total = 0.0
+        self.diag: list[str] = []
+        self.teclas_ini = len(env.teclas)
+        self.herr_ini = len(env.herramientas)
+        self.snapshot = self._listar()
+
+    def _listar(self) -> set[str]:
+        out = set()
+        for d in (self.env.escritorio, self.env.docs):
+            if d.is_dir():
+                out |= {str(d / n) for n in os.listdir(d)}
+        return out
+
+    def pc(self, frase: str) -> str:
+        t0 = time.time()
+        r = self.env.cerebro.procesar_respuesta_texto(frase)
+        dt = time.time() - t0
+        self.t_total += dt
+        self.notas.append(f"«{frase}» ({dt:.1f}s) -> {r[:110]}")
+        return r
+
+    def verificar(self, cond: bool, msg: str):
+        if not cond:
+            self.fallos.append(msg)
+
+    def registrar_archivo(self, ruta: Path):
+        """Registra un archivo que el script espera crear. Si ya existe, aborta sin tocarlo."""
+        if not ruta.name.startswith(PREFIJO):
+            raise RuntimeError(f"Nombre sin prefijo de prueba: {ruta}")
+        if ruta.exists():
+            raise RuntimeError(f"{ruta} ya existe y no lo creó el script: no lo toco; bórralo a mano y repite")
+        self.env.propios.add(str(ruta))
+
+    def abrir(self, texto: str = TEXTO_BASE) -> Bloc:
+        return Bloc(self.env, texto)
+
+    def pedir_cierre(self, bloc: Bloc) -> str:
+        r1 = self.pc(FRASE_CERRAR)
+        self.verificar("cambios sin guardar" in r1.lower() or "deseas guardar" in r1.lower(),
+                       f"el cierre no pidió confirmación: {r1[:100]}")
+        self.verificar(bloc.vivo(), "el Bloc de notas se cerró antes de confirmar")
+        return r1
+
+    def sin_teclado(self):
+        n = len(self.env.teclas) - self.teclas_ini
+        self.verificar(n == 0, f"hubo {n} pulsaciones de teclado: {self.env.teclas[self.teclas_ini:][:3]}")
+
+    def sin_archivos_nuevos(self, esperados: tuple[Path, ...] = ()):
+        nuevos = self._listar() - self.snapshot - {str(e) for e in esperados}
+        self.verificar(not nuevos, f"aparecieron archivos no esperados: {sorted(nuevos)[:3]}")
+
+    def leer_archivo(self, ruta: Path) -> str:
+        datos = ruta.read_bytes()
+        for cod in ("utf-8-sig", "utf-16", "cp1252"):
+            try:
+                return datos.decode(cod).strip()
+            except UnicodeDecodeError:
+                continue
+        return datos.decode("latin-1").strip()
+
+    def herramientas_usadas(self) -> list[tuple]:
+        return self.env.herramientas[self.herr_ini:]
+
+
+def limpiar_estado(env: Entorno):
+    env.cs._limpiar_pendiente()
+    env.memoria.limpiar_buffer()
+
+
+# ---- Casos ----
+
+def caso_descartar(ctx: Contexto, frase: str):
+    bloc = ctx.abrir()
+    ctx.pedir_cierre(bloc)
+    r2 = ctx.pc(frase)
+    ctx.verificar(bloc.esperar_cerrado(), f"la ventana sigue abierta tras «{frase}»: {r2[:100]}")
+    ctx.verificar("descart" in r2.lower(), f"la respuesta no indica descarte: {r2[:100]}")
+    ctx.sin_teclado()
+    ctx.sin_archivos_nuevos()
+
+
+def caso_cancelar(ctx: Contexto):
+    bloc = ctx.abrir()
+    ctx.pedir_cierre(bloc)
+    r2 = ctx.pc("cancélalo, no quiero guardarlo")
+    time.sleep(1.0)
+    ctx.verificar(bloc.vivo(), f"la ventana debía seguir abierta: {r2[:100]}")
+    if bloc.vivo():
+        ctx.verificar(bloc.contenido() == TEXTO_BASE, f"el documento cambió: {bloc.contenido()!r}")
+    ctx.sin_teclado()
+    ctx.sin_archivos_nuevos()
+
+
+def caso_guardar_en_dos_pasos(ctx: Contexto, frase1: str, nombre: str, carpeta: Path):
+    ruta = carpeta / (nombre + ".txt")
+    ctx.registrar_archivo(ruta)
+    bloc = ctx.abrir()
+    ctx.pedir_cierre(bloc)
+    r2 = ctx.pc(frase1)
+    ctx.verificar("con qué nombre" in r2.lower(), f"no preguntó el nombre: {r2[:100]}")
+    ctx.verificar(bloc.vivo(), "la ventana se cerró sin guardar")
+    r3 = ctx.pc(nombre)
+    ctx.verificar(ruta.is_file(), f"no existe {ruta}")
+    ctx.verificar(str(ruta).lower() in r3.lower(), f"la respuesta no menciona la ruta completa: {r3[:120]}")
+    if ruta.is_file():
+        ctx.verificar(ctx.leer_archivo(ruta) == TEXTO_BASE, f"contenido guardado distinto: {ctx.leer_archivo(ruta)!r}")
+    ctx.verificar(bloc.esperar_cerrado(), "el Bloc de notas no se cerró tras guardar")
+    ctx.sin_teclado()
+    ctx.sin_archivos_nuevos((ruta,))
+
+
+def caso_guardar_directo(ctx: Contexto):
+    nombre = PREFIJO + "quien_soy"
+    ruta = ctx.env.escritorio / (nombre + ".txt")
+    ctx.registrar_archivo(ruta)
+    bloc = ctx.abrir()
+    ctx.pedir_cierre(bloc)
+    r2 = ctx.pc("guárdalo en el escritorio como " + nombre)
+    ctx.verificar(ruta.is_file(), f"no existe {ruta}: {r2[:100]}")
+    ctx.verificar(str(ruta).lower() in r2.lower(), f"la respuesta no menciona la ruta completa: {r2[:120]}")
+    ctx.verificar(bloc.esperar_cerrado(), "el Bloc de notas no se cerró tras guardar")
+    ctx.sin_teclado()
+    ctx.sin_archivos_nuevos((ruta,))
+
+
+def caso_memoria_ruta(ctx: Contexto):
+    nombre = PREFIJO + "quien_soy"
+    ruta = ctx.env.escritorio / (nombre + ".txt")
+    ctx.registrar_archivo(ruta)
+    bloc = ctx.abrir()
+    ctx.pedir_cierre(bloc)
+    ctx.pc("guárdalo en el escritorio como " + nombre)
+    ctx.verificar(ruta.is_file(), f"no se guardó {ruta}: la pregunta de memoria no es válida")
+    n_ini = len(ctx.herramientas_usadas())
+    r = ctx.pc("¿dónde guardaste ese archivo?")
+    usadas = [h[0] for h in ctx.herramientas_usadas()[n_ini:]]
+    ctx.verificar(nombre.lower() in r.lower(), f"la respuesta no menciona el archivo/ruta: {r[:120]}")
+    ctx.verificar("buscar_archivo_en_disco" not in usadas and "explorar_carpeta" not in usadas,
+                  f"buscó en disco: {usadas}")
+    ctx.sin_archivos_nuevos((ruta,))
+
+
+def caso_ambiguo(ctx: Contexto):
+    bloc = ctx.abrir()
+    ctx.pedir_cierre(bloc)
+    r2 = ctx.pc("mmm no sé")
+    time.sleep(1.0)
+    ctx.verificar("no te entendí" in r2.lower() or "deseas guardar" in r2.lower(), f"no repreguntó: {r2[:100]}")
+    ctx.verificar(bloc.vivo(), "la ventana debía seguir abierta")
+    if bloc.vivo():
+        ctx.verificar(bloc.contenido() == TEXTO_BASE, f"el documento cambió: {bloc.contenido()!r}")
+    ctx.sin_teclado()
+    ctx.sin_archivos_nuevos()
+
+
+def caso_escribir_una_vez(ctx: Contexto):
+    bloc = ctx.abrir("")
+    ctx.env.win32gui.ShowWindow(bloc.hwnd, ctx.env.win32con.SW_RESTORE)
+    try:
+        ctx.env.win32gui.SetForegroundWindow(bloc.hwnd)
+    except Exception as e:
+        ctx.inconcluso = f"no pude dar el foco al Bloc de notas: {e}"
+        return
+    time.sleep(0.4)
+    if ctx.env.win32gui.GetForegroundWindow() != bloc.hwnd:
+        ctx.inconcluso = "Windows no dejó poner el Bloc de notas en primer plano"
+        return
+    marca = len(sys.stdout.lineas) if isinstance(sys.stdout, Tee) else 0
+    r = ctx.pc("escribe Soy Chronnos")
+    time.sleep(0.8)
+    texto = bloc.contenido()
+    ctx.verificar(texto.count("Soy Chronnos") == 1, f"«Soy Chronnos» aparece {texto.count('Soy Chronnos')} veces: {texto!r}")
+    if isinstance(sys.stdout, Tee):
+        ctx.diag = [l for l in sys.stdout.lineas[marca:] if "[ReAct diag]" in l]
+    ctx.notas.append(f"documento={texto!r}")
+
+
+def caso_busqueda_larga(ctx: Contexto):
+    n_ini = len(ctx.herramientas_usadas())
+    ctx.pc(f"busca todos los archivos .py en la carpeta {RAIZ}")
+    busquedas = [h for h in ctx.herramientas_usadas()[n_ini:] if h[0] in ("buscar_archivo_en_disco", "explorar_carpeta")]
+    tools_buffer = [t for t in ctx.env.memoria.memoria_activa._turnos if t.rol == "tool"]
+    for t in tools_buffer:
+        ctx.verificar(len(t.texto) <= ctx.env.memoria.MAX_RESULTADO_HERRAMIENTA + 80,
+                      f"turno de herramienta sin truncar en el buffer: {len(t.texto)} chars")
+    if not busquedas:
+        ctx.inconcluso = "el modelo no usó buscar_archivo_en_disco/explorar_carpeta"
+    elif max(h[2] for h in busquedas) <= ctx.env.memoria.MAX_RESULTADO_HERRAMIENTA:
+        ctx.inconcluso = f"resultado de solo {max(h[2] for h in busquedas)} chars: no supera el límite de 800"
+    else:
+        ctx.notas.append(f"resultado completo {max(h[2] for h in busquedas)} chars; en buffer ≤800")
+    r = ctx.pc("¿cuánto es 12 por 12?")
+    ctx.verificar("144" in r, f"respuesta incoherente tras la búsqueda larga: {r[:120]}")
+
+
+def caso_existente(ctx: Contexto):
+    nombre = PREFIJO + "existente"
+    ruta = ctx.env.docs / (nombre + ".txt")
+    ctx.registrar_archivo(ruta)           # verifica que no exista y lo marca como propio
+    original = "ORIGINAL_NO_TOCAR"
+    ruta.write_text(original, encoding="utf-8")
+    mtime = ruta.stat().st_mtime_ns
+    bloc = ctx.abrir()
+    ctx.pedir_cierre(bloc)
+    r2 = ctx.pc("guárdalo")
+    ctx.verificar("con qué nombre" in r2.lower(), f"no preguntó el nombre: {r2[:100]}")
+    r3 = ctx.pc(nombre)
+    ctx.verificar("ya existe" in r3.lower(), f"no avisó que ya existe: {r3[:120]}")
+    ctx.verificar(ruta.read_text(encoding="utf-8") == original, "el archivo existente fue modificado")
+    ctx.verificar(ruta.stat().st_mtime_ns == mtime, "cambió la fecha de modificación del archivo existente")
+    ctx.sin_teclado()
+    ctx.sin_archivos_nuevos((ruta,))
+
+
+def casos_nivel2() -> list[tuple]:
+    """(etiqueta, número de caso, nombre, función, args)"""
+    docs_frases = ["descarta los", "no quiero guardarlo", "no hace falta guardarlo",
+                   "no es necesario guardar", "no lo guardes"]
+    casos = [("1", 1, "«eh no guardes» descarta sin 'n' ni archivos", caso_descartar, ("eh no guardes",))]
+    for letra, frase in zip("abcde", docs_frases):
+        casos.append((f"2{letra}", 2, f"«{frase}» descarta", caso_descartar, (frase,)))
+    casos += [
+        ("3", 3, "«cancélalo, no quiero guardarlo» cancela", caso_cancelar, ()),
+        ("4", 4, "«guárdalos en el escritorio» -> nombre -> guarda", caso_guardar_en_dos_pasos,
+         ("guárdalos en el escritorio", PREFIJO + "quien_soy", "ESCRITORIO")),
+        ("5", 5, "«guárdalo en el escritorio como …» guarda directo", caso_guardar_directo, ()),
+        ("6", 6, "«guárdalo» -> nombre -> guarda en Documentos", caso_guardar_en_dos_pasos,
+         ("guárdalo", PREFIJO + "informe", "DOCUMENTOS")),
+        ("7", 7, "«¿dónde guardaste ese archivo?» sin buscar en disco", caso_memoria_ruta, ()),
+        ("8", 8, "«mmm no sé» repregunta y no guarda", caso_ambiguo, ()),
+        ("9", 9, "«escribe Soy Chronnos» aparece una sola vez", caso_escribir_una_vez, ()),
+        ("10", 10, "búsqueda larga y luego pregunta normal", caso_busqueda_larga, ()),
+        ("11", 11, "guardar con nombre existente avisa y no sobrescribe", caso_existente, ()),
+    ]
+    return casos
+
+
+def ejecutar_caso(env: Entorno, etiqueta: str, nombre: str, fn, args: tuple) -> tuple[dict, Contexto]:
+    limpiar_estado(env)
+    args = tuple(env.escritorio if a == "ESCRITORIO" else env.docs if a == "DOCUMENTOS" else a for a in args)
+    ctx = Contexto(env)
+    caja: dict = {}
+
+    def correr():
+        try:
+            fn(ctx, *args)
+        except Exception as e:  # se reporta en el resultado del caso, nunca se silencia
+            caja["exc"] = f"{type(e).__name__}: {e}"
+
+    hilo = threading.Thread(target=correr, daemon=True)
+    t0 = time.time()
+    hilo.start()
+    hilo.join(TIMEOUT_CASO_S)
+    dt = time.time() - t0
+    try:
+        if hilo.is_alive():
+            return fila(etiqueta, nombre, "TIMEOUT", f"superó {TIMEOUT_CASO_S} s", dt), ctx
+        if "exc" in caja:
+            return fila(etiqueta, nombre, "FALLA", "excepción: " + caja["exc"], dt), ctx
+        if ctx.fallos:
+            return fila(etiqueta, nombre, "FALLA", "; ".join(ctx.fallos), dt), ctx
+        if ctx.inconcluso:
+            return fila(etiqueta, nombre, "INCONCLUSO", ctx.inconcluso, dt), ctx
+        return fila(etiqueta, nombre, "OK", (ctx.notas[-1] if ctx.notas else ""), dt), ctx
+    finally:
+        env.limpiar_todo()   # cierra los Bloc de notas abiertos por el caso y borra lo que creó
+
+
+def nivel2(solo_caso: int | None) -> tuple[list[dict], list[str]]:
+    env = Entorno()
+    previas = env.ventanas_bloc()
+    if previas:
+        raise SystemExit("Hay ventanas del Bloc de notas abiertas. Ciérralas y repite: el script no debe "
+                         "tocar tus documentos.")
+    filas: list[dict] = []
+    diag: list[str] = []
+    seleccion = [c for c in casos_nivel2() if solo_caso in (None, c[1])]
+    if not seleccion:
+        raise SystemExit(f"No existe el caso {solo_caso} (1-11)")
+    log("Nivel 2: NO toques teclado ni ratón. Empieza en 5 s...")
+    time.sleep(5)
+    tee = Tee()
+    original = sys.stdout
+    try:
+        for etiqueta, _num, nombre, fn, args in seleccion:
+            log(f"  caso {etiqueta}: {nombre} ...")
+            sys.stdout = tee
+            try:
+                f, ctx = ejecutar_caso(env, etiqueta, nombre, fn, args)
+            finally:
+                sys.stdout = original
+            filas.append(f)
+            log(f"    -> {f['res']} ({f['t']:.1f} s) {f['detalle'][:100]}")
+            if etiqueta == "9":
+                diag = ctx.diag
+    finally:
+        sys.stdout = original
+        env.limpiar_todo()
+    return filas, diag
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Pruebas del flujo de cierre/guardado de Chronnos")
+    ap.add_argument("--nivel", type=int, choices=(1, 2), help="solo ese nivel (por defecto: ambos)")
+    ap.add_argument("--caso", type=int, help="solo ese caso del nivel 2 (1-11)")
+    a = ap.parse_args()
+
+    correr1 = a.nivel in (None, 1) and a.caso is None
+    correr2 = a.nivel in (None, 2) or a.caso is not None
+    if sys.platform != "win32" and correr2:
+        raise SystemExit("El nivel 2 solo funciona en Windows.")
+
+    filas: list[dict] = []
+    diag: list[str] = []
+    if correr1:
+        log("Nivel 1 ...")
+        filas += nivel1()
+    if correr2:
+        f2, diag = nivel2(a.caso)
+        filas += f2
+
+    tabla = formatear_tabla(filas)
+    cuenta = {k: sum(1 for f in filas if f["res"] == k) for k in ("OK", "FALLA", "TIMEOUT", "INCONCLUSO")}
+    resumen = "Resumen: " + ", ".join(f"{k}={v}" for k, v in cuenta.items()) + f" (total {len(filas)})"
+    print("\n" + tabla + "\n\n" + resumen)
+
+    DIR_RESULTADOS.mkdir(parents=True, exist_ok=True)
+    destino = DIR_RESULTADOS / (datetime.datetime.now().strftime("%Y-%m-%d_%H%M") + ".txt")
+    cuerpo = [formatear_tabla(filas, ancho_detalle=None), "", resumen]
+    if correr2 and (a.caso in (None, 9)):
+        cuerpo += ["", "Líneas [ReAct diag] del caso 9:"] + (diag or ["(ninguna capturada)"])
+    destino.write_text("\n".join(cuerpo) + "\n", encoding="utf-8")
+    print(f"Resultados guardados en {destino}")
+    sys.exit(0 if cuenta["FALLA"] == 0 and cuenta["TIMEOUT"] == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()
