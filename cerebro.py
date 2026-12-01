@@ -90,6 +90,7 @@ TIMEOUT_RED = 12.0
 PLAZO_PRIMER_TEXTO = 8      # máx. espera hasta el primer fragmento de texto/function call de un stream
 PLAZO_STREAM_TOTAL = 30     # máx. duración total de un stream
 PRESUPUESTO_CASCADA = 20    # máx. por cada llamada a generar_con_respaldo (todos los proveedores sumados)
+PLAZO_POR_PROVEEDOR = 8     # máx. por cada proveedor individual, para que uno lento no consuma todo el presupuesto
 MENSAJE_SIN_RESPUESTA = "No pude obtener respuesta, intenta de nuevo."
 
 client_cloudflare = OpenAI(api_key=CLOUDFLARE_API_KEY, base_url=f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1", timeout=TIMEOUT_RED, max_retries=0) if CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID else None
@@ -1021,7 +1022,7 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
         
         print(f"[Coordinador: Intentando procesar con {nombre_api}...]")
         try:
-            respuesta = _ejecutar_con_plazo(lambda f=api["funcion"]: f(contenido_a_enviar, config_herramientas), restante)
+            respuesta = _ejecutar_con_plazo(lambda f=api["funcion"]: f(contenido_a_enviar, config_herramientas), min(PLAZO_POR_PROVEEDOR, restante))
             _ultimo_proveedor_sano = nombre_api
             print(f"[Coordinador: ¡Éxito con {nombre_api}!]")
             return respuesta
