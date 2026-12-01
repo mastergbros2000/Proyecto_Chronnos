@@ -20,6 +20,28 @@ except ImportError:
 # Máximo de caracteres de un resultado de herramienta almacenado en el buffer de RAM.
 MAX_RESULTADO_HERRAMIENTA = 800
 
+def _truncar_texto_buffer(valor: str) -> str:
+    valor = str(valor)
+    if len(valor) > MAX_RESULTADO_HERRAMIENTA:
+        return valor[:MAX_RESULTADO_HERRAMIENTA] + "… [truncado]"
+    return valor
+
+def _truncar_herramientas(herramientas):
+    """Copia truncada de la lista de herramientas de un turno (solo para el buffer; no muta la original,
+    que el ReAct sigue entregando completa al modelo en el turno actual)."""
+    if not herramientas:
+        return herramientas
+    copia = []
+    for h in herramientas:
+        if isinstance(h, dict):
+            h = dict(h)
+            if "resultado" in h:
+                h["resultado"] = _truncar_texto_buffer(h["resultado"])
+            copia.append(h)
+        else:
+            copia.append(_truncar_texto_buffer(h))
+    return copia
+
 
 class TurnoConversacional:
     """Representa una unidad atómica de interacción en la memoria a corto plazo."""
@@ -101,6 +123,7 @@ class BufferMemoriaCortoPlazo:
         metadatos: Optional[Dict[str, Any]] = None
     ) -> TurnoConversacional:
         """Registra la respuesta verbal o textual emitida por Chronnos."""
+        herramientas = _truncar_herramientas(herramientas)
         with self._lock:
             self._ultimo_acceso = datetime.now()
             turno = TurnoConversacional(
@@ -122,9 +145,7 @@ class BufferMemoriaCortoPlazo:
     ) -> TurnoConversacional:
         """Registra la ejecución y retorno de una herramienta física."""
         # Un resultado largo (búsquedas de disco, lecturas) desplazaría todo el contexto: se trunca en el buffer.
-        resultado = str(resultado)
-        if len(resultado) > MAX_RESULTADO_HERRAMIENTA:
-            resultado = resultado[:MAX_RESULTADO_HERRAMIENTA] + "… [truncado]"
+        resultado = _truncar_texto_buffer(resultado)
         with self._lock:
             self._ultimo_acceso = datetime.now()
             meta = dict(metadatos or {})
