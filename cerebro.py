@@ -86,14 +86,19 @@ GITHUB_MODELS_API_KEY = os.getenv("GITHUB_MODELS_API_KEY")
 SAMBANOVA_API_KEY = os.getenv("SAMBANOVA_API_KEY")
 
 TIMEOUT_RED = 12.0
+# Fase 5 Parte 1: plazos de pared (segundos). TIMEOUT_RED solo acota cada fase de httpx, no el total.
+PLAZO_PRIMER_TEXTO = 8      # máx. espera hasta el primer fragmento de texto/function call de un stream
+PLAZO_STREAM_TOTAL = 30     # máx. duración total de un stream
+PRESUPUESTO_CASCADA = 20    # máx. por cada llamada a generar_con_respaldo (todos los proveedores sumados)
+MENSAJE_SIN_RESPUESTA = "No pude obtener respuesta, intenta de nuevo."
 
-client_cloudflare = OpenAI(api_key=CLOUDFLARE_API_KEY, base_url=f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1", timeout=TIMEOUT_RED) if CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID else None
+client_cloudflare = OpenAI(api_key=CLOUDFLARE_API_KEY, base_url=f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1", timeout=TIMEOUT_RED, max_retries=0) if CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID else None
 client_gemini = genai.Client(api_key=GOOGLE_API_KEY, http_options=types.HttpOptions(timeout=int(TIMEOUT_RED * 1000))) if GOOGLE_API_KEY else None
-client_openrouter = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1", timeout=TIMEOUT_RED) if OPENROUTER_API_KEY else None
+client_openrouter = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1", timeout=TIMEOUT_RED, max_retries=0) if OPENROUTER_API_KEY else None
 client_cohere = cohere.ClientV2(COHERE_API_KEY, timeout=TIMEOUT_RED) if COHERE_API_KEY else None
 client_hf = InferenceClient(api_key=HUGGINGFACE_API_KEY, timeout=TIMEOUT_RED) if HUGGINGFACE_API_KEY else None
-client_github = OpenAI(api_key=GITHUB_MODELS_API_KEY, base_url="https://models.inference.ai.azure.com", timeout=TIMEOUT_RED) if GITHUB_MODELS_API_KEY else None
-client_sambanova = OpenAI(api_key=SAMBANOVA_API_KEY, base_url="https://api.sambanova.ai/v1", timeout=TIMEOUT_RED) if SAMBANOVA_API_KEY else None
+client_github = OpenAI(api_key=GITHUB_MODELS_API_KEY, base_url="https://models.inference.ai.azure.com", timeout=TIMEOUT_RED, max_retries=0) if GITHUB_MODELS_API_KEY else None
+client_sambanova = OpenAI(api_key=SAMBANOVA_API_KEY, base_url="https://api.sambanova.ai/v1", timeout=TIMEOUT_RED, max_retries=0) if SAMBANOVA_API_KEY else None
 
 penalizaciones_api = {}
 TIEMPO_CASTIGO = 20
@@ -342,6 +347,33 @@ def _obtener_memoria_con_timeout(comando: str, timeout_s: float = 2.0) -> str:
     return resultado[0]
 
 
+def _cerrar_stream(stream) -> None:
+    """Cierra el generador de streaming (libera la conexión HTTP) sin propagar errores de cierre."""
+    cerrar = getattr(stream, "close", None)
+    if callable(cerrar):
+        try:
+            cerrar()
+        except Exception as e:
+            print(f"[Stream: error al cerrar ({e})]")
+
+def _ejecutar_con_plazo(funcion, plazo_s: float):
+    """Ejecuta funcion() en un hilo daemon y espera como máximo plazo_s (pared).
+    Si vence, lanza TimeoutError; el hilo huérfano termina solo por TIMEOUT_RED de httpx."""
+    caja = {}
+    def _worker():
+        try:
+            caja["ok"] = funcion()
+        except BaseException as e:
+            caja["err"] = e
+    hilo = threading.Thread(target=_worker, daemon=True)
+    hilo.start()
+    hilo.join(timeout=max(plazo_s, 0.0))
+    if hilo.is_alive():
+        raise TimeoutError(f"timeout: plazo de {plazo_s:.1f}s agotado")
+    if "err" in caja:
+        raise caja["err"]
+    return caja.get("ok")
+
 def _tiene_palabra(texto: str, palabras) -> bool:
     """True si alguna de las palabras/frases aparece como palabra completa (\\b), no como subcadena."""
     return any(re.search(rf'\b{re.escape(p)}\b', texto) for p in palabras)
@@ -474,19 +506,30 @@ def generar_stream_oraciones(contenido_a_enviar, config_herramientas):
     if client_gemini and not penalizado:
         print(f"[Coordinador Stream: Iniciando stream con {nombre_gemini}...]")
         acumulador = ""
+        stream = None
+        t_ini = time.monotonic()
+        hubo_texto = False
         try:
-            for chunk in client_gemini.models.generate_content_stream(
+            stream = client_gemini.models.generate_content_stream(
                 model=modelo_gemini,
                 contents=contenido_a_enviar,
                 config=config_herramientas or types.GenerateContentConfig()
-            ):
+            )
+            for chunk in stream:
                 if interrupcion_stream.is_set():
                     break
+                transcurrido = time.monotonic() - t_ini
+                if transcurrido > PLAZO_STREAM_TOTAL:
+                    raise TimeoutError(f"timeout: stream superó {PLAZO_STREAM_TOTAL}s")
                 fragmento = ""
                 try:
                     fragmento = chunk.text or ""
-                except Exception:
+                except (AttributeError, ValueError):
                     pass
+                if fragmento:
+                    hubo_texto = True
+                elif not hubo_texto and transcurrido > PLAZO_PRIMER_TEXTO:
+                    raise TimeoutError(f"timeout: sin texto tras {PLAZO_PRIMER_TEXTO}s")
                 acumulador += fragmento
                 while True:
                     oracion, acumulador, hubo_corte = _extraer_oracion_lista(acumulador)
@@ -500,6 +543,13 @@ def generar_stream_oraciones(contenido_a_enviar, config_herramientas):
         except Exception as e:
             print(f"[Coordinador Stream: Fallo en streaming de {nombre_gemini} - {e}. Cediendo a respaldo clásico.]")
             penalizaciones_api[nombre_gemini] = time.time()
+            if acumulador.strip() or hubo_texto:
+                # Ya se emitieron oraciones: no repetir la respuesta con otro proveedor.
+                if acumulador.strip():
+                    yield acumulador.strip()
+                return
+        finally:
+            _cerrar_stream(stream)
 
     respuesta = generar_con_respaldo(contenido_a_enviar, config_herramientas)
     texto_completo = getattr(respuesta, 'text', '') or ""
@@ -696,6 +746,9 @@ def procesar_respuesta(comando):
     )
 
     if client_gemini and not penalizado_stream:
+        stream_iter = None
+        stream_cedido = False  # True cuando _generador_stream_vivo asume el cierre del stream
+        t_stream = time.monotonic()
         try:
             stream_iter = iter(client_gemini.models.generate_content_stream(
                 model=modelo_gemini_stream,
@@ -707,6 +760,8 @@ def procesar_respuesta(comando):
             for chunk in stream_iter:
                 if interrupcion_stream.is_set():
                     break
+                if time.monotonic() - t_stream > PLAZO_PRIMER_TEXTO:
+                    raise TimeoutError(f"timeout: sin primer texto tras {PLAZO_PRIMER_TEXTO}s")
                 chunk_fcs = getattr(chunk, "function_calls", None)
                 if chunk_fcs:
                     fcs_detectadas.extend(chunk_fcs)
@@ -714,11 +769,13 @@ def procesar_respuesta(comando):
                         resto_fcs = getattr(resto, "function_calls", None)
                         if resto_fcs:
                             fcs_detectadas.extend(resto_fcs)
+                        if time.monotonic() - t_stream > PLAZO_STREAM_TOTAL:
+                            raise TimeoutError(f"timeout: stream superó {PLAZO_STREAM_TOTAL}s")
                     break
                 frag = ""
                 try:
                     frag = getattr(chunk, "text", None) or ""
-                except Exception:
+                except (AttributeError, ValueError):
                     frag = ""
                 if frag:
                     primer_texto += frag
@@ -745,10 +802,14 @@ def procesar_respuesta(comando):
                         for chunk in stream_iter:
                             if interrupcion_stream.is_set():
                                 break
+                            if time.monotonic() - t_stream > PLAZO_STREAM_TOTAL:
+                                print(f"[Cerebro Stream: plazo total de {PLAZO_STREAM_TOTAL}s agotado; se corta la respuesta.]")
+                                penalizaciones_api[nombre_gemini_stream] = time.time()
+                                break
                             frag = ""
                             try:
                                 frag = chunk.text or ""
-                            except Exception:
+                            except (AttributeError, ValueError):
                                 frag = ""
                             if not frag:
                                 continue
@@ -764,14 +825,25 @@ def procesar_respuesta(comando):
                             final = acumulador.strip()
                             texto_total.append(final)
                             yield final
+                    except Exception as e_mid:
+                        print(f"[Cerebro Stream: Fallo a mitad de stream ({e_mid}). Proveedor penalizado.]")
+                        penalizaciones_api[nombre_gemini_stream] = time.time()
+                        if not texto_total:
+                            texto_total.append(MENSAJE_SIN_RESPUESTA)
+                            yield MENSAJE_SIN_RESPUESTA
                     finally:
+                        _cerrar_stream(stream_iter)
                         completo = " ".join(texto_total).strip()
                         if completo:
                             agregar_turno_asistente(completo)
+                stream_cedido = True
                 return _generador_stream_vivo()
         except Exception as e:
             print(f"[Cerebro Stream: Fallo en stream inicial ({e}). Usando respaldo clásico.]")
             penalizaciones_api[nombre_gemini_stream] = time.time()
+        finally:
+            if not stream_cedido:
+                _cerrar_stream(stream_iter)
 
     if respuesta is None:
         respuesta = generar_con_respaldo(contenido_a_enviar, configuracion_herramientas)
@@ -897,8 +969,13 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
     if _ultimo_proveedor_sano and _ultimo_proveedor_sano not in penalizaciones_api:
         apis_a_probar.sort(key=lambda api: 0 if api['nombre'] == _ultimo_proveedor_sano else 1)
 
+    t_cascada = time.monotonic()
     for api in apis_a_probar:
         nombre_api = api['nombre']
+        restante = PRESUPUESTO_CASCADA - (time.monotonic() - t_cascada)
+        if restante <= 0:
+            print(f"[Coordinador: Presupuesto de {PRESUPUESTO_CASCADA}s agotado antes de probar {nombre_api}; se aborta la cascada.]")
+            return RespuestaFalsa(MENSAJE_SIN_RESPUESTA)
         if nombre_api in penalizaciones_api:
             tiempo_transcurrido = time.time() - penalizaciones_api[nombre_api]
             if tiempo_transcurrido < TIEMPO_CASTIGO:
@@ -909,7 +986,7 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
         
         print(f"[Coordinador: Intentando procesar con {nombre_api}...]")
         try:
-            respuesta = api["funcion"](contenido_a_enviar, config_herramientas)
+            respuesta = _ejecutar_con_plazo(lambda f=api["funcion"]: f(contenido_a_enviar, config_herramientas), restante)
             _ultimo_proveedor_sano = nombre_api
             print(f"[Coordinador: ¡Éxito con {nombre_api}!]")
             return respuesta
@@ -928,4 +1005,5 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
             penalizaciones_api[nombre_api] = time.time()
             continue
                 
-    return RespuestaFalsa("Todas las redes neuronales están temporalmente ocupadas. Intenta nuevamente en unos segundos.")
+    print(f"[Coordinador: Cascada agotada en {time.monotonic() - t_cascada:.1f}s sin respuesta de ningún proveedor.]")
+    return RespuestaFalsa(MENSAJE_SIN_RESPUESTA)
