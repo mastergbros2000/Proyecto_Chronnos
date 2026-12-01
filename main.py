@@ -1,4 +1,6 @@
+import os
 import sys
+import signal
 import pygame
 import time
 import re
@@ -8,6 +10,7 @@ from audio import (
     hablar, 
     hablar_stream, 
     escuchar, 
+    detener_habla,
     reproducir_chime_activacion, 
     reproducir_chime_ejecucion
 )
@@ -70,7 +73,7 @@ print("[Modo reposo: Esperando la palabra 'Chronnos'...]")
 def apagar_sistema():
     hablar("Desconectando el sistema. Hasta luego.")
     time.sleep(2.0)
-    cerrar_navegador()
+    cerrar_navegador(finalizar_hilo=True)
     # Fase 4 (Parte 3): Consolidación cognitiva de la sesión antes de cerrar
     try:
         from memoria import obtener_resumen_sesion
@@ -103,8 +106,37 @@ def normalizar_wake_word(texto: str) -> list[str]:
     tokens = re.findall(r'[a-z0-9]+', texto_sin_acentos)
     return tokens
 
+_detener_ejecucion = False
+
+def _manejar_sigint(signum, frame):
+    """Manejador inmediato de Ctrl+C en Windows para liberar recursos y salir sin bloqueos."""
+    global _detener_ejecucion
+    _detener_ejecucion = True
+    print("\n[Sistema: Ctrl+C detectado. Cerrando Chronnos de inmediato...]")
+    try:
+        detener_habla()
+    except Exception:
+        pass
+    try:
+        cerrar_navegador(finalizar_hilo=True)
+    except Exception:
+        pass
+    try:
+        volcar_buffer_a_sqlite(id_sesion_activa, memoria_activa)
+        cerrar_sesion(id_sesion_activa)
+        limpiar_buffer()
+    except Exception:
+        pass
+    try:
+        pygame.mixer.quit()
+    except Exception:
+        pass
+    os._exit(0)
+
+signal.signal(signal.SIGINT, _manejar_sigint)
+
 try:
-    while True:
+    while not _detener_ejecucion:
         # Escucha en reposo optimizada para captar la palabra aislada en milisegundos
         activacion = escuchar(silencioso=True, es_wake_word=True)
         
@@ -168,7 +200,7 @@ try:
 
 except KeyboardInterrupt:
     print("\n[Sistema: Interrupción manual detectada (Ctrl+C). Apagando Chronnos de forma segura...]")
-    cerrar_navegador()
+    cerrar_navegador(finalizar_hilo=True)
     # Fase 4 (Parte 3): Consolidación cognitiva antes del cierre forzado
     try:
         from memoria import obtener_resumen_sesion

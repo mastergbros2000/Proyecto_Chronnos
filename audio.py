@@ -179,17 +179,36 @@ def hablar_stream(iterador_oraciones, voz: str = "es-CL-LorenzoNeural"):
 
     def _sintetizar_worker():
         """Hilo productor: convierte cada oración a bytes MP3 y los encola."""
-        for oracion in iterador_oraciones:
-            if not oracion or not oracion.strip():
-                continue
-            if interrupcion_solicitada:
-                break
-            try:
-                buf = asyncio.run(_generar_bytes_voz(oracion, voz))
-                cola_buffers.put((oracion, buf))
-            except Exception as e:
-                print(f"[Hablar Stream: Error al sintetizar '{oracion[:40]}': {e}]")
-        cola_buffers.put(SENTINEL)
+        try:
+            for oracion in iterador_oraciones:
+                if not oracion or not oracion.strip():
+                    continue
+                if interrupcion_solicitada:
+                    break
+                try:
+                    buf = asyncio.run(_generar_bytes_voz(oracion, voz))
+                    while not interrupcion_solicitada:
+                        try:
+                            cola_buffers.put((oracion, buf), timeout=0.2)
+                            break
+                        except queue.Full:
+                            continue
+                    if interrupcion_solicitada:
+                        try:
+                            buf.close()
+                        except Exception:
+                            pass
+                        break
+                except Exception as e:
+                    print(f"[Hablar Stream: Error al sintetizar '{oracion[:40]}': {e}]")
+        finally:
+            while True:
+                try:
+                    cola_buffers.put(SENTINEL, timeout=0.2)
+                    break
+                except queue.Full:
+                    if interrupcion_solicitada:
+                        break
 
     hilo_sintetizador = threading.Thread(target=_sintetizar_worker, daemon=True)
     hilo_sintetizador.start()
@@ -242,6 +261,18 @@ def hablar_stream(iterador_oraciones, voz: str = "es-CL-LorenzoNeural"):
             pygame.mixer.music.unload()
         except Exception:
             pass
+        # Drenar buffers pendientes y cerrar hilo productor limpiamente
+        while not cola_buffers.empty():
+            try:
+                pendiente = cola_buffers.get_nowait()
+                if pendiente is not SENTINEL and isinstance(pendiente, tuple):
+                    _, buf_pend = pendiente
+                    if buf_pend is not None:
+                        buf_pend.close()
+            except Exception:
+                break
+        if hilo_sintetizador.is_alive():
+            hilo_sintetizador.join(timeout=0.5)
 
 def detener_habla():
     global interrupcion_solicitada
@@ -262,17 +293,17 @@ def escuchar(silencioso=False, es_wake_word=False) -> str | None:
                 # 1. Modo Reposo: sin recalibración ambiental, umbral estático de 300 y tiempos rápidos
                 reconocedor.dynamic_energy_threshold = False
                 reconocedor.energy_threshold = 300
-                reconocedor.pause_threshold = 0.5
+                reconocedor.pause_threshold = 0.45
                 reconocedor.non_speaking_duration = 0.2
                 timeout_escucha = 2.0
                 limite_tiempo_frase = 3.0
             else:
-                # 2. Modo Comando Activo: recalibración ambiental de 0.3s, dynamic activo y umbral anti-eco 1200
-                reconocedor.adjust_for_ambient_noise(fuente, duration=0.3)
+                # 2. Modo Comando Activo: recalibración breve de 0.2s, dynamic activo y umbral anti-eco 1200
+                reconocedor.adjust_for_ambient_noise(fuente, duration=0.2)
                 reconocedor.dynamic_energy_threshold = True
                 reconocedor.energy_threshold = 1200
-                reconocedor.pause_threshold = 0.8
-                reconocedor.non_speaking_duration = 0.4
+                reconocedor.pause_threshold = 1.2
+                reconocedor.non_speaking_duration = 0.5
                 timeout_escucha = 5.0
                 limite_tiempo_frase = 10.0
                 print("\n[Escuchando... Ya puedes hablar]")

@@ -85,10 +85,10 @@ HUGGINGFACE_API_KEY = os.getenv("HUGGINGFACE_API_KEY")
 GITHUB_MODELS_API_KEY = os.getenv("GITHUB_MODELS_API_KEY")
 SAMBANOVA_API_KEY = os.getenv("SAMBANOVA_API_KEY")
 
-TIMEOUT_RED = 8.0
+TIMEOUT_RED = 12.0
 
 client_cloudflare = OpenAI(api_key=CLOUDFLARE_API_KEY, base_url=f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1", timeout=TIMEOUT_RED) if CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID else None
-client_gemini = genai.Client(api_key=GOOGLE_API_KEY) if GOOGLE_API_KEY else None
+client_gemini = genai.Client(api_key=GOOGLE_API_KEY, http_options=types.HttpOptions(timeout=int(TIMEOUT_RED * 1000))) if GOOGLE_API_KEY else None
 client_openrouter = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1", timeout=TIMEOUT_RED) if OPENROUTER_API_KEY else None
 client_cohere = cohere.ClientV2(COHERE_API_KEY, timeout=TIMEOUT_RED) if COHERE_API_KEY else None
 client_hf = InferenceClient(api_key=HUGGINGFACE_API_KEY, timeout=TIMEOUT_RED) if HUGGINGFACE_API_KEY else None
@@ -96,7 +96,8 @@ client_github = OpenAI(api_key=GITHUB_MODELS_API_KEY, base_url="https://models.i
 client_sambanova = OpenAI(api_key=SAMBANOVA_API_KEY, base_url="https://api.sambanova.ai/v1", timeout=TIMEOUT_RED) if SAMBANOVA_API_KEY else None
 
 penalizaciones_api = {}
-TIEMPO_CASTIGO = 25 
+TIEMPO_CASTIGO = 20
+_ultimo_proveedor_sano: str | None = None
 
 PROMPT_SISTEMA_BASE = (
     "Eres Chronnos, un agente de IA autónomo para Windows capaz de controlar aplicaciones locales, "
@@ -321,9 +322,38 @@ def llamar_api_huggingface(contenido_a_enviar, config_herramientas, modelo):
             self.function_calls = None
     return AdaptadorRespuestaHF(respuesta.choices[0].message.content)
 
-# Caché volátil en memoria RAM con expiración de 15 segundos para consultas frecuentes
+# Caché volátil en memoria RAM con expiración de 12 segundos para consultas frecuentes
 cache_estado_temporal = {}
-CACHE_TTL_SEGUNDOS = 15.0
+CACHE_TTL_SEGUNDOS = 12.0
+
+def _obtener_memoria_con_timeout(comando: str, timeout_s: float = 2.0) -> str:
+    """Consulta formatear_memoria_para_prompt en un hilo daemon con timeout estricto de 2s."""
+    resultado = [""]
+    def _worker():
+        try:
+            resultado[0] = formatear_memoria_para_prompt(comando)
+        except Exception as e:
+            print(f"[RAG Timeout/Error]: {e}")
+    hilo = threading.Thread(target=_worker, daemon=True)
+    hilo.start()
+    hilo.join(timeout=timeout_s)
+    if hilo.is_alive():
+        print(f"[RAG: Consulta de memoria excedió {timeout_s}s; continuando sin bloqueo.]")
+        return ""
+    return resultado[0]
+
+
+def _clave_consulta_estado(comando_limpio: str) -> str | None:
+    """Identifica consultas directas de estado inmediato elegibles para respuesta instantánea en caché."""
+    if len(comando_limpio) > 65:
+        return None
+    if any(k in comando_limpio for k in ["qué hora", "que hora", "dime la hora", "la hora"]):
+        return "resp_hora"
+    if any(k in comando_limpio for k in ["qué fecha", "que fecha", "qué día es", "que dia es"]):
+        return "resp_fecha"
+    if any(k in comando_limpio for k in ["clima", "temperatura", "va a llover", "pronóstico", "pronostico"]):
+        return "resp_clima"
+    return None
 
 def _consultar_cache_o_ejecutar(clave: str, funcion_ejecutar):
     ahora = time.time()
@@ -371,6 +401,23 @@ def _partir_en_oraciones(texto: str):
     if acumulado.strip():
         yield acumulado.strip()
 
+def _extraer_oracion_lista(acumulador: str) -> tuple[str | None, str, bool]:
+    """
+    Extrae el primer segmento listo para TTS desde el acumulador de streaming.
+    Prioriza delimitadores fuertes (. ? ! \n) y usa coma (,) si hay >= 8 palabras.
+    Retorna (segmento_o_None, resto_acumulador, hubo_corte).
+    """
+    match_fuerte = re.search(r'[.?!\n]', acumulador)
+    match_coma = re.search(r',', acumulador)
+    if match_fuerte:
+        idx = match_fuerte.end()
+        return acumulador[:idx].strip() or None, acumulador[idx:], True
+    if match_coma and len(acumulador[:match_coma.end()].strip().split()) >= 8:
+        idx = match_coma.end()
+        return acumulador[:idx].strip() or None, acumulador[idx:], True
+    return None, acumulador, False
+
+
 def generar_stream_oraciones(contenido_a_enviar, config_herramientas):
     """
     Generador de oraciones en streaming con delimitación por comas (umbral >= 8 palabras).
@@ -413,22 +460,11 @@ def generar_stream_oraciones(contenido_a_enviar, config_herramientas):
                     pass
                 acumulador += fragmento
                 while True:
-                    match_fuerte = re.search(r'[.?!\n]', acumulador)
-                    match_coma = re.search(r',', acumulador)
-                    if match_fuerte:
-                        idx = match_fuerte.end()
-                        oracion = acumulador[:idx].strip()
-                        acumulador = acumulador[idx:]
-                        if oracion:
-                            yield oracion
-                    elif match_coma and len(acumulador[:match_coma.end()].strip().split()) >= 8:
-                        idx = match_coma.end()
-                        oracion = acumulador[:idx].strip()
-                        acumulador = acumulador[idx:]
-                        if oracion:
-                            yield oracion
-                    else:
+                    oracion, acumulador, hubo_corte = _extraer_oracion_lista(acumulador)
+                    if not hubo_corte:
                         break
+                    if oracion:
+                        yield oracion
             if acumulador.strip():
                 yield acumulador.strip()
             return
@@ -471,7 +507,7 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     elif fn == "resolver_confirmacion_cierre": resultado = resolver_confirmacion_cierre(args.get("accion", ""), args.get("ruta_guardado"))
     elif fn == "obtener_especificaciones_hardware":
         resultado = _consultar_cache_o_ejecutar("hw_specs", obtener_especificaciones_hardware)
-    elif fn == "consultar_estado_pc": resultado = consultar_estado_pc()
+    elif fn == "consultar_estado_pc": resultado = _consultar_cache_o_ejecutar("estado_pc", consultar_estado_pc)
     elif fn == "subir_volumen": resultado = subir_volumen()
     elif fn == "bajar_volumen": resultado = bajar_volumen()
     elif fn == "silenciar_audio": resultado = silenciar_audio()
@@ -522,6 +558,22 @@ def procesar_respuesta(comando):
     # Registrar el turno del usuario en la memoria viva de corto plazo
     agregar_turno_usuario(comando)
     comando_limpio = comando.lower()
+
+    # Caché volátil (12s) para consultas repetitivas de estado inmediato (hora, fecha, clima)
+    clave_estado = _clave_consulta_estado(comando_limpio)
+    if clave_estado and clave_estado in cache_estado_temporal:
+        ts_est, resp_est = cache_estado_temporal[clave_estado]
+        if time.time() - ts_est < CACHE_TTL_SEGUNDOS:
+            print(f"[Caché Volátil: Respuesta instantánea para '{clave_estado}']")
+            agregar_turno_asistente(resp_est)
+            return resp_est
+
+    # Resolución local instantánea para consultas directas de hora o fecha (sin latencia de red/RAG)
+    if clave_estado in ("resp_hora", "resp_fecha"):
+        resp_local = _consultar_cache_o_ejecutar("fecha_hora", obtener_fecha_y_hora_actual)
+        cache_estado_temporal[clave_estado] = (time.time(), resp_local)
+        agregar_turno_asistente(resp_local)
+        return resp_local
 
     # Verificación rápida de respuesta a confirmación pendiente de guardado
     historial_reciente = memoria_activa.obtener_ultimos_turnos(n=3)
@@ -588,13 +640,14 @@ def procesar_respuesta(comando):
     if requiere_vision and len(contenido_a_enviar) > 1:
         configuracion_herramientas = None
     else:
-        # Inyección de memoria cognitiva (RAG) en el system prompt
-        bloque_memoria = formatear_memoria_para_prompt(comando)
+        # Inyección de memoria cognitiva (RAG) en el system prompt con timeout estricto de 2s
+        bloque_memoria = _obtener_memoria_con_timeout(comando, timeout_s=2.0)
         prompt_sistema_completo = _armar_prompt_sistema_actualizado()
         if bloque_memoria:
             prompt_sistema_completo = f"{prompt_sistema_completo}\n\n{bloque_memoria}"
         configuracion_herramientas = types.GenerateContentConfig(
             system_instruction=prompt_sistema_completo,
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             tools=[
                 abrir_aplicacion, escribir_texto, presionar_tecla, cerrar_ventana,
                 listar_ventanas_activas, obtener_ventana_activa,
@@ -611,7 +664,93 @@ def procesar_respuesta(comando):
             ]
         )
         
-    respuesta = generar_con_respaldo(contenido_a_enviar, configuracion_herramientas)
+    respuesta = None
+    modelo_gemini_stream = "gemini-3.6-flash"
+    nombre_gemini_stream = f"Gemini ({modelo_gemini_stream})"
+    penalizado_stream = nombre_gemini_stream in penalizaciones_api and (
+        time.time() - penalizaciones_api[nombre_gemini_stream] < TIEMPO_CASTIGO
+    )
+
+    if client_gemini and not penalizado_stream:
+        try:
+            stream_iter = iter(client_gemini.models.generate_content_stream(
+                model=modelo_gemini_stream,
+                contents=contenido_a_enviar,
+                config=configuracion_herramientas or types.GenerateContentConfig()
+            ))
+            primer_texto = ""
+            fcs_detectadas = []
+            for chunk in stream_iter:
+                if interrupcion_stream.is_set():
+                    break
+                chunk_fcs = getattr(chunk, "function_calls", None)
+                if chunk_fcs:
+                    fcs_detectadas.extend(chunk_fcs)
+                    for resto in stream_iter:
+                        resto_fcs = getattr(resto, "function_calls", None)
+                        if resto_fcs:
+                            fcs_detectadas.extend(resto_fcs)
+                    break
+                frag = ""
+                try:
+                    frag = getattr(chunk, "text", None) or ""
+                except Exception:
+                    frag = ""
+                if frag:
+                    primer_texto += frag
+                    break
+
+            if fcs_detectadas:
+                class _RespStreamFC:
+                    def __init__(self, fcs):
+                        self.function_calls = fcs
+                        self.text = ""
+                respuesta = _RespStreamFC(fcs_detectadas)
+            elif primer_texto or interrupcion_stream.is_set():
+                def _generador_stream_vivo():
+                    acumulador = primer_texto
+                    texto_total = []
+                    try:
+                        while True:
+                            oracion, acumulador, hubo_corte = _extraer_oracion_lista(acumulador)
+                            if not hubo_corte:
+                                break
+                            if oracion:
+                                texto_total.append(oracion)
+                                yield oracion
+                        for chunk in stream_iter:
+                            if interrupcion_stream.is_set():
+                                break
+                            frag = ""
+                            try:
+                                frag = chunk.text or ""
+                            except Exception:
+                                frag = ""
+                            if not frag:
+                                continue
+                            acumulador += frag
+                            while True:
+                                oracion, acumulador, hubo_corte = _extraer_oracion_lista(acumulador)
+                                if not hubo_corte:
+                                    break
+                                if oracion:
+                                    texto_total.append(oracion)
+                                    yield oracion
+                        if acumulador.strip() and not interrupcion_stream.is_set():
+                            final = acumulador.strip()
+                            texto_total.append(final)
+                            yield final
+                    finally:
+                        completo = " ".join(texto_total).strip()
+                        if completo:
+                            agregar_turno_asistente(completo)
+                return _generador_stream_vivo()
+        except Exception as e:
+            print(f"[Cerebro Stream: Fallo en stream inicial ({e}). Usando respaldo clásico.]")
+            penalizaciones_api[nombre_gemini_stream] = time.time()
+
+    if respuesta is None:
+        respuesta = generar_con_respaldo(contenido_a_enviar, configuracion_herramientas)
     
     # 2. Arnés ReAct Multi-Paso Iterativo (Pilar 5): hasta 5 iteraciones de herramientas
     if getattr(respuesta, 'function_calls', None):
@@ -666,6 +805,8 @@ def procesar_respuesta(comando):
             respuesta_actual = generar_con_respaldo(contenido_siguiente, config_siguiente)
             
         texto_respuesta = getattr(respuesta_actual, 'text', '') or resumen_acciones
+        if clave_estado and texto_respuesta:
+            cache_estado_temporal[clave_estado] = (time.time(), texto_respuesta)
         agregar_turno_asistente(texto_respuesta, herramientas=pasos_resumen)
         return texto_respuesta
                 
@@ -685,7 +826,7 @@ def procesar_respuesta(comando):
     return _generador_con_historial()
 
 def generar_con_respaldo(contenido_a_enviar, config_herramientas):
-    global penalizaciones_api
+    global penalizaciones_api, _ultimo_proveedor_sano
     texto_prompt = contenido_a_enviar[0] if isinstance(contenido_a_enviar, list) else contenido_a_enviar
     nivel_complejidad = analizar_complejidad(texto_prompt)
     print(f"\n[Cerebro Coordinador: Nivel de complejidad evaluado -> {nivel_complejidad}]")
@@ -727,7 +868,11 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
     # Visión multimodality: solo Gemini y GitHub soportan imágenes en este pipeline
     if isinstance(contenido_a_enviar, list) and len(contenido_a_enviar) > 1:
         apis_a_probar = [api for api in apis_a_probar if "Gemini" in api['nombre'] or "GitHub" in api['nombre']]
-    
+
+    # Prioridad a API sana reciente: mover al frente si está disponible y no penalizada
+    if _ultimo_proveedor_sano and _ultimo_proveedor_sano not in penalizaciones_api:
+        apis_a_probar.sort(key=lambda api: 0 if api['nombre'] == _ultimo_proveedor_sano else 1)
+
     for api in apis_a_probar:
         nombre_api = api['nombre']
         if nombre_api in penalizaciones_api:
@@ -741,16 +886,21 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
         print(f"[Coordinador: Intentando procesar con {nombre_api}...]")
         try:
             respuesta = api["funcion"](contenido_a_enviar, config_herramientas)
+            _ultimo_proveedor_sano = nombre_api
             print(f"[Coordinador: ¡Éxito con {nombre_api}!]")
             return respuesta
         except Exception as e:
             msg_err = str(e).lower()
-            es_rate_limit_o_sobrecarga = any(c in msg_err for c in ["429", "rate limit", "quota", "503", "overloaded", "unavailable", "resource exhausted"])
-            if es_rate_limit_o_sobrecarga:
-                print(f"[Coordinador: {nombre_api} reportó saturación/límite de cuota (429/503). Aplicando retroceso de 1.5s...]")
-                time.sleep(1.5)
+            es_rate_limit_o_timeout = any(
+                c in msg_err
+                for c in ["429", "rate limit", "quota", "503", "overloaded", "unavailable", "resource exhausted", "timeout", "timed out"]
+            )
+            if es_rate_limit_o_timeout:
+                print(f"[Coordinador: {nombre_api} saturada/timeout (429/503). Salto inmediato al siguiente proveedor.]")
             else:
                 print(f"[Coordinador: Fallo en {nombre_api} - {e}]")
+            if _ultimo_proveedor_sano == nombre_api:
+                _ultimo_proveedor_sano = None
             penalizaciones_api[nombre_api] = time.time()
             continue
                 

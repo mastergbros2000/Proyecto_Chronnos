@@ -231,12 +231,19 @@ def _tarea_cerrar_navegador():
     pagina_actual = None
     motor_playwright = None
 
-def cerrar_navegador():
+def cerrar_navegador(finalizar_hilo: bool = False):
     """Libera el motor Playwright aislándolo en su propio hilo de ejecución sin errores de greenlet."""
+    global executor_web
     try:
         return executor_web.submit(_tarea_cerrar_navegador).result(timeout=6.0)
     except Exception as e:
         print(f"[Agente Web: Cierre de navegador gestionado]: {e}")
+    finally:
+        if finalizar_hilo:
+            try:
+                executor_web.shutdown(wait=False)
+            except Exception:
+                pass
 
 def _tarea_cerrar_pestanas_secundarias() -> str:
     global contexto_actual, pagina_actual
@@ -368,8 +375,8 @@ def _tarea_reproducir_youtube(busqueda: str) -> str:
             pass
 
         page.wait_for_selector('ytd-video-renderer a#video-title', timeout=15000)
-        time.sleep(1)
         primer_video = page.locator('ytd-video-renderer a#video-title').first
+        primer_video.wait_for(state="visible", timeout=3000)
         primer_video.click()
         # Limpiar automáticamente pestañas iniciales vacías dejando solo la de YouTube
         _limpiar_pestanas_iniciales_y_vacias()

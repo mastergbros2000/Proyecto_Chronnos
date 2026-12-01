@@ -536,6 +536,16 @@ def consultar_estado_pc() -> str:
 # FUNCIONES NATIVAS DE CONTROL DEL SISTEMA (PRESERVADAS)
 # =========================================================================
 
+def _esperar_ventana(nombre_app: str, max_s: float = 1.5, intervalo: float = 0.15) -> bool:
+    """Espera activamente hasta que aparezca la ventana solicitada o venza max_s."""
+    limite = time.time() + max_s
+    while time.time() < limite:
+        if _traer_al_frente(nombre_app):
+            return True
+        time.sleep(intervalo)
+    return False
+
+
 def abrir_aplicacion(aplicacion: str) -> str:
     app_min = aplicacion.lower().strip()
     print(f"\n[Sistema: Procesando apertura para '{aplicacion}'...]")
@@ -547,7 +557,7 @@ def abrir_aplicacion(aplicacion: str) -> str:
     if any(termino in app_min for termino in palabras_configuracion):
         try:
             subprocess.Popen("start ms-settings:", shell=True)
-            time.sleep(1.5)
+            _esperar_ventana("configuración", max_s=1.2)
             return "He abierto la Configuración de Windows."
         except Exception as e:
             print(f"[Error al abrir configuración]: {e}")
@@ -604,14 +614,14 @@ def abrir_aplicacion(aplicacion: str) -> str:
                 subprocess.Popen([ruta_opera])
             else:
                 webbrowser.open("https://www.google.com")
-            time.sleep(2.0)
+            _esperar_ventana("opera", max_s=1.8)
             return "He abierto Opera GX."
 
     for nombre, ejecutable in PROGRAMAS_DIRECTOS.items():
         if nombre in app_min:
             try:
                 subprocess.Popen(ejecutable)
-                time.sleep(1.5)
+                _esperar_ventana(nombre, max_s=1.2)
                 return f"He abierto {aplicacion}."
             except Exception:
                 pass
@@ -621,24 +631,25 @@ def abrir_aplicacion(aplicacion: str) -> str:
         return "He abierto tu navegador web por defecto."
 
     pyautogui.press('win')
-    time.sleep(0.6)
+    time.sleep(0.35)
     pyperclip.copy(aplicacion)
     pyautogui.hotkey('ctrl', 'v')
-    time.sleep(1.8)
+    time.sleep(0.5)
     pyautogui.press('enter')
-    time.sleep(2.0) 
+    _esperar_ventana(aplicacion, max_s=1.5)
     return f"He intentado abrir {aplicacion}."
 
 def escribir_texto(texto: str) -> str:
     print(f"\n[Sistema: Escribiendo texto en la ventana activa...]")
-    time.sleep(1.0)
+    obtener_ventana_activa()
+    time.sleep(0.15)
     pyperclip.copy(texto)
     pyautogui.hotkey('ctrl', 'v')
     return "He escrito el texto solicitado."
 
 def presionar_tecla(tecla: str) -> str:
     print(f"\n[Sistema: Presionando tecla '{tecla}'...]")
-    time.sleep(0.3)
+    time.sleep(0.1)
     pyautogui.press(tecla.lower())
     return f"He presionado la tecla {tecla}."
 
@@ -650,7 +661,7 @@ def cerrar_ventana(nombre_ventana: str = None) -> str:
     if nombre_ventana and nombre_ventana.strip():
         return cerrar_ventana_especifica(nombre_ventana)
     print(f"\n[Sistema: Cerrando ventana activa...]")
-    time.sleep(0.3)
+    time.sleep(0.1)
     pyautogui.hotkey('alt', 'f4')
     return "He cerrado la ventana activa."
 
