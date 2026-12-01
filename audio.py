@@ -108,8 +108,20 @@ def restaurar_puntuacion(texto: str) -> str:
             
     return texto
 
+def limpiar_texto_tts(texto: str) -> str:
+    """Quita markdown (**, *, #, viñetas, backticks, enlaces) para que el TTS no lo lea en voz alta.
+    Devuelve '' si no queda ninguna letra o número (edge-tts falla con 'No audio was received')."""
+    if not texto:
+        return ""
+    t = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', texto)          # [texto](url) -> texto
+    t = re.sub(r'(?m)^\s*(?:[-*•]|\d+\.)\s+', '', t)             # viñetas / listas numeradas
+    t = re.sub(r'(?m)^\s*#+\s*', '', t)                          # encabezados
+    t = re.sub(r'[*_`#~]+', '', t)                               # énfasis, backticks, almohadillas
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t if re.search(r'[^\W_]', t) else ""
+
 async def _generar_bytes_voz(texto: str, voz: str = "es-CL-LorenzoNeural", rate: str = "+0%") -> io.BytesIO:
-    texto_limpio = texto.replace("*", "").replace("#", "").replace("`", "")
+    texto_limpio = limpiar_texto_tts(texto)
     communicate = edge_tts.Communicate(texto_limpio, voz, rate=rate)
     buffer = io.BytesIO()
     async for chunk in communicate.stream():
@@ -123,7 +135,8 @@ def hablar(texto: str, voz: str = "es-CL-LorenzoNeural", rate: str = None):
     global reproduciendo_audio, interrupcion_solicitada
     interrupcion_solicitada = False
     
-    if not texto or not texto.strip():
+    texto = limpiar_texto_tts(texto)
+    if not texto:
         return
 
     # Escalamiento dinámico: confirmaciones breves más rápidas (+15%), explicaciones a ritmo normal (+0%)
@@ -181,7 +194,8 @@ def hablar_stream(iterador_oraciones, voz: str = "es-CL-LorenzoNeural"):
         """Hilo productor: convierte cada oración a bytes MP3 y los encola."""
         try:
             for oracion in iterador_oraciones:
-                if not oracion or not oracion.strip():
+                oracion = limpiar_texto_tts(oracion)
+                if not oracion:
                     continue
                 if interrupcion_solicitada:
                     break

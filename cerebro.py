@@ -111,7 +111,33 @@ PROMPT_SISTEMA_BASE = (
     "REGLAS:\n"
     "1. Usa las herramientas especializadas cuando la tarea lo amerite.\n"
     "2. Responde en español de forma directa, concisa y profesional.\n"
+    "3. Nunca afirmes haber realizado una acción si no llamaste a la herramienta correspondiente y obtuviste un resultado exitoso. "
+    "Si no tienes una herramienta para algo, dilo.\n"
+    "4. Tus respuestas se escuchan en voz alta: no uses markdown, listas ni símbolos; responde en frases naturales.\n"
+    "5. Si el usuario pide apagar, cerrar o desconectar el sistema o a Chronnos, usa 'apagar_chronnos' (NO apaga el PC). "
+    "Si pide que descanses o te quedes en segundo plano, usa 'entrar_en_reposo'.\n"
 )
+
+# Órdenes de ciclo de vida solicitadas por el LLM; main.py las consume tras procesar_respuesta().
+_orden_sistema_pendiente: str | None = None
+
+def apagar_chronnos() -> str:
+    """Apaga y cierra el programa Chronnos (este asistente), guardando su memoria. NO apaga ni reinicia el computador. Úsala cuando el usuario diga 'apagar sistema', 'apágate', 'desconéctate' o 'eso es todo, ciérrate'."""
+    global _orden_sistema_pendiente
+    _orden_sistema_pendiente = "apagar"
+    return "Orden de apagado de Chronnos registrada."
+
+def entrar_en_reposo() -> str:
+    """Pone a Chronnos en reposo (segundo plano) esperando la palabra de activación; el programa sigue ejecutándose. Úsala cuando el usuario diga que descanses, que te quedes en segundo plano o que ya no necesita nada por ahora."""
+    global _orden_sistema_pendiente
+    _orden_sistema_pendiente = "reposo"
+    return "Orden de reposo registrada."
+
+def consumir_orden_sistema() -> str | None:
+    """Devuelve y limpia la orden pendiente ('apagar' | 'reposo' | None)."""
+    global _orden_sistema_pendiente
+    orden, _orden_sistema_pendiente = _orden_sistema_pendiente, None
+    return orden
 # Fase 4 (Parte 1): Buffer de memoria a corto plazo en RAM
 historial_conversacion = memoria_activa
 
@@ -190,8 +216,10 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "pausar_multimedia", "description": "Pausa o reanuda la reproducción multimedia.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "cerrar_pestanas_secundarias", "description": "Cierra las pestañas inactivas secundarias del navegador, manteniendo la principal.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "leer_pagina_actual", "description": "Lee y extrae el texto principal del contenido de la página web activa.", "parameters": {"type": "object", "properties": {}}}},
-        {"type": "function", "function": {"name": "capturar_pantalla", "description": "Toma una captura de la pantalla completa del sistema para análisis visual.", "parameters": {"type": "object", "properties": {}}}}
-    ]   
+        {"type": "function", "function": {"name": "capturar_pantalla", "description": "Toma una captura de la pantalla completa del sistema para análisis visual.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "apagar_chronnos", "description": "Apaga y cierra el programa Chronnos (este asistente) guardando su memoria. NO apaga ni reinicia el computador. Úsala ante 'apagar sistema', 'apágate', 'desconéctate'.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "entrar_en_reposo", "description": "Pone a Chronnos en reposo esperando la palabra de activación; el programa sigue abierto. Úsala cuando el usuario diga que descanses o te quedes en segundo plano.", "parameters": {"type": "object", "properties": {}}}}
+    ]
 
 class LectorFunctionCall:
     def __init__(self, nombre, args):
@@ -621,6 +649,8 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     elif fn == "establecer_temporizador": resultado = establecer_temporizador(args.get("minutos", 1), args.get("motivo", "Temporizador"))
     elif fn == "agendar_evento": resultado = agendar_evento(args.get("titulo", ""), args.get("fecha", "hoy"), args.get("hora", ""))
     elif fn == "consultar_agenda": resultado = consultar_agenda(args.get("fecha_busqueda", "hoy"))
+    elif fn == "apagar_chronnos": resultado = apagar_chronnos()
+    elif fn == "entrar_en_reposo": resultado = entrar_en_reposo()
     elif fn == "capturar_pantalla":
         ruta_p = capturar_pantalla(en_base64=False)
         if ruta_p and os.path.exists(ruta_p):
@@ -734,7 +764,8 @@ def procesar_respuesta(comando):
                 buscar_archivo_en_disco, explorar_carpeta, explorar_archivo_comprimido,
                 leer_archivo_local, crear_o_modificar_archivo, comparar_archivos_locales,
                 obtener_fecha_y_hora_actual, obtener_ubicacion_actual, consultar_clima, establecer_temporizador,
-                agendar_evento, consultar_agenda, capturar_pantalla
+                agendar_evento, consultar_agenda, capturar_pantalla,
+                apagar_chronnos, entrar_en_reposo
             ]
         )
         
@@ -878,7 +909,11 @@ def procesar_respuesta(comando):
                     pregunta_cierre = res_accion.replace("REQUIERE_CONFIRMACION_GUARDADO:", "").strip()
                     agregar_turno_asistente(pregunta_cierre, herramientas=pasos_resumen)
                     return pregunta_cierre
-                    
+
+            # Orden de apagado/reposo: se corta el ciclo ReAct; main.py ejecuta el flujo (voz propia).
+            if _orden_sistema_pendiente:
+                return ""
+
             resumen_acciones = " ".join(pasos_resumen)
             
             if imagen_contexto:
