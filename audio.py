@@ -20,7 +20,10 @@ reproduciendo_audio = False
 interrupcion_solicitada = False
 
 # Silencio (s) que cierra una frase en modo comando; evita cortar órdenes como "cierra la calculadora".
-PAUSA_COMANDO_S = 0.8
+PAUSA_COMANDO_S = 1.2
+
+# Imprime el energy_threshold en modo comando (tras calibrar y tras listen) para diagnosticar cortes de frase.
+DIAGNOSTICO_AUDIO = True
 
 def _crear_chime_wav(frecuencias: list[tuple[float, float]], duracion_total: float = 0.15) -> io.BytesIO:
     """Genera en memoria RAM un micro-buffer WAV senoidal con envolvente suave para chimes en 0 ms."""
@@ -317,8 +320,12 @@ def escuchar(silencioso=False, es_wake_word=False) -> str | None:
             else:
                 # 2. Modo Comando Activo: recalibración breve de 0.2s, dynamic activo y umbral anti-eco 1200
                 reconocedor.adjust_for_ambient_noise(fuente, duration=0.2)
+                umbral_calibrado = reconocedor.energy_threshold
                 reconocedor.dynamic_energy_threshold = True
                 reconocedor.energy_threshold = 1200
+                if DIAGNOSTICO_AUDIO:
+                    print(f"[Diagnóstico audio] umbral tras adjust_for_ambient_noise={umbral_calibrado:.0f}, "
+                          f"umbral aplicado={reconocedor.energy_threshold:.0f}, pausa={PAUSA_COMANDO_S}s")
                 reconocedor.pause_threshold = PAUSA_COMANDO_S
                 reconocedor.non_speaking_duration = 0.5
                 timeout_escucha = 5.0
@@ -327,6 +334,10 @@ def escuchar(silencioso=False, es_wake_word=False) -> str | None:
             
             try:
                 audio = reconocedor.listen(fuente, timeout=timeout_escucha, phrase_time_limit=limite_tiempo_frase)
+                if DIAGNOSTICO_AUDIO and not (silencioso or es_wake_word):
+                    dur_s = len(audio.frame_data) / (audio.sample_rate * audio.sample_width)
+                    print(f"[Diagnóstico audio] umbral tras listen={reconocedor.energy_threshold:.0f}, "
+                          f"audio capturado={dur_s:.2f}s")
                 texto_bruto = reconocedor.recognize_google(audio, language="es-ES")
                 texto_procesado = restaurar_puntuacion(texto_bruto)
                 
