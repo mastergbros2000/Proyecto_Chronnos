@@ -9,6 +9,7 @@ import ctypes
 import threading
 import re
 import unicodedata
+import pywintypes
 import pygetwindow as gw
 import win32gui
 import win32con
@@ -567,10 +568,115 @@ def cancelar_cierre() -> str:
     _limpiar_pendiente()
     return f"He cancelado el cierre de '{pend['titulo']}'; sigue abierta."
 
+_MSG_PEDIR_NOMBRE = ("REQUIERE_NOMBRE_GUARDADO: El documento no tiene título. "
+                     "¿Con qué nombre y en qué carpeta lo guardo? Si no dices carpeta, lo guardo en Documentos.")
+
+_ALIAS_CARPETAS = {
+    "escritorio": "desktop", "desktop": "desktop",
+    "documentos": "docs", "mis documentos": "docs", "documents": "docs",
+    "descargas": "downloads", "downloads": "downloads",
+}
+
+def _carpeta_conocida(clave: str) -> str:
+    """Ruta real de Escritorio/Documentos/Descargas (respeta redirecciones como OneDrive)."""
+    try:
+        from win32com.shell import shell, shellcon
+        csidl = {"desktop": shellcon.CSIDL_DESKTOPDIRECTORY, "docs": shellcon.CSIDL_PERSONAL}.get(clave)
+        if csidl is not None:
+            return shell.SHGetFolderPath(0, csidl, None, 0)
+    except (ImportError, pywintypes.error, pywintypes.com_error) as e:
+        print(f"[Carpetas: uso ruta por defecto del perfil]: {e}")
+    base = os.path.expanduser("~")
+    return os.path.join(base, {"desktop": "Desktop", "docs": "Documents", "downloads": "Downloads"}[clave])
+
+def _interpretar_destino(texto: str):
+    """
+    Extrae (carpeta | None, nombre | None) de una frase libre o una ruta.
+    'en el escritorio como quien soy' -> (Escritorio, 'quien soy.txt'); 'informe' -> (None, 'informe.txt');
+    'en el escritorio' -> (Escritorio, None). Una ruta completa se respeta tal cual.
+    """
+    t = (texto or "").strip().strip("\"'")
+    if not t:
+        return None, None
+    if re.match(r"^[a-zA-Z]:[\\/]", t):
+        carpeta, nombre = os.path.split(t)
+        return (carpeta or None), (_sanear_nombre(nombre) if nombre else None)
+
+    low = t.lower()
+    carpeta = None
+    alias_usado = None
+    for alias in sorted(_ALIAS_CARPETAS, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(alias)}\b", low):
+            carpeta = _carpeta_conocida(_ALIAS_CARPETAS[alias])
+            alias_usado = alias
+            break
+
+    nombre = None
+    m = re.search(r"\b(?:como|llamad[oa]|con el nombre(?: de)?|con nombre|de nombre|nombre)\s+(.+)$", t, re.IGNORECASE)
+    if m:
+        nombre = m.group(1)
+        if alias_usado:  # quita una carpeta final: 'quien soy en el escritorio'
+            nombre = re.sub(rf"\s+(?:en|a|dentro de)\s+(?:el|la|mi|mis)?\s*(?:carpeta de\s+)?{re.escape(alias_usado)}\b.*$",
+                            "", nombre, flags=re.IGNORECASE)
+    elif not alias_usado:
+        nombre = t
+    return carpeta, (_sanear_nombre(nombre) if nombre else None)
+
+def _sanear_nombre(nombre: str) -> str | None:
+    n = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", nombre or "").strip(" .\t\"'")
+    if not n:
+        return None
+    if not re.search(r"\.\w{1,5}$", n):
+        n += ".txt"
+    return n
+
+def _editor_nombre(dialogo: int) -> int:
+    """Control Edit del nombre de archivo en 'Guardar como' (id 1001 o hijo de ComboBox). 0 si no hay."""
+    editores = [h for h, _ in _hijos_clase(dialogo, "Edit")]
+    for h in editores:
+        if win32gui.GetDlgCtrlID(h) == 1001:
+            return h
+    for h in editores:
+        if win32gui.GetClassName(win32gui.GetParent(h)).lower() in ("combobox", "comboboxex32"):
+            return h
+    return 0
+
 def _completar_guardar_como(pend: dict, destino: str) -> str:
-    """Rellena 'Guardar como' (se implementa en el grupo 3)."""
-    return ("REQUIERE_NOMBRE_GUARDADO: El documento no tiene título. "
-            "¿Con qué nombre y en qué carpeta lo guardo? Si no dices carpeta, lo guardo en Documentos.")
+    """Escribe el nombre con WM_SETTEXT y pulsa 'Guardar' con BM_CLICK. Devuelve la ruta completa. Sin teclado."""
+    global _ULTIMA_RUTA_GUARDADA
+    dlg = pend.get("dialogo", 0)
+    if not _visible(dlg):
+        _limpiar_pendiente()
+        return "El diálogo 'Guardar como' ya no está abierto. No he pulsado nada."
+    carpeta, nombre = _interpretar_destino(destino)
+    if not nombre:
+        _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre", dialogo=dlg)
+        return _MSG_PEDIR_NOMBRE
+    carpeta = carpeta or _carpeta_conocida("docs")
+    if not os.path.isdir(carpeta):
+        return f"La carpeta '{carpeta}' no existe. Dime otra carpeta; no he guardado nada."
+    ruta = os.path.normpath(os.path.join(carpeta, nombre))
+
+    edit = _editor_nombre(dlg)
+    if not edit:
+        return "No encontré el cuadro de nombre en 'Guardar como'. Lo dejo como está."
+    win32gui.SendMessage(edit, win32con.WM_SETTEXT, 0, ruta)
+    if win32gui.GetWindowText(edit) != ruta:
+        return "No pude escribir el nombre en 'Guardar como'. Lo dejo como está."
+
+    r = _pulsar_boton(dlg, "guardar")
+    if r == "sin_boton":
+        return "No encontré el botón 'Guardar' en 'Guardar como'. Lo dejo como está."
+    if r == "sin_efecto":
+        if any(_hijos_clase(d, "Button") for d in _dialogos_del_proceso(pend["pid"], excluir=(dlg,))):
+            return f"Ya existe un archivo en {ruta}. No lo reemplacé; dime otro nombre."
+        return "Pulsé 'Guardar' pero el diálogo no respondió. Lo dejo como está."
+
+    if _esperar(lambda: os.path.isfile(ruta), 2.0):
+        _ULTIMA_RUTA_GUARDADA = ruta
+        _limpiar_pendiente()
+        return f"He guardado el documento en la ruta {ruta}."
+    return f"Pulsé 'Guardar' pero no encuentro el archivo en {ruta}."
 
 def guardar_y_cerrar(ruta_o_nombre: str = None) -> str:
     """
