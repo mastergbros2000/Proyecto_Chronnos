@@ -101,9 +101,71 @@ client_hf = InferenceClient(api_key=HUGGINGFACE_API_KEY, timeout=TIMEOUT_RED) if
 client_github = OpenAI(api_key=GITHUB_MODELS_API_KEY, base_url="https://models.inference.ai.azure.com", timeout=TIMEOUT_RED, max_retries=0) if GITHUB_MODELS_API_KEY else None
 client_sambanova = OpenAI(api_key=SAMBANOVA_API_KEY, base_url="https://api.sambanova.ai/v1", timeout=TIMEOUT_RED, max_retries=0) if SAMBANOVA_API_KEY else None
 
+# Modelos de Gemini (misma clave, cuota independiente por modelo).
+MODELO_GEMINI_PRINCIPAL = "gemini-3.6-flash"
+# Completar con un modelo "flash" listado por: python scratch_test_gemini.py --listar
+# Vacío = no se agrega el respaldo a la cascada.
+MODELO_GEMINI_RESPALDO = ""
+
+# penalizaciones_api[nombre] = instante (time.time()) en que vence la penalización.
 penalizaciones_api = {}
-TIEMPO_CASTIGO = 20
+# Proveedores deshabilitados por error permanente (401/402/403) durante la sesión: nombre -> motivo.
+proveedores_deshabilitados: dict[str, str] = {}
+TIEMPO_CASTIGO = 20          # penalización por defecto (errores no clasificados)
+CASTIGO_RATE_LIMIT = 60      # 429
+CASTIGO_SATURACION = 15      # 503 / 504 / timeout
 _ultimo_proveedor_sano: str | None = None
+
+
+def _codigo_http(e: BaseException) -> int | None:
+    """Extrae el código HTTP de la excepción (openai/cohere: status_code; google-genai: code) o del texto."""
+    for atributo in ("status_code", "code"):
+        valor = getattr(e, atributo, None)
+        if isinstance(valor, int) and 100 <= valor <= 599:
+            return valor
+    m = re.search(r"\b(401|402|403|429|503|504)\b", str(e))
+    return int(m.group(1)) if m else None
+
+
+def _clasificar_error(e: BaseException) -> tuple[float | None, str]:
+    """Devuelve (segundos de penalización, motivo). None = deshabilitar el proveedor toda la sesión."""
+    codigo = _codigo_http(e)
+    msg = str(e).lower()
+    if codigo in (401, 402, 403):
+        return None, f"HTTP {codigo} (credencial/pago/permiso; permanente)"
+    if codigo == 429 or "rate limit" in msg or "resource exhausted" in msg:
+        return CASTIGO_RATE_LIMIT, "429 límite de cuota"
+    if isinstance(e, TimeoutError) or codigo in (503, 504) or any(
+        c in msg for c in ("timeout", "timed out", "unavailable", "overloaded", "deadline")
+    ):
+        return CASTIGO_SATURACION, "503/504/timeout"
+    return TIEMPO_CASTIGO, "error no clasificado"
+
+
+def _penalizar_proveedor(nombre: str, e: BaseException) -> None:
+    """Aplica la penalización que corresponde al tipo de error; los permanentes se registran una sola vez."""
+    segundos, motivo = _clasificar_error(e)
+    if segundos is None:
+        if nombre not in proveedores_deshabilitados:
+            proveedores_deshabilitados[nombre] = motivo
+            print(f"[Coordinador: {nombre} DESHABILITADO el resto de la sesión: {motivo}]")
+        return
+    penalizaciones_api[nombre] = time.time() + segundos
+    print(f"[Coordinador: {nombre} penalizado {int(segundos)}s ({motivo}): {str(e)[:120]}]")
+
+
+def _segundos_penalizacion(nombre: str) -> float:
+    """Segundos que faltan para que venza la penalización de nombre (0 si no está penalizado)."""
+    if nombre in proveedores_deshabilitados:
+        return float("inf")
+    vence = penalizaciones_api.get(nombre)
+    if vence is None:
+        return 0.0
+    restante = vence - time.time()
+    if restante <= 0:
+        penalizaciones_api.pop(nombre, None)
+        return 0.0
+    return restante
 
 PROMPT_SISTEMA_BASE = (
     "Eres Chronnos, un agente de IA autónomo para Windows capaz de controlar aplicaciones locales, "
@@ -526,11 +588,9 @@ def generar_stream_oraciones(contenido_a_enviar, config_herramientas):
             yield oracion
         return
 
-    modelo_gemini = "gemini-3.6-flash"
+    modelo_gemini = MODELO_GEMINI_PRINCIPAL
     nombre_gemini = f"Gemini ({modelo_gemini})"
-    penalizado = nombre_gemini in penalizaciones_api and (
-        time.time() - penalizaciones_api[nombre_gemini] < TIEMPO_CASTIGO
-    )
+    penalizado = _segundos_penalizacion(nombre_gemini) > 0
 
     if client_gemini and not penalizado:
         print(f"[Coordinador Stream: Iniciando stream con {nombre_gemini}...]")
@@ -571,7 +631,7 @@ def generar_stream_oraciones(contenido_a_enviar, config_herramientas):
             return
         except Exception as e:
             print(f"[Coordinador Stream: Fallo en streaming de {nombre_gemini} - {e}. Cediendo a respaldo clásico.]")
-            penalizaciones_api[nombre_gemini] = time.time()
+            _penalizar_proveedor(nombre_gemini, e)
             if acumulador.strip() or hubo_texto:
                 # Ya se emitieron oraciones: no repetir la respuesta con otro proveedor.
                 if acumulador.strip():
@@ -771,11 +831,9 @@ def procesar_respuesta(comando):
         )
         
     respuesta = None
-    modelo_gemini_stream = "gemini-3.6-flash"
+    modelo_gemini_stream = MODELO_GEMINI_PRINCIPAL
     nombre_gemini_stream = f"Gemini ({modelo_gemini_stream})"
-    penalizado_stream = nombre_gemini_stream in penalizaciones_api and (
-        time.time() - penalizaciones_api[nombre_gemini_stream] < TIEMPO_CASTIGO
-    )
+    penalizado_stream = _segundos_penalizacion(nombre_gemini_stream) > 0
 
     if client_gemini and not penalizado_stream:
         stream_iter = None
@@ -836,7 +894,7 @@ def procesar_respuesta(comando):
                                 break
                             if time.monotonic() - t_stream > PLAZO_STREAM_TOTAL:
                                 print(f"[Cerebro Stream: plazo total de {PLAZO_STREAM_TOTAL}s agotado; se corta la respuesta.]")
-                                penalizaciones_api[nombre_gemini_stream] = time.time()
+                                _penalizar_proveedor(nombre_gemini_stream, TimeoutError("timeout: plazo total del stream"))
                                 break
                             frag = ""
                             try:
@@ -858,8 +916,8 @@ def procesar_respuesta(comando):
                             texto_total.append(final)
                             yield final
                     except Exception as e_mid:
-                        print(f"[Cerebro Stream: Fallo a mitad de stream ({e_mid}). Proveedor penalizado.]")
-                        penalizaciones_api[nombre_gemini_stream] = time.time()
+                        print(f"[Cerebro Stream: Fallo a mitad de stream ({e_mid}).]")
+                        _penalizar_proveedor(nombre_gemini_stream, e_mid)
                         if not texto_total:
                             texto_total.append(MENSAJE_SIN_RESPUESTA)
                             yield MENSAJE_SIN_RESPUESTA
@@ -872,7 +930,7 @@ def procesar_respuesta(comando):
                 return _generador_stream_vivo()
         except Exception as e:
             print(f"[Cerebro Stream: Fallo en stream inicial ({e}). Usando respaldo clásico.]")
-            penalizaciones_api[nombre_gemini_stream] = time.time()
+            _penalizar_proveedor(nombre_gemini_stream, e)
         finally:
             if not stream_cedido:
                 _cerrar_stream(stream_iter)
@@ -963,7 +1021,8 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
     nivel_complejidad = analizar_complejidad(texto_prompt)
     print(f"\n[Cerebro Coordinador: Nivel de complejidad evaluado -> {nivel_complejidad}]")
     
-    modelo_gemini = "gemini-3.6-flash"
+    modelo_gemini = MODELO_GEMINI_PRINCIPAL
+    modelo_gemini_respaldo = MODELO_GEMINI_RESPALDO
     modelo_sambanova = "Meta-Llama-3.3-70B-Instruct"
     modelo_github = "gpt-4o" if nivel_complejidad == "COMPLEJO" else "gpt-4o-mini"
     modelo_openrouter = "openrouter/free"
@@ -993,6 +1052,11 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
             {"nombre": f"Hugging Face ({modelo_hf})", "funcion": lambda cont, conf: llamar_api_huggingface(cont, conf, modelo_hf)}
         ]
     
+    # Segundo modelo de Gemini como proveedor separado (misma clave, cuota propia), justo tras el principal
+    if modelo_gemini_respaldo and modelo_gemini_respaldo != modelo_gemini:
+        respaldo = {"nombre": f"Gemini ({modelo_gemini_respaldo})", "funcion": lambda cont, conf: llamar_api_gemini(cont, conf, modelo_gemini_respaldo)}
+        apis_a_probar.insert(1, respaldo)
+
     # Excluye modelos que no soportan llamadas a funciones JSON
     if config_herramientas:
         apis_a_probar = [api for api in apis_a_probar if "Cloudflare" not in api['nombre'] and "Cohere" not in api['nombre'] and "Hugging Face" not in api['nombre']]
@@ -1002,24 +1066,32 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
         apis_a_probar = [api for api in apis_a_probar if "Gemini" in api['nombre'] or "GitHub" in api['nombre']]
 
     # Prioridad a API sana reciente: mover al frente si está disponible y no penalizada
-    if _ultimo_proveedor_sano and _ultimo_proveedor_sano not in penalizaciones_api:
+    if _ultimo_proveedor_sano and _segundos_penalizacion(_ultimo_proveedor_sano) == 0:
         apis_a_probar.sort(key=lambda api: 0 if api['nombre'] == _ultimo_proveedor_sano else 1)
 
+    # Elegibles = no deshabilitados. Se prueban primero los no penalizados; si todos lo están,
+    # se intenta solo el de penalización más próxima a vencer (en vez de fallar en 0 s).
+    elegibles = [api for api in apis_a_probar if api['nombre'] not in proveedores_deshabilitados]
+    if not elegibles:
+        print("[Coordinador: Todos los proveedores elegibles están deshabilitados por error permanente.]")
+        return RespuestaFalsa(MENSAJE_SIN_RESPUESTA)
+    candidatos = [api for api in elegibles if _segundos_penalizacion(api['nombre']) == 0]
+    for api in elegibles:
+        if api not in candidatos:
+            print(f"[Coordinador: Omitiendo {api['nombre']} (Penalizada. Restan {int(_segundos_penalizacion(api['nombre']))}s)]")
+    if not candidatos:
+        mejor = min(elegibles, key=lambda api: _segundos_penalizacion(api['nombre']))
+        print(f"[Coordinador: Todos penalizados; se prueba {mejor['nombre']} (vence en {int(_segundos_penalizacion(mejor['nombre']))}s).]")
+        candidatos = [mejor]
+
     t_cascada = time.monotonic()
-    for api in apis_a_probar:
+    for api in candidatos:
         nombre_api = api['nombre']
         restante = PRESUPUESTO_CASCADA - (time.monotonic() - t_cascada)
         if restante <= 0:
             print(f"[Coordinador: Presupuesto de {PRESUPUESTO_CASCADA}s agotado antes de probar {nombre_api}; se aborta la cascada.]")
             return RespuestaFalsa(MENSAJE_SIN_RESPUESTA)
-        if nombre_api in penalizaciones_api:
-            tiempo_transcurrido = time.time() - penalizaciones_api[nombre_api]
-            if tiempo_transcurrido < TIEMPO_CASTIGO:
-                print(f"[Coordinador: Omitiendo {nombre_api} (Penalizada. Restan {int(TIEMPO_CASTIGO - tiempo_transcurrido)}s)]")
-                continue
-            else:
-                del penalizaciones_api[nombre_api] 
-        
+
         print(f"[Coordinador: Intentando procesar con {nombre_api}...]")
         try:
             respuesta = _ejecutar_con_plazo(lambda f=api["funcion"]: f(contenido_a_enviar, config_herramientas), min(PLAZO_POR_PROVEEDOR, restante))
@@ -1027,18 +1099,9 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
             print(f"[Coordinador: ¡Éxito con {nombre_api}!]")
             return respuesta
         except Exception as e:
-            msg_err = str(e).lower()
-            es_rate_limit_o_timeout = any(
-                c in msg_err
-                for c in ["429", "rate limit", "quota", "503", "overloaded", "unavailable", "resource exhausted", "timeout", "timed out"]
-            )
-            if es_rate_limit_o_timeout:
-                print(f"[Coordinador: {nombre_api} saturada/timeout (429/503). Salto inmediato al siguiente proveedor.]")
-            else:
-                print(f"[Coordinador: Fallo en {nombre_api} - {e}]")
             if _ultimo_proveedor_sano == nombre_api:
                 _ultimo_proveedor_sano = None
-            penalizaciones_api[nombre_api] = time.time()
+            _penalizar_proveedor(nombre_api, e)
             continue
                 
     print(f"[Coordinador: Cascada agotada en {time.monotonic() - t_cascada:.1f}s sin respuesta de ningún proveedor.]")
