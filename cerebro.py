@@ -488,6 +488,15 @@ _PATRONES_CAMARA = [
 def _pide_camara(texto: str) -> bool:
     return any(re.search(p, texto) for p in _PATRONES_CAMARA)
 
+# Diagnóstico del arnés ReAct (imprime iteración, herramienta y duplicados). Poner en False para apagarlo.
+DIAGNOSTICO_REACT = True
+
+# Herramientas con efecto físico/persistente: no se ejecutan dos veces con los mismos argumentos en un turno.
+HERRAMIENTAS_CON_EFECTO = frozenset({
+    "escribir_texto", "presionar_tecla", "abrir_aplicacion",
+    "crear_o_modificar_archivo", "agendar_evento", "establecer_temporizador",
+})
+
 _NEGADORES_GUARDADO = frozenset({"no", "sin", "nunca", "ni", "tampoco"})
 _RELLENO_GUARDADO = frozenset({"eh", "ehh", "ehm", "mm", "mmm", "bueno", "pues", "este", "ya", "oye", "okay"})
 VENTANA_NEGACION = 4  # palabras previas a la raíz verbal en las que una negación se considera aplicada
@@ -1028,12 +1037,25 @@ def procesar_respuesta(comando):
         imagen_contexto = None
         respuesta_actual = respuesta
         
+        ejecutadas_turno = set()  # (herramienta, args) con efecto físico ya ejecutadas en este turno
         while iteracion < MAX_ITERACIONES_REACT and getattr(respuesta_actual, 'function_calls', None):
             iteracion += 1
             print(f"\n[Arnés ReAct: Iteración {iteracion}/{MAX_ITERACIONES_REACT}]")
+            if DIAGNOSTICO_REACT:
+                print(f"[ReAct diag] iteración {iteracion}: {len(respuesta_actual.function_calls)} llamada(s) en esta respuesta")
             for fc in respuesta_actual.function_calls:
                 args = fc.args if isinstance(fc.args, dict) else {}
-                res_accion, img = _ejecutar_herramienta_individual(fc.name, args)
+                clave_dup = (fc.name, json.dumps(args, sort_keys=True, default=str))
+                es_duplicada = fc.name in HERRAMIENTAS_CON_EFECTO and clave_dup in ejecutadas_turno
+                if DIAGNOSTICO_REACT:
+                    print(f"[ReAct diag] iteración {iteracion}: {fc.name} args={str(args)[:80]} duplicada={es_duplicada}")
+                if es_duplicada:
+                    res_accion, img = ("Ya ejecutada en este turno con los mismos argumentos; no se repite. "
+                                       "La acción ya está hecha."), None
+                else:
+                    if fc.name in HERRAMIENTAS_CON_EFECTO:
+                        ejecutadas_turno.add(clave_dup)
+                    res_accion, img = _ejecutar_herramienta_individual(fc.name, args)
                 pasos_resumen.append(res_accion)
                 # Registrar el resultado de la herramienta en memoria a corto plazo
                 agregar_resultado_herramienta(fc.name, res_accion, args=args)

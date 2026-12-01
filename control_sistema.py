@@ -992,11 +992,14 @@ def abrir_aplicacion(aplicacion: str) -> str:
 
 def escribir_texto(texto: str) -> str:
     print(f"\n[Sistema: Escribiendo texto en la ventana activa...]")
-    obtener_ventana_activa()
+    activa = obtener_ventana_activa()
     time.sleep(0.15)
     pyperclip.copy(texto)
     pyautogui.hotkey('ctrl', 'v')
-    return "He escrito el texto solicitado."
+    # Se devuelve QUÉ se escribió y DÓNDE: sin ese dato el ReAct no puede confirmar la acción y la repite.
+    destino = f" en '{activa['titulo']}'" if activa else ""
+    muestra = texto if len(texto) <= 60 else texto[:60] + "…"
+    return f'He escrito{destino}: "{muestra}". Ya está hecho; no lo repitas.'
 
 def presionar_tecla(tecla: str) -> str:
     print(f"\n[Sistema: Presionando tecla '{tecla}'...]")
