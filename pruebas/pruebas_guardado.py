@@ -594,6 +594,22 @@ def _nivel1_donde_guardaste(filas: list[dict], cs, ns: dict, k: int) -> int:
     return k
 
 
+def _nivel1_resumen_peticiones(filas: list[dict], k: int) -> int:
+    """El resumen del nivel 2 resta antes de después por modelo y ante cambio de día cuenta el día nuevo entero."""
+    pruebas = []
+    r = _resumen_peticiones({"m1": ("2026-12-02", 10), "m2": ("2026-12-02", 5)},
+                            {"m1": ("2026-12-02", 14), "m2": ("2026-12-02", 5), "m3": ("2026-12-02", 0)})
+    pruebas.append(("resumen: resta por modelo y omite los sin uso", "m1: 4" in r and "m2" not in r and "total: 4" in r, r))
+    r = _resumen_peticiones({"m1": ("2026-12-01", 99)}, {"m1": ("2026-12-02", 3)})
+    pruebas.append(("resumen: cambio de día cuenta el nuevo entero", "m1: 3" in r, r))
+    r = _resumen_peticiones({"m1": ("2026-12-02", 1)}, {"m1": ("2026-12-02", 1)})
+    pruebas.append(("resumen: sin peticiones lo dice", "ninguna" in r, r))
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle.replace("\n", " | "), 0.0))
+    return k
+
+
 def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
     """Con un guardado pendiente la siguiente frase va al flujo de guardado y NO al LLM (enrutador real de
     cerebro.py extraído por AST, conectado a control_sistema con ventanas simuladas)."""
@@ -1316,6 +1332,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_exclusion_documento(filas, cs, k)
     k = _nivel1_enrutador(filas, cs, ns, k)
     k = _nivel1_donde_guardaste(filas, cs, ns, k)
+    k = _nivel1_resumen_peticiones(filas, k)
     k = _nivel1_limpieza(filas, k)
     k = _nivel1_formato_sonda(filas, k)
     k = _nivel1_rutas_en_voz(filas, ns, k)
@@ -1995,7 +2012,39 @@ def ejecutar_caso(env: Entorno, etiqueta: str, nombre: str, fn, args: tuple) -> 
         env.limpiar_todo()   # cierra los Bloc de notas abiertos por el caso y borra lo que creó
 
 
+def _contador_gemini() -> dict[str, tuple[str, int]]:
+    """{modelo: (día del Pacífico, peticiones usadas hoy)} leído del archivo del contador de cuota_gemini."""
+    sys.path.insert(0, str(RAIZ))
+    import cuota_gemini
+    c = cuota_gemini.CuotaGemini(imprimir=lambda *a, **kw: None)   # solo lectura: carga el JSON persistido
+    res = {}
+    for nombre in cuota_gemini.MODELOS:
+        st = c.estado(nombre)
+        res[nombre] = (st["dia_pacifico"], st["usadas_hoy"])
+    return res
+
+
+def _resumen_peticiones(antes: dict, despues: dict) -> str:
+    """Peticiones gastadas por modelo durante el nivel 2 (después - antes; si cambió el día del Pacífico a mitad
+    de la prueba, lo del nuevo día cuenta entero)."""
+    lineas, total = [], 0
+    for nombre, (dia_d, usadas_d) in despues.items():
+        dia_a, usadas_a = antes.get(nombre, (dia_d, 0))
+        gastadas = usadas_d - usadas_a if dia_a == dia_d else usadas_d
+        if gastadas:
+            lineas.append(f"  {nombre}: {gastadas}")
+            total += gastadas
+    if not lineas:
+        return "Peticiones de Gemini gastadas en el nivel 2: ninguna"
+    return ("Peticiones de Gemini gastadas en el nivel 2 (contador de cuota_gemini, después - antes):\n"
+            + "\n".join(lineas) + f"\n  total: {total}")
+
+
+PETICIONES_NIVEL2 = ""
+
+
 def nivel2(solo_caso: int | None) -> tuple[list[dict], list[str]]:
+    global PETICIONES_NIVEL2
     env = Entorno()
     previas = env.ventanas_bloc()
     if previas:
@@ -2010,6 +2059,7 @@ def nivel2(solo_caso: int | None) -> tuple[list[dict], list[str]]:
     time.sleep(5)
     tee = Tee()
     original = sys.stdout
+    contador_antes = _contador_gemini()
     try:
         for etiqueta, _num, nombre, fn, args in seleccion:
             log(f"  caso {etiqueta}: {nombre} ...")
@@ -2029,6 +2079,7 @@ def nivel2(solo_caso: int | None) -> tuple[list[dict], list[str]]:
     finally:
         sys.stdout = original
         env.limpiar_todo()
+        PETICIONES_NIVEL2 = _resumen_peticiones(contador_antes, _contador_gemini())
     return filas, diag
 
 
@@ -2061,10 +2112,14 @@ def main():
     cuenta = {k: sum(1 for f in filas if f["res"] == k) for k in ("OK", "FALLA", "TIMEOUT", "INCONCLUSO")}
     resumen = "Resumen: " + ", ".join(f"{k}={v}" for k, v in cuenta.items()) + f" (total {len(filas)})"
     print("\n" + tabla + "\n\n" + resumen)
+    if PETICIONES_NIVEL2:
+        print("\n" + PETICIONES_NIVEL2)
 
     DIR_RESULTADOS.mkdir(parents=True, exist_ok=True)
     destino = DIR_RESULTADOS / (datetime.datetime.now().strftime("%Y-%m-%d_%H%M") + ".txt")
     cuerpo = [formatear_tabla(filas, ancho_detalle=None), "", resumen]
+    if PETICIONES_NIVEL2:
+        cuerpo += ["", PETICIONES_NIVEL2]
     if correr2 and (a.caso in (None, 9)):
         cuerpo += ["", "Líneas [ReAct diag] del caso 9:"] + (diag or ["(ninguna capturada)"])
     destino.write_text("\n".join(cuerpo) + "\n", encoding="utf-8")
