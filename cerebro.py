@@ -37,6 +37,7 @@ from control_sistema import (
     cerrar_grupo_ventanas,
     resolver_confirmacion_cierre,
     estado_guardado_pendiente,
+    autorizar_descarte_por_usuario,
     obtener_ultima_ruta_guardada,
     obtener_especificaciones_hardware
 )
@@ -239,6 +240,7 @@ def _armar_prompt_sistema_actualizado() -> str:
         f"- Para cerrar cualquier ventana específica o grupo de ventanas, invoca 'cerrar_ventana_especifica' o 'cerrar_grupo_ventanas'.\n"
         f"- Ante un retorno de 'REQUIERE_CONFIRMACION_GUARDADO', pregunta al usuario si desea Guardar, No guardar / Descartar o Cancelar.\n"
         f"- Cuando el usuario responda a esa pregunta con 'guardar', 'descartar', 'no guardar' o 'cancelar', invoca 'resolver_confirmacion_cierre'.\n"
+        f"- NUNCA elijas tú 'descartar' ni afirmes que cerraste 'sin guardar': solo si el usuario lo dijo explícitamente; el sistema rechaza un descarte no confirmado.\n"
         f"- Ante 'REQUIERE_NOMBRE_GUARDADO', pregunta nombre y carpeta; al responder, invoca 'resolver_confirmacion_cierre' con accion 'guardar' y ruta_guardado con lo dicho. Dile al usuario la ruta completa que devuelva la herramienta.\n"
         f"- Para consultar especificaciones detalladas de hardware (CPU, GPU, RAM, placa), invoca 'obtener_especificaciones_hardware'.\n"
     )
@@ -849,6 +851,10 @@ def procesar_respuesta(comando):
         elif accion_conf == "guardar":
             res_res = resolver_confirmacion_cierre("guardar", _extraer_destino_guardado(comando) or None)
         elif accion_conf:
+            if accion_conf == "descartar":
+                # Única fuente de autorización de descarte: la frase REAL del usuario, clasificada por código.
+                # Si el modelo llama resolver_confirmacion_cierre('descartar') por su cuenta, se rechaza.
+                autorizar_descarte_por_usuario()
             res_res = resolver_confirmacion_cierre(accion_conf)
         else:
             res_res = "No te entendí. ¿Deseas guardar los cambios, descartarlos o cancelar?"

@@ -603,8 +603,43 @@ def _actuar_en_dialogo(clave: str):
         return pend, f"Pulsé el botón '{clave}' pero el diálogo no respondió. Lo dejo como está." + sfx
     return pend, None
 
+# -------------------------------------------------------------------------
+# REGLA: ninguna ruta puede DESCARTAR cambios sin una confirmación explícita del usuario. La única fuente de
+# esa confirmación es el enrutador directo de cerebro.py (o, en el futuro, un evento de la UI), que clasifica
+# la frase REAL del usuario y llama a autorizar_descarte_por_usuario() justo antes. Si el modelo (function
+# calling) invoca resolver_confirmacion_cierre('descartar') por su cuenta, se rechaza. La autorización es de
+# un solo uso y caduca a los 30 s.
+# -------------------------------------------------------------------------
+_AUTORIZACION_TTL_S = 30
+_DESCARTE_AUTORIZADO_TS = 0.0
+
+def autorizar_descarte_por_usuario():
+    """Registra que el USUARIO acaba de pedir explícitamente descartar los cambios (un solo uso)."""
+    global _DESCARTE_AUTORIZADO_TS
+    with _ESTADO_LOCK:
+        _DESCARTE_AUTORIZADO_TS = time.time()
+
+def _consumir_autorizacion_descarte() -> bool:
+    global _DESCARTE_AUTORIZADO_TS
+    with _ESTADO_LOCK:
+        ok = _DESCARTE_AUTORIZADO_TS > 0 and time.time() - _DESCARTE_AUTORIZADO_TS <= _AUTORIZACION_TTL_S
+        _DESCARTE_AUTORIZADO_TS = 0.0
+        return ok
+
+def _confirmacion_en_curso() -> dict | None:
+    """Confirmación de guardado pendiente con su ventana abierta Y su diálogo realmente visible (None si no hay).
+    Exigir el diálogo evita bloquear teclas por un pendiente viejo que el usuario ya resolvió a mano."""
+    pend = _leer_pendiente()
+    if not pend or not _ventana_sigue_abierta(pend["hwnd"]):
+        return None
+    if _visible(pend.get("dialogo", 0)) or _buscar_dialogo_guardado(pend["hwnd"], pend["pid"]):
+        return pend
+    return None
+
 def descartar_cambios_cierre() -> str:
-    """Resuelve la confirmación pulsando 'No guardar' (BM_CLICK). Sin teclado."""
+    """Resuelve la confirmación pulsando 'No guardar' (BM_CLICK). Sin teclado.
+    Exige autorización explícita del usuario (autorizar_descarte_por_usuario); sin ella no pulsa nada."""
+    autorizado = _consumir_autorizacion_descarte()   # siempre se consume: un solo uso
     pend = _leer_pendiente()
     if pend and pend["fase"] == "nombre":
         # En 'Guardar como' no existe 'No guardar': se cancela ese diálogo y el documento queda abierto.
@@ -614,6 +649,11 @@ def descartar_cambios_cierre() -> str:
         _limpiar_pendiente()
         return (f"He cancelado el guardado de '{pend['titulo']}'; el documento sigue abierto. "
                 f"Si quieres descartarlo, pídeme cerrarlo de nuevo.")
+    if not autorizado:
+        if not pend:
+            return "No hay ninguna confirmación de guardado pendiente. No he pulsado nada."
+        return ("No descarto cambios sin que el usuario lo pida de forma explícita. No he pulsado nada."
+                + _sufijo(pend))
     pend, err = _actuar_en_dialogo("descartar")
     if err:
         return err
@@ -1070,7 +1110,19 @@ def abrir_aplicacion(aplicacion: str) -> str:
     _esperar_ventana(aplicacion, max_s=1.5)
     return f"He intentado abrir {aplicacion}."
 
+def _rechazo_por_confirmacion_pendiente(accion: str) -> str | None:
+    """Con una confirmación de guardado abierta NO se envían teclas: una 'n' o un Alt+N descartarían el documento
+    sin confirmación del usuario. Devuelve el mensaje de rechazo, o None si se puede continuar."""
+    pend = _confirmacion_en_curso()
+    if not pend:
+        return None
+    return (f"No {accion}: hay una confirmación de guardado pendiente en '{pend['titulo']}'. No he pulsado nada."
+            + _sufijo(pend))
+
 def escribir_texto(texto: str) -> str:
+    rechazo = _rechazo_por_confirmacion_pendiente("escribo")
+    if rechazo:
+        return rechazo
     print(f"\n[Sistema: Escribiendo texto en la ventana activa...]")
     activa = obtener_ventana_activa()
     time.sleep(0.15)
@@ -1082,6 +1134,9 @@ def escribir_texto(texto: str) -> str:
     return f'He escrito{destino}: "{muestra}". Ya está hecho; no lo repitas.'
 
 def presionar_tecla(tecla: str) -> str:
+    rechazo = _rechazo_por_confirmacion_pendiente(f"pulso '{tecla}'")
+    if rechazo:
+        return rechazo
     print(f"\n[Sistema: Presionando tecla '{tecla}'...]")
     time.sleep(0.1)
     pyautogui.press(tecla.lower())

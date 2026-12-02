@@ -123,6 +123,77 @@ CASOS_DESTINO = {  # frase -> ¿se extrae destino?
 }
 
 
+def _nivel1_regla_descarte(filas: list[dict], cs, k: int) -> int:
+    """Regla: ninguna ruta descarta cambios sin confirmación explícita del usuario, y con una confirmación
+    abierta no se envían teclas. Determinista: se sustituyen temporalmente las funciones que tocan ventanas
+    (se restauran siempre) y se registra qué se habría pulsado."""
+    estado = {"abierta": True, "acciones": [], "teclas": []}
+    guardado = {n: getattr(cs, n) for n in ("_actuar_en_dialogo", "_ventana_sigue_abierta", "_buscar_dialogo_guardado")}
+    guardado_teclas = {n: getattr(cs.pyautogui, n) for n in ("press", "hotkey")}
+
+    def actuar_falso(clave):
+        estado["acciones"].append(clave)
+        estado["abierta"] = False        # simula que el diálogo se cerró y la ventana con él
+        return cs._leer_pendiente(), None
+
+    def hay_pendiente():
+        estado["abierta"] = True
+        estado["acciones"].clear()
+        cs._fijar_pendiente(1, 1, "Documento de prueba")
+
+    pruebas = []
+    try:
+        cs._actuar_en_dialogo = actuar_falso
+        cs._ventana_sigue_abierta = lambda h: estado["abierta"]
+        cs._buscar_dialogo_guardado = lambda h, p: 999
+        cs.pyautogui.press = lambda *a, **kw: estado["teclas"].append(("press", a))
+        cs.pyautogui.hotkey = lambda *a, **kw: estado["teclas"].append(("hotkey", a))
+
+        hay_pendiente()
+        cs._DESCARTE_AUTORIZADO_TS = 0.0
+        r = cs.resolver_confirmacion_cierre("descartar")
+        pruebas.append(("descartar SIN autorización del usuario se rechaza y no pulsa nada",
+                        "No descarto" in r and not estado["acciones"], f"acciones={estado['acciones']} r={r[:70]}"))
+
+        hay_pendiente(); cs.autorizar_descarte_por_usuario()
+        r = cs.resolver_confirmacion_cierre("no guardar")
+        pruebas.append(("descartar CON autorización del usuario pulsa 'descartar' una vez",
+                        estado["acciones"] == ["descartar"], f"acciones={estado['acciones']} r={r[:70]}"))
+
+        hay_pendiente()
+        r = cs.resolver_confirmacion_cierre("descartar")
+        pruebas.append(("la autorización es de un solo uso (segundo descarte se rechaza)",
+                        "No descarto" in r and not estado["acciones"], f"acciones={estado['acciones']}"))
+
+        hay_pendiente(); cs.autorizar_descarte_por_usuario(); cs._DESCARTE_AUTORIZADO_TS -= 60
+        r = cs.resolver_confirmacion_cierre("descartar")
+        pruebas.append(("autorización caducada (60 s) se rechaza",
+                        "No descarto" in r and not estado["acciones"], f"acciones={estado['acciones']}"))
+
+        hay_pendiente()
+        estado["teclas"].clear()
+        r1, r2 = cs.presionar_tecla("n"), cs.escribir_texto("hola")
+        pruebas.append(("con confirmación abierta, presionar_tecla/escribir_texto no envían teclas",
+                        "No pulso" in r1 and "No escribo" in r2 and not estado["teclas"], f"teclas={estado['teclas']}"))
+
+        cs._limpiar_pendiente(); estado["teclas"].clear()
+        cs.presionar_tecla("shift")
+        pruebas.append(("sin confirmación pendiente, presionar_tecla sigue funcionando",
+                        estado["teclas"] == [("press", ("shift",))], f"teclas={estado['teclas']}"))
+    finally:
+        for n, f in guardado.items():
+            setattr(cs, n, f)
+        for n, f in guardado_teclas.items():
+            setattr(cs.pyautogui, n, f)
+        cs._limpiar_pendiente()
+        cs._DESCARTE_AUTORIZADO_TS = 0.0
+
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
 def nivel1() -> list[dict]:
     filas = []
     ns = _cargar_funciones_cerebro()
@@ -176,6 +247,8 @@ def nivel1() -> list[dict]:
     r = cs.resolver_confirmacion_cierre("guardar", "con nombre prueba")
     filas.append(fila(f"L1-{k:02d}", "resolver sin diálogo pendiente no pulsa nada",
                       "OK" if "No hay ninguna confirmación" in r else "FALLA", r[:80], time.time() - t0))
+
+    k = _nivel1_regla_descarte(filas, cs, k)
 
     # Truncado del buffer: afecta solo al buffer, no a la lista original que usa el ReAct en el turno actual.
     import memoria
