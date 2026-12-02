@@ -15,6 +15,7 @@ from audio import (
     reproducir_chime_ejecucion
 )
 from cerebro import procesar_respuesta, generar_stream_oraciones, interrupcion_stream, consumir_orden_sistema
+from control_sistema import cancelar_pendiente_por_orden
 from agenda_y_tiempo import registrar_callback_voz, cargar_y_reprogramar_recordatorios_existentes
 from navegador_web import cerrar_navegador
 from memoria import memoria_activa, limpiar_buffer
@@ -176,17 +177,21 @@ try:
                     comando = escuchar(silencioso=False)
                     
                     if comando is None:
+                        cancelar_pendiente_por_orden()   # un guardado pendiente no debe quedar atrapado al reposar
                         hablar("Entrando en reposo.")
                         break
-                    
+
                     comando_min = comando.lower()
-                    
+
+                    # Apagado y reposo funcionan SIEMPRE: si había un guardado pendiente se cancela antes.
                     if _es_orden_exacta(comando_min, _ORDENES_APAGAR):
+                        cancelar_pendiente_por_orden()
                         apagar_sistema()
 
                     if _es_orden_exacta(comando_min, _ORDENES_DORMIR):
+                        cancelar_pendiente_por_orden()
                         hablar("De acuerdo, me quedo en segundo plano.")
-                        break 
+                        break
                         
                     print("[Chronnos está pensando...]")
                     interrupcion_stream.clear()
@@ -197,6 +202,8 @@ try:
                     if isinstance(respuesta, str):
                         # Órdenes de ciclo de vida pedidas por el LLM (herramientas apagar_chronnos / entrar_en_reposo)
                         orden_llm = consumir_orden_sistema()
+                        if orden_llm in ("apagar", "reposo"):
+                            cancelar_pendiente_por_orden()
                         if orden_llm == "apagar":
                             apagar_sistema()
                         if orden_llm == "reposo":

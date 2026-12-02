@@ -477,6 +477,41 @@ def pendiente_obsoleto() -> str | None:
     return (f"'{pend['titulo']}' ya no está abierta, así que no queda nada pendiente de guardar o descartar. "
             f"¿Qué necesitas ahora?")
 
+MAX_FRASES_NO_ENTENDIDAS = 2
+
+def registrar_frase_no_entendida() -> int:
+    """Cuenta una frase del usuario que no se entendió como guardar/descartar/cancelar con el guardado pendiente.
+    Devuelve cuántas van seguidas (0 si no hay pendiente). El contador vive en el propio pendiente: se reinicia
+    al crear/actualizar el estado, al entenderse una frase o al limpiarlo."""
+    with _ESTADO_LOCK:
+        if not _CIERRE_PENDIENTE:
+            return 0
+        _CIERRE_PENDIENTE["no_entendidas"] = _CIERRE_PENDIENTE.get("no_entendidas", 0) + 1
+        return _CIERRE_PENDIENTE["no_entendidas"]
+
+def reiniciar_frases_no_entendidas():
+    with _ESTADO_LOCK:
+        if _CIERRE_PENDIENTE:
+            _CIERRE_PENDIENTE["no_entendidas"] = 0
+
+def cancelar_pendiente_por_orden() -> str | None:
+    """Cancela el guardado pendiente sin perder datos: pulsa 'Cancelar' (BM_CLICK, sin teclado) si hay diálogo
+    —el documento sigue abierto— y limpia SIEMPRE el estado, aunque falle el clic, para que nada quede atrapado.
+    La usan el cierre automático por frases no entendidas y las órdenes de apagado/reposo. None si no había nada."""
+    if not _leer_pendiente():
+        return None
+    try:
+        return cancelar_cierre()
+    finally:
+        _limpiar_pendiente()
+
+def cancelar_cierre_automatico() -> str:
+    """Cierre automático tras MAX_FRASES_NO_ENTENDIDAS frases seguidas sin entender: cancela y avisa."""
+    resultado = cancelar_pendiente_por_orden() or ""
+    if "no respondió" in resultado or "No encontré el botón" in resultado or "No encuentro" in resultado:
+        return "Cancelé el cierre, el documento sigue abierto, pero el diálogo sigue en pantalla: ciérralo tú."
+    return "Cancelé el cierre, el documento sigue abierto."
+
 def obtener_ultima_ruta_guardada() -> str:
     """Última ruta completa donde Chronnos guardó un documento ('' si ninguna)."""
     return _ULTIMA_RUTA_GUARDADA

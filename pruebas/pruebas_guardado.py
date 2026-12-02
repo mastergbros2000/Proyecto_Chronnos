@@ -135,7 +135,8 @@ def _cargar_funciones_cerebro() -> dict:
     src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
     quiero = {"_sin_tildes", "_tipo_verbo_guardado", "_clasificar_confirmacion_guardado",
               "_extraer_destino_guardado", "_NEGADORES_GUARDADO", "_RELLENO_GUARDADO", "VENTANA_NEGACION",
-              "_enrutar_guardado_pendiente", "_partir_en_oraciones", "_extraer_oracion_lista"}
+              "_enrutar_guardado_pendiente", "_partir_en_oraciones", "_extraer_oracion_lista",
+              "_RE_ORDEN_CICLO_VIDA", "_es_orden_ciclo_vida"}
     ns = {"re": re, "unicodedata": unicodedata}
     for nodo in ast.parse(src).body:
         nombre = getattr(nodo, "name", None)
@@ -297,7 +298,8 @@ def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
     """Con un guardado pendiente la siguiente frase va al flujo de guardado y NO al LLM (enrutador real de
     cerebro.py extraído por AST, conectado a control_sistema con ventanas simuladas)."""
     for n in ("estado_guardado_pendiente", "pendiente_obsoleto", "resolver_confirmacion_cierre",
-              "autorizar_descarte_por_usuario"):
+              "autorizar_descarte_por_usuario", "cancelar_pendiente_por_orden", "cancelar_cierre_automatico",
+              "registrar_frase_no_entendida", "reiniciar_frases_no_entendidas", "MAX_FRASES_NO_ENTENDIDAS"):
         ns[n] = getattr(cs, n)
     enrutar = ns["_enrutar_guardado_pendiente"]
     estado = {"abierta": True, "acciones": [], "guardar": []}
@@ -305,11 +307,12 @@ def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
 
     def actuar(clave):
         estado["acciones"].append(clave)
-        estado["abierta"] = False
-        return cs._leer_pendiente(), None
+        if clave == "descartar":
+            estado["abierta"] = False      # solo descartar cierra la ventana; cancelar la deja abierta
+        return cs._leer_pendiente(), estado.get("error")
 
     def pendiente(fase="confirmar"):
-        estado.update(abierta=True, acciones=[], guardar=[])
+        estado.update(abierta=True, acciones=[], guardar=[], error=None)
         cs._fijar_pendiente(1, 1, "Documento de prueba", fase=fase)
 
     pruebas = []
@@ -349,6 +352,54 @@ def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
         pruebas.append(("estado obsoleto (ventana cerrada): avisa, limpia y la frase siguiente sigue normal",
                         r is not None and "ya no está abierta" in r and not estado["guardar"] and r2 is None,
                         f"r={str(r)[:60]} siguiente={r2}"))
+
+        # --- 2 frases seguidas sin entender cancelan el cierre ---
+        pendiente()
+        r1 = enrutar("mmm no sé")
+        r2 = enrutar("eh pues quién sabe")
+        r3 = enrutar("¿qué hora es?")
+        pruebas.append(("2 frases seguidas sin entender: la 1.ª repregunta, la 2.ª cancela y avisa, la 3.ª sigue normal",
+                        "No te entendí" in str(r1) and r2 == "Cancelé el cierre, el documento sigue abierto."
+                        and estado["acciones"] == ["cancelar"] and cs.estado_guardado_pendiente() is None and r3 is None,
+                        f"r1={str(r1)[:30]} r2={r2} acciones={estado['acciones']} r3={r3}"))
+
+        pendiente()
+        r1 = enrutar("mmm no sé")
+        enrutar("guárdalo")
+        r3 = enrutar("eh pues quién sabe")
+        pruebas.append(("una frase entendida entre dos ambiguas corta la racha (no cancela)",
+                        "No te entendí" in str(r1) and "No te entendí" in str(r3)
+                        and cs.estado_guardado_pendiente() == "confirmar" and not estado["acciones"],
+                        f"r3={str(r3)[:40]} acciones={estado['acciones']}"))
+
+        pendiente()
+        estado["error"] = "El diálogo no respondió."
+        r2 = None
+        enrutar("mmm"); r2 = enrutar("ajá")
+        pruebas.append(("cierre automático con el clic fallido: avisa que el diálogo sigue y no deja estado atrapado",
+                        "ciérralo tú" in str(r2) and cs.estado_guardado_pendiente() is None, str(r2)[:70]))
+
+        # --- apagado y reposo funcionan SIEMPRE con un guardado pendiente ---
+        for frase, fase in (("apágate por favor", "confirmar"), ("descansa un rato", "confirmar"),
+                            ("ya puedes apagarte", "confirmar"), ("duérmete", "nombre"),
+                            ("quédate en segundo plano", "confirmar"), ("apaga el sistema", "nombre")):
+            pendiente(fase)
+            r = enrutar(frase)
+            pruebas.append((f"«{frase}» con pendiente '{fase}': cancela el pendiente (sin descartar) y sigue su camino",
+                            r is None and cs.estado_guardado_pendiente() is None
+                            and estado["acciones"] == ["cancelar"], f"r={r} acciones={estado['acciones']}"))
+
+        pendiente()
+        r = enrutar("apaga la luz del cuarto")
+        pruebas.append(("«apaga la luz» NO es orden de apagado: sigue en el flujo de guardado",
+                        "No te entendí" in str(r) and cs.estado_guardado_pendiente() == "confirmar", str(r)[:50]))
+
+        pendiente()
+        estado["error"] = "El diálogo no respondió."
+        r = cs.cancelar_pendiente_por_orden()
+        pruebas.append(("cancelar_pendiente_por_orden limpia el estado aunque falle el clic",
+                        cs.estado_guardado_pendiente() is None and "no respondió" in str(r), str(r)[:50]))
+        pruebas.append(("cancelar_pendiente_por_orden sin pendiente devuelve None", cs.cancelar_pendiente_por_orden() is None, ""))
     finally:
         for n, f in original.items():
             setattr(cs, n, f)

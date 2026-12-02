@@ -39,6 +39,11 @@ from control_sistema import (
     estado_guardado_pendiente,
     autorizar_descarte_por_usuario,
     pendiente_obsoleto,
+    cancelar_pendiente_por_orden,
+    cancelar_cierre_automatico,
+    registrar_frase_no_entendida,
+    reiniciar_frases_no_entendidas,
+    MAX_FRASES_NO_ENTENDIDAS,
     obtener_ultima_ruta_guardada,
     obtener_especificaciones_hardware
 )
@@ -815,12 +820,23 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
         
     return resultado, imagen_extraida
 
+_RE_ORDEN_CICLO_VIDA = re.compile(
+    r"\b(?:apagate|apagarte|apaga(?:r)?(?: el)? sistema|apaga(?:r)? a chronnos|desconectate|desconectar|"
+    r"duermete|duerme|descansa|descansar|segundo plano|en reposo)\b")
+
+def _es_orden_ciclo_vida(comando: str) -> bool:
+    """Frase de apagado o de reposo (conservadora: sin 'gracias' ni 'salir', que son ambiguas; las órdenes exactas
+    de main.py se atienden allí antes de llegar aquí)."""
+    return bool(_RE_ORDEN_CICLO_VIDA.search(_sin_tildes((comando or "").lower())))
+
 def _enrutar_guardado_pendiente(comando: str) -> str | None:
     """
     Si hay un guardado/cierre pendiente, resuelve la frase del usuario en ese flujo y devuelve la respuesta;
-    devuelve None solo si NO hay nada pendiente (entonces la frase sigue su camino normal).
+    devuelve None solo si NO hay nada pendiente o si la frase deja de estar sujeta a él (entonces sigue su camino normal).
     - Estado obsoleto (la ventana ya no existe): avisa y se descarta el pendiente.
-    - Ante la duda NUNCA se descarta. Cancelar > descartar > guardar; frase ambigua -> se repregunta.
+    - Apagado/reposo: funcionan SIEMPRE; se cancela el pendiente antes y la frase sigue su camino normal.
+    - Ante la duda NUNCA se descarta. Cancelar > descartar > guardar; frase ambigua -> se repregunta, y a la 2.ª
+      frase seguida sin entender se cancela el cierre automáticamente y se avisa.
     """
     fase_guardado = estado_guardado_pendiente()
     if not fase_guardado:
@@ -829,6 +845,11 @@ def _enrutar_guardado_pendiente(comando: str) -> str | None:
     if aviso:
         return aviso
     accion_conf = _clasificar_confirmacion_guardado((comando or "").lower().strip())
+    if accion_conf is None and _es_orden_ciclo_vida(comando):
+        cancelar_pendiente_por_orden()
+        return None
+    if accion_conf or fase_guardado == "nombre":
+        reiniciar_frases_no_entendidas()   # una frase entendida corta la racha de "no te entendí"
     if fase_guardado == "nombre" and accion_conf not in ("cancelar", "descartar"):
         # Se pidió nombre/carpeta: la respuesta completa es el destino (conserva mayúsculas).
         res_res = resolver_confirmacion_cierre("guardar", comando.strip())
@@ -840,6 +861,8 @@ def _enrutar_guardado_pendiente(comando: str) -> str | None:
             # Si el modelo llama resolver_confirmacion_cierre('descartar') por su cuenta, se rechaza.
             autorizar_descarte_por_usuario()
         res_res = resolver_confirmacion_cierre(accion_conf)
+    elif registrar_frase_no_entendida() >= MAX_FRASES_NO_ENTENDIDAS:
+        res_res = cancelar_cierre_automatico()   # la frase siguiente ya sigue su camino normal (no hay pendiente)
     else:
         res_res = "No te entendí. ¿Deseas guardar los cambios, descartarlos o cancelar?"
     return res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
