@@ -143,7 +143,8 @@ def _cargar_funciones_cerebro() -> dict:
               "_clave_llamada", "_MARCAS_FALLO_HERRAMIENTA", "HERRAMIENTAS_CON_EFECTO",
               "_detectar_imitacion", "_corregir_imitacion", "_verificar_stream", "MENSAJE_ACCION_NO_REALIZADA",
               "_RESPALDO_CERRAR", "_RESPALDO_GUARDAR", "_RESPALDO_BORRAR", "_RESPALDO_ABRIR", "_RESPALDO_ESCRIBIR",
-              "_AFIRMACIONES_ACCION", "_RE_PREGUNTA_GUARDADO", "_RE_CONSULTA_PASADA"}
+              "_AFIRMACIONES_ACCION", "_RE_PREGUNTA_GUARDADO", "_RE_CONSULTA_PASADA",
+              "_ULTIMA_ACCION_RUTA", "_RE_DONDE_GUARDASTE", "_responder_donde_guardaste"}
     from PIL import Image   # solo para evaluar la anotación de _ejecutar_herramienta_individual
     ns = {"re": re, "unicodedata": unicodedata, "Image": Image, "_frase_usuario_actual": "", "json": json}
     for nodo in ast.parse(src).body:
@@ -567,15 +568,43 @@ def _nivel1_exclusion_documento(filas: list[dict], cs, k: int) -> int:
     return k
 
 
+def _nivel1_donde_guardaste(filas: list[dict], cs, ns: dict, k: int) -> int:
+    """«¿dónde guardaste ese archivo?» se responde desde el registro, sin LLM; sin registro (o tras solo abrir
+    un archivo) no se inventa nada y la frase sigue al camino normal (None)."""
+    ns["describir_ubicacion"], ns["nombre_hablado"], ns["os"] = cs.describir_ubicacion, cs.nombre_hablado, os
+    reg, resp = ns["_ULTIMA_ACCION_RUTA"], ns["_responder_donde_guardaste"]
+    escritorio = cs._carpeta_conocida("desktop")
+    original = dict(reg)
+    pruebas = []
+    try:
+        reg.update(verbo="", ruta="")
+        pruebas.append(("sin registro: None (sigue al camino normal)", resp("¿dónde guardaste ese archivo?") is None, ""))
+        reg.update(verbo="Guardé el documento", ruta=os.path.join(escritorio, "_prueba_quien_soy.txt"))
+        r = resp("¿dónde guardaste ese archivo?") or ""
+        pruebas.append(("responde nombre y ubicación natural", "_prueba_quien_soy" in r and "en el escritorio" in r
+                        and ".txt" not in r and "\\" not in r, r))
+        pruebas.append(("frase distinta no se intercepta", resp("¿dónde está mi casa?") is None, ""))
+        reg.update(verbo="Abrí el archivo")
+        pruebas.append(("tras solo abrir un archivo: None", resp("¿dónde guardaste ese archivo?") is None, ""))
+    finally:
+        reg.update(original)
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
 def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
     """Con un guardado pendiente la siguiente frase va al flujo de guardado y NO al LLM (enrutador real de
     cerebro.py extraído por AST, conectado a control_sistema con ventanas simuladas)."""
     for n in ("estado_guardado_pendiente", "pendiente_obsoleto", "resolver_confirmacion_cierre",
               "autorizar_descarte_por_usuario", "cancelar_pendiente_por_orden", "cancelar_cierre_automatico",
               "registrar_frase_no_entendida", "reiniciar_frases_no_entendidas", "MAX_FRASES_NO_ENTENDIDAS",
-              "PREGUNTA_GUARDADO"):
+              "PREGUNTA_GUARDADO", "obtener_ultima_ruta_guardada", "describir_ubicacion", "nombre_hablado"):
         ns[n] = getattr(cs, n)
-    enrutar = ns["_enrutar_guardado_pendiente"]
+    ns["os"] = os
+    ns.setdefault("agregar_turno_asistente", lambda texto, **kw: None)   # el enrutador ahora anota la ruta guardada
+    enrutar =ns["_enrutar_guardado_pendiente"]
     estado = {"abierta": True, "acciones": [], "guardar": []}
     original = {n: getattr(cs, n) for n in ("_actuar_en_dialogo", "_ventana_sigue_abierta", "guardar_y_cerrar")}
 
@@ -1286,6 +1315,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_guardar_sin_titulo(filas, cs, k)
     k = _nivel1_exclusion_documento(filas, cs, k)
     k = _nivel1_enrutador(filas, cs, ns, k)
+    k = _nivel1_donde_guardaste(filas, cs, ns, k)
     k = _nivel1_limpieza(filas, k)
     k = _nivel1_formato_sonda(filas, k)
     k = _nivel1_rutas_en_voz(filas, ns, k)

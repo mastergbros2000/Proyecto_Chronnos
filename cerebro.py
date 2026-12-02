@@ -586,6 +586,23 @@ def _clasificar_confirmacion_guardado(texto: str) -> str | None:
         return "descartar"
     return None
 
+# Última acción con ruta (guardar/escribir/abrir). Alimenta la respuesta determinista a «¿dónde guardaste...?».
+_ULTIMA_ACCION_RUTA = {"verbo": "", "ruta": ""}
+
+_RE_DONDE_GUARDASTE = re.compile(r"\bd[oó]nde\b[^.?!]{0,40}\b(?:guardaste|guard[oó]|escribiste)\b", re.IGNORECASE)
+
+def _responder_donde_guardaste(comando: str) -> str | None:
+    """Respuesta determinista (sin LLM) a «¿dónde guardaste ese archivo?» desde el registro de la última acción.
+    None si la frase no es esa pregunta o no hay un guardado/escritura registrado (entonces sigue el camino normal)."""
+    if not _RE_DONDE_GUARDASTE.search(comando or ""):
+        return None
+    verbo, ruta = _ULTIMA_ACCION_RUTA["verbo"], _ULTIMA_ACCION_RUTA["ruta"]
+    if not ruta or not verbo.startswith(("Guardé", "Escribí")):
+        return None
+    accion = "guardé" if verbo.startswith("Guardé") else "escribí"
+    return (f"Lo {accion} como {nombre_hablado(ruta)} "
+            f"{describir_ubicacion(os.path.dirname(os.path.normpath(ruta)))}.")
+
 def _registrar_ruta_accion(fn: str, args: dict, resultado: str):
     """Deja en el buffer un turno breve con la última ruta guardada/abierta para responder
     '¿dónde guardaste ese archivo?' sin buscar en disco."""
@@ -599,6 +616,7 @@ def _registrar_ruta_accion(fn: str, args: dict, resultado: str):
     elif fn == "leer_archivo_local" and not resultado.lower().startswith("error"):
         ruta, verbo = str(args.get("ruta", "")), "Abrí el archivo"
     if ruta:
+        _ULTIMA_ACCION_RUTA["verbo"], _ULTIMA_ACCION_RUTA["ruta"] = verbo, ruta
         # Lo que se DICE: nombre sin extensión y ubicación en lenguaje natural (el buffer alimenta las respuestas
         # habladas, p. ej. '¿dónde guardaste ese archivo?'). La ruta completa solo va a la terminal.
         print(f"[Acción] {verbo}, ruta completa: {ruta}")
@@ -912,6 +930,8 @@ def _enrutar_guardado_pendiente(comando: str) -> str | None:
         res_res = cancelar_cierre_automatico()   # la frase siguiente ya sigue su camino normal (no hay pendiente)
     else:
         res_res = f"No te entendí. {PREGUNTA_GUARDADO}"
+    # Este camino no pasa por el bucle de herramientas: el registro de la última ruta se anota aquí.
+    _registrar_ruta_accion("resolver_confirmacion_cierre", {}, res_res)
     return res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1168,6 +1188,13 @@ def procesar_respuesta(comando):
     if res_guardado is not None:
         agregar_turno_asistente(res_guardado)
         return res_guardado
+
+    # «¿Dónde guardaste ese archivo?»: se responde desde el registro, sin LLM (un modelo pequeño llegó a decir
+    # «no tengo registro» teniendo el dato en el historial).
+    resp_donde = _responder_donde_guardaste(comando)
+    if resp_donde is not None:
+        agregar_turno_asistente(resp_donde)
+        return resp_donde
 
     # 1. Comprobación de si el comando cita directamente un archivo de imagen en el disco
     imagen_directa = None
