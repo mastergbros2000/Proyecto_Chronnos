@@ -140,7 +140,10 @@ def _cargar_funciones_cerebro() -> dict:
               "_enrutar_guardado_pendiente", "_partir_en_oraciones", "_extraer_oracion_lista",
               "_RE_ORDEN_CICLO_VIDA", "_es_orden_ciclo_vida", "_registrar_ruta_accion",
               "_ejecutar_herramienta_individual", "_ejecutar_react", "_es_resultado_fallido",
-              "_clave_llamada", "_MARCAS_FALLO_HERRAMIENTA", "HERRAMIENTAS_CON_EFECTO"}
+              "_clave_llamada", "_MARCAS_FALLO_HERRAMIENTA", "HERRAMIENTAS_CON_EFECTO",
+              "_detectar_imitacion", "_corregir_imitacion", "_verificar_stream", "MENSAJE_ACCION_NO_REALIZADA",
+              "_RESPALDO_CERRAR", "_RESPALDO_GUARDAR", "_RESPALDO_BORRAR", "_RESPALDO_ABRIR", "_RESPALDO_ESCRIBIR",
+              "_AFIRMACIONES_ACCION", "_RE_PREGUNTA_GUARDADO", "_RE_CONSULTA_PASADA"}
     from PIL import Image   # solo para evaluar la anotación de _ejecutar_herramienta_individual
     ns = {"re": re, "unicodedata": unicodedata, "Image": Image, "_frase_usuario_actual": "", "json": json}
     for nodo in ast.parse(src).body:
@@ -868,6 +871,18 @@ def _nivel1_react_reintentos(filas: list[dict], ns: dict, k: int) -> int:
     pruebas.append(("repetición fallida junto a otra llamada: solo se ejecuta la nueva y se corta",
                     nombres == ["resolver_confirmacion_cierre", "obtener_fecha_y_hora_actual"] and texto == fallo, f"{nombres}"))
 
+    # G) la herramienta FALLÓ y el modelo igualmente dice «cerré»: no se entrega esa afirmación, se responde el fallo
+    ns["estado_guardado_pendiente"] = lambda: None
+    ventana = "No encuentro ninguna ventana que coincida con 'bloc'."
+    cierra = _Resp(fcs=[_FC("cerrar_ventana_especifica", {"nombre_o_patron": "bloc"})])
+    texto, _, _, turnos = correr(cierra, {"cerrar_ventana_especifica": lambda a: ventana}, [_Resp("Cerré el Bloc de notas.")])
+    pruebas.append(("herramienta fallida y el modelo afirma «cerré»: se entrega el fallo real, no la afirmación",
+                    texto == ventana and turnos == [ventana], f"texto={texto[:60]}"))
+    # H) la herramienta funcionó y el modelo lo confirma: se entrega tal cual
+    texto, _, _, _ = correr(cierra, {"cerrar_ventana_especifica": lambda a: "He cerrado la ventana 'Bloc' exitosamente."},
+                            [_Resp("Cerré el Bloc de notas.")])
+    pruebas.append(("herramienta exitosa y el modelo confirma «cerré»: se entrega", texto == "Cerré el Bloc de notas.", f"texto={texto}"))
+
     # F) clasificador de fallos
     casos = {fallo: True, "Error al abrir la aplicación": True, "No encontré el botón 'Guardar'.": True,
              "La carpeta no existe": True, "Acción 'x' no reconocida": True,
@@ -875,6 +890,114 @@ def _nivel1_react_reintentos(filas: list[dict], ns: dict, k: int) -> int:
              "Tecla 'enter' presionada.": False, "He cancelado el cierre de 'a'; sigue abierta.": False, "": False}
     malos = {t: ns["_es_resultado_fallido"](t) for t, esp in casos.items() if ns["_es_resultado_fallido"](t) != esp}
     pruebas.append(("clasificador de fallos de herramienta", not malos, f"errores={malos}"))
+
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
+def _nivel1_accion_imitada(filas: list[dict], ns: dict, k: int) -> int:
+    """Punto 1: ante «cierra el bloc de notas» el respaldo respondió «¿Deseas guardar los cambios...?» SIN llamar a
+    ninguna herramienta. Detector, reintento exigiendo la herramienta, aviso honesto y filtro del stream."""
+    detectar = ns["_detectar_imitacion"]
+    pregunta = "¿Deseas guardar los cambios, descartarlos o cancelar el cierre?"
+    pruebas = []
+
+    # --- detector: (comando, texto, herramientas exitosas, ¿hay guardado pendiente?, ¿debe detectarse?) ---
+    casos = [
+        ("cierra el bloc de notas", pregunta, (), False, True),                              # el caso real
+        ("cierra el bloc de notas", "¿Quieres guardar los cambios, descartarlos o cancelar?", (), False, True),
+        ("cierra el bloc de notas", "¿Quieres guardarlo o prefieres descartarlo?", (), False, True),
+        ("cierra el bloc de notas", pregunta, (), True, False),                              # con pendiente real, legítima
+        ("cierra el bloc", "Cerré el Bloc de notas.", (), False, True),
+        ("cierra el bloc", "Cerré el Bloc de notas.", ("cerrar_ventana_especifica",), False, False),
+        ("cierra el bloc", "Cerré el Bloc de notas.", ("abrir_aplicacion",), False, True),   # otra herramienta no respalda
+        ("guarda el archivo", "Guardé el archivo en el escritorio.", (), False, True),
+        ("guarda el archivo", "He guardado el archivo.", ("resolver_confirmacion_cierre",), False, False),
+        ("borra eso", "Eliminé el archivo.", (), False, True),
+        ("borra eso", "He borrado el documento.", ("crear_o_modificar_archivo",), False, False),
+        ("abre la calculadora", "Abrí la calculadora.", (), False, True),
+        ("abre la calculadora", "Abrí la calculadora.", ("abrir_aplicacion",), False, False),
+        ("escribe hola", "Escribí hola en el documento.", (), False, True),
+        ("escribe hola", "He escrito hola.", ("escribir_texto",), False, False),
+        ("haz algo", "Abrí la calculadora y escribí 2 más 2.", ("abrir_aplicacion",), False, True),  # 'escribí' sin respaldo
+        # legítimas: no se tocan
+        ("qué hora es", "Son las diez y cuarto.", (), False, False),
+        ("abre el bloc", "No pude abrirlo; no encuentro la aplicación.", (), False, False),
+        ("abre el bloc", "Ya está abierto el Bloc de notas.", (), False, False),
+        ("cierra eso", "¿Qué ventana quieres cerrar?", (), False, False),
+        ("qué pasa si cierro sin guardar", "Si cierras sin guardar puedes descartar los cambios o cancelar el cierre.", (), False, False),
+        ("guárdalo luego", "¿Quieres que lo guarde más tarde?", (), False, False),             # subjuntivo, no afirmación
+        ("¿dónde guardaste ese archivo?", "Lo guardé en el escritorio.", (), False, False),     # contar el pasado
+        ("¿qué hiciste?", "Abrí la calculadora y cerré el bloc.", (), False, False),
+    ]
+    for comando, texto, tools, pendiente, esperado in casos:
+        r = detectar(comando, texto, set(tools), pendiente)
+        pruebas.append((f"imitación {'SÍ' if esperado else 'no'}: «{texto[:46]}» con {list(tools) or 'sin herramientas'}"
+                        f"{' y pendiente' if pendiente else ''}", bool(r) == esperado, f"motivo={r}"))
+
+    # --- reintento exigiendo la herramienta ---
+    modelo, turnos = [], []
+    cola = []
+    estado = {"pendiente": False}
+    ns.update({
+        "generar_con_respaldo": lambda contenido, config: (modelo.append((contenido, config)) or (cola.pop(0) if cola else _Resp("Listo."))),
+        "agregar_turno_asistente": lambda texto, **kw: turnos.append(texto),
+        "estado_guardado_pendiente": lambda: "confirmar" if estado["pendiente"] else None,
+        "_ejecutar_react": lambda comando, resp, config, clave: "REACT:" + resp.function_calls[0].name,
+    })
+    corregir = ns["_corregir_imitacion"]
+    aviso = ns["MENSAJE_ACCION_NO_REALIZADA"]
+    cola[:] = [_Resp(fcs=[_FC("cerrar_ventana_especifica", {"nombre_o_patron": "bloc"})])]
+    r = corregir("cierra el bloc de notas", pregunta, "CONFIG")
+    pruebas.append(("reintento: si el modelo ahora llama la herramienta se ejecuta esa vía (ReAct) y no se entrega lo imitado",
+                    r == "REACT:cerrar_ventana_especifica" and len(modelo) == 1 and modelo[0][1] == "CONFIG"
+                    and "function calling" in modelo[0][0][0] and "cierra el bloc de notas" in modelo[0][0][0], f"r={r}"))
+    modelo.clear()
+    cola[:] = [_Resp(pregunta)]
+    r = corregir("cierra el bloc de notas", pregunta, "CONFIG")
+    pruebas.append(("reintento: si vuelve a imitar -> aviso honesto de que no pudo (un solo reintento)",
+                    r == aviso and len(modelo) == 1, f"r={r[:60]} llamadas={len(modelo)}"))
+    modelo.clear()
+    cola[:] = [_Resp("No tengo una herramienta para eso.")]
+    r = corregir("cierra el bloc de notas", pregunta, "CONFIG")
+    pruebas.append(("reintento: si responde sin imitar se entrega esa respuesta", r == "No tengo una herramienta para eso.", f"r={r}"))
+    modelo.clear()
+    r = corregir("cierra el bloc de notas", pregunta, None)
+    pruebas.append(("sin herramientas disponibles (visión): aviso directo, sin llamar al modelo", r == aviso and not modelo, f"r={r[:40]}"))
+
+    # --- filtro del stream: la oración imitada NO llega al usuario ni al historial ---
+    def stream(oraciones):
+        cerrado = {"v": False}
+        def g():
+            try:
+                for o in oraciones:
+                    yield o
+            finally:
+                cerrado["v"] = True
+        return g(), cerrado
+
+    verificar = ns["_verificar_stream"]
+    turnos.clear(); modelo.clear()
+    cola[:] = [_Resp(fcs=[_FC("cerrar_ventana_especifica", {})])]
+    crudo, cerrado = stream([pregunta, "Dime qué prefieres."])
+    entregado = list(verificar("cierra el bloc de notas", crudo, "CONFIG"))
+    pruebas.append(("stream: la pregunta imitada no se entrega; se corta el stream y se entrega la corrección",
+                    entregado == ["REACT:cerrar_ventana_especifica"] and cerrado["v"]
+                    and turnos == ["REACT:cerrar_ventana_especifica"], f"entregado={entregado} historial={turnos}"))
+    turnos.clear(); modelo.clear()
+    crudo, cerrado = stream(["Son las diez.", "¿Algo más?"])
+    entregado = list(verificar("qué hora es", crudo, "CONFIG"))
+    pruebas.append(("stream legítimo: pasa tal cual, sin reintento, y el historial recibe lo entregado",
+                    entregado == ["Son las diez.", "¿Algo más?"] and not modelo and turnos == ["Son las diez. ¿Algo más?"],
+                    f"entregado={entregado} historial={turnos}"))
+    turnos.clear()
+    crudo, cerrado = stream(["Hola.", "Segunda.", "Tercera."])
+    gen = verificar("hola", crudo, "CONFIG")
+    next(gen); gen.close()   # el consumidor corta (barge-in): se cierra el stream y se guarda lo entregado
+    pruebas.append(("stream cortado por el consumidor: cierra el stream y guarda en el historial solo lo entregado",
+                    cerrado["v"] and turnos == ["Hola."], f"cerrado={cerrado['v']} historial={turnos}"))
 
     for nombre, ok, detalle in pruebas:
         k += 1
@@ -1067,6 +1190,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_voz_sin_rutas(filas, cs, ns, k)
     k = _nivel1_ruta_inventada(filas, cs, ns, k)
     k = _nivel1_react_reintentos(filas, ns, k)
+    k = _nivel1_accion_imitada(filas, ns, k)
     k = _nivel1_texto_confirmacion(filas, cs, k)
     k = _nivel1_extension_y_ruta_real(filas, cs, k)
 

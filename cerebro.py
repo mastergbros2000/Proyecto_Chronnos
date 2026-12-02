@@ -890,6 +890,107 @@ def _enrutar_guardado_pendiente(comando: str) -> str | None:
         res_res = f"No te entendí. {PREGUNTA_GUARDADO}"
     return res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
 
+# ---------------------------------------------------------------------------------------------------------------
+# Verificación de acciones imitadas: un modelo (visto con el respaldo gemini-3.5-flash-lite) llegó a responder
+# «¿Deseas guardar los cambios, descartarlos o cancelar el cierre?» SIN llamar a ninguna herramienta: no hubo cierre,
+# ni diálogo, ni pendiente. Si la respuesta pregunta por guardar/descartar o afirma una acción (cerré, guardé,
+# eliminé, abrí, escribí...) y en ese turno ninguna herramienta la respalda, NO se entrega al usuario.
+# ---------------------------------------------------------------------------------------------------------------
+MENSAJE_ACCION_NO_REALIZADA = ("No pude hacerlo: no logré ejecutar esa acción en tu equipo. "
+                               "Si quieres, dime de nuevo qué necesitas.")
+
+# Herramientas que respaldan cada tipo de afirmación (deben haber terminado SIN fallo en el turno).
+_RESPALDO_CERRAR = frozenset({"cerrar_ventana", "cerrar_ventana_especifica", "cerrar_grupo_ventanas",
+                              "resolver_confirmacion_cierre", "cerrar_pestanas_secundarias"})
+_RESPALDO_GUARDAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo"})
+_RESPALDO_BORRAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo", "cerrar_ventana",
+                              "cerrar_ventana_especifica", "cerrar_grupo_ventanas"})
+_RESPALDO_ABRIR = frozenset({"abrir_aplicacion", "navegar_a_url", "buscar_y_reproducir_youtube", "buscar_mercadolibre",
+                             "hacer_clic_web", "leer_archivo_local", "explorar_carpeta", "explorar_archivo_comprimido"})
+_RESPALDO_ESCRIBIR = frozenset({"escribir_texto", "escribir_y_buscar_web", "crear_o_modificar_archivo"})
+
+# (regex sobre el texto en minúsculas CON tildes —'guarde' sin tilde es subjuntivo—, herramientas que la respaldan)
+_AFIRMACIONES_ACCION = [
+    (re.compile(r"\b(?:cerré|he cerrado)\b"), _RESPALDO_CERRAR),
+    (re.compile(r"\b(?:guardé|he guardado)\b"), _RESPALDO_GUARDAR),
+    (re.compile(r"\b(?:eliminé|he eliminado|borré|he borrado|descarté|he descartado)\b"), _RESPALDO_BORRAR),
+    (re.compile(r"\b(?:abrí|he abierto)\b"), _RESPALDO_ABRIR),
+    (re.compile(r"\b(?:escribí|he escrito)\b"), _RESPALDO_ESCRIBIR),
+]
+
+# Pregunta de «guardar / descartar / cancelar» (sin tildes). Solo es legítima con un guardado realmente pendiente.
+_RE_PREGUNTA_GUARDADO = re.compile(
+    r"\b(?:deseas|quieres|prefieres|te gustaria|necesitas)\b[^.?!]{0,30}\bguardar"
+    r"|\bguardar(?:los|lo|las|la)?\b[^.?!]{0,50}\bdescartar"
+    r"|\bdescartar\w*[^.?!]{0,50}\bcancelar")
+
+# Preguntas SOBRE lo ya hecho ('¿dónde guardaste...?', '¿qué hiciste?'): contar el pasado no es imitar una acción.
+_RE_CONSULTA_PASADA = re.compile(
+    r"\b(?:guardaste|cerraste|abriste|escribiste|borraste|eliminaste|descartaste|hiciste|hicimos|hiciste)\b")
+
+def _detectar_imitacion(comando: str, texto: str, herramientas_ok, hay_pendiente: bool) -> str | None:
+    """Motivo (str) si `texto` pregunta por guardar/descartar sin guardado pendiente, o afirma una acción que
+    ninguna herramienta exitosa de este turno (`herramientas_ok`) respalda. None si la respuesta es legítima."""
+    if not texto:
+        return None
+    sin_tilde = _sin_tildes(texto.lower())
+    # Solo cuenta como imitación una PREGUNTA al usuario (explicar «si cierras sin guardar puedes descartar...» no lo es).
+    if not hay_pendiente and any(_RE_PREGUNTA_GUARDADO.search(q) for q in re.findall(r"[^.!?¡¿]*\?", sin_tilde)):
+        return "pregunta por guardar/descartar sin ningún guardado pendiente"
+    if _RE_CONSULTA_PASADA.search(_sin_tildes((comando or "").lower())):
+        return None
+    t = texto.lower()
+    for patron, respaldo in _AFIRMACIONES_ACCION:
+        m = patron.search(t)
+        if m and not (set(herramientas_ok) & respaldo):
+            return f"afirma «{m.group(0)}» sin una herramienta que lo respalde"
+    return None
+
+def _corregir_imitacion(comando: str, texto_imitado: str, config_herramientas) -> str:
+    """La respuesta del modelo imitó una acción: se reintenta UNA vez exigiendo la herramienta. Devuelve el texto
+    para el usuario: el resultado del reintento (si ejecutó herramientas o respondió sin imitar) o, si no, un aviso
+    honesto de que no se pudo."""
+    print(f"[Verificación de acción: respuesta descartada, no se entrega ({_detectar_imitacion(comando, texto_imitado, (), estado_guardado_pendiente() is not None)}): {texto_imitado[:120]!r}]")
+    if config_herramientas is None:
+        return MENSAJE_ACCION_NO_REALIZADA
+    prompt = (
+        f"Instrucción del usuario: {comando}\n"
+        f"[Aviso del sistema: tu respuesta anterior («{texto_imitado[:200]}») preguntaba o afirmaba una acción SIN haber "
+        "ejecutado ninguna herramienta, y eso no está permitido: nada ocurrió realmente. Si la acción se puede hacer, "
+        "INVOCA ahora la herramienta correspondiente mediante function calling. Si no tienes herramienta para ello o no "
+        "puedes, dilo claramente. No afirmes ni preguntes por nada que no hayas ejecutado.]"
+    )
+    reintento = generar_con_respaldo([prompt], config_herramientas)
+    if getattr(reintento, "function_calls", None):
+        return _ejecutar_react(comando, reintento, config_herramientas, None)
+    texto2 = (getattr(reintento, "text", "") or "").strip()
+    if texto2 and not _detectar_imitacion(comando, texto2, (), estado_guardado_pendiente() is not None):
+        return texto2
+    return MENSAJE_ACCION_NO_REALIZADA
+
+def _verificar_stream(comando: str, crudo, config_herramientas):
+    """Envuelve el generador de oraciones del stream: cada oración se comprueba ANTES de entregarse. Si una imita una
+    acción, se corta el stream y se entrega la corrección. El historial recibe lo que realmente se entregó."""
+    entregadas: list[str] = []
+    try:
+        imitada = None
+        for oracion in crudo:
+            if _detectar_imitacion(comando, oracion, (), estado_guardado_pendiente() is not None):
+                imitada = oracion
+                break
+            entregadas.append(oracion)
+            yield oracion
+        if imitada is not None:
+            crudo.close()   # cierra el stream de red (su finally)
+            for oracion in _partir_en_oraciones(_corregir_imitacion(comando, imitada, config_herramientas)):
+                entregadas.append(oracion)
+                yield oracion
+    finally:
+        crudo.close()
+        completo = " ".join(entregadas).strip()
+        if completo:
+            agregar_turno_asistente(completo)
+
 # Marcas de que una herramienta NO logró su objetivo (sus mensajes son frases en español, no excepciones).
 _MARCAS_FALLO_HERRAMIENTA = (
     "no hay ninguna", "no he pulsado", "no he guardado nada", "no pude", "no se pudo", "no fue posible",
@@ -917,6 +1018,7 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
     respuesta_actual = respuesta
     # Llamadas que ya FALLARON en este turno (misma herramienta y mismos argumentos -> mismo resultado): no se repiten.
     fallos_turno: dict[tuple, str] = {}
+    herramientas_ok: set[str] = set()   # herramientas que terminaron SIN fallo en este turno (respaldan lo que se afirme)
     
     while iteracion < MAX_ITERACIONES_REACT and getattr(respuesta_actual, 'function_calls', None):
         iteracion += 1
@@ -946,8 +1048,11 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
                     ejecutadas_respuesta.add(clave_dup)
                 res_accion, img = _ejecutar_herramienta_individual(fc.name, args)
             pasos_resumen.append(res_accion)
-            if not es_duplicada and _es_resultado_fallido(res_accion):
-                fallos_turno[clave_dup] = res_accion
+            if _es_resultado_fallido(res_accion):
+                if not es_duplicada:
+                    fallos_turno[clave_dup] = res_accion
+            else:
+                herramientas_ok.add(fc.name)
             # Registrar el resultado de la herramienta en memoria a corto plazo
             agregar_resultado_herramienta(fc.name, res_accion, args=args)
             _registrar_ruta_accion(fc.name, args, res_accion)
@@ -999,6 +1104,11 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
         respuesta_actual = generar_con_respaldo(contenido_siguiente, config_siguiente)
         
     texto_respuesta = getattr(respuesta_actual, 'text', '') or resumen_acciones
+    motivo = _detectar_imitacion(comando, texto_respuesta, herramientas_ok, estado_guardado_pendiente() is not None)
+    if motivo:
+        # Tras las herramientas, el modelo afirma algo que ninguna respalda (p. ej. 'cerré' tras un cierre fallido).
+        print(f"[Verificación de acción: texto final descartado ({motivo}): {texto_respuesta[:120]!r}]")
+        texto_respuesta = next(reversed(fallos_turno.values()), MENSAJE_ACCION_NO_REALIZADA)
     if clave_estado and texto_respuesta:
         cache_estado_temporal[clave_estado] = (time.time(), texto_respuesta)
     agregar_turno_asistente(texto_respuesta, herramientas=pasos_resumen)
@@ -1194,11 +1304,9 @@ def procesar_respuesta(comando):
                             yield MENSAJE_SIN_RESPUESTA
                     finally:
                         _cerrar_stream(stream_iter)
-                        completo = " ".join(texto_total).strip()
-                        if completo:
-                            agregar_turno_asistente(completo)
                 stream_cedido = True
-                return _generador_stream_vivo()
+                # El verificador comprueba cada oración antes de entregarla y escribe el historial con lo entregado.
+                return _verificar_stream(comando, _generador_stream_vivo(), configuracion_herramientas)
         except Exception as e:
             print(f"[Cerebro Stream: Fallo en stream inicial ({e}). Usando respaldo clásico.]")
             _penalizar_proveedor(nombre_gemini_stream, e)
@@ -1217,6 +1325,8 @@ def procesar_respuesta(comando):
     texto_conversacional = getattr(respuesta, 'text', '') or "No pude generar una respuesta."
     if "user safety: safe" in texto_conversacional.lower():
         texto_conversacional = "La respuesta fue filtrada por las políticas de seguridad del modelo."
+    if _detectar_imitacion(comando, texto_conversacional, (), estado_guardado_pendiente() is not None):
+        texto_conversacional = _corregir_imitacion(comando, texto_conversacional, configuracion_herramientas)
 
     def _generador_con_historial():
         texto_acumulado = []
