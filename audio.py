@@ -14,6 +14,8 @@ import math
 import struct
 import wave
 
+import rutas_voz
+
 pygame.mixer.init()
 
 reproduciendo_audio = False
@@ -124,6 +126,9 @@ def limpiar_texto_tts(texto: str) -> str:
     Devuelve '' si no queda ninguna letra o número (edge-tts falla con 'No audio was received')."""
     if not texto:
         return ""
+    # Red de seguridad: una ruta ABSOLUTA de Windows nunca se lee; se dice la ubicación en lenguaje natural.
+    # (Los nombres sueltos con '_' y '.' no se tocan.)
+    texto = rutas_voz.reemplazar_rutas_por_voz(texto)
     t = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', texto)          # [texto](url) -> texto
     t = re.sub(r'(?m)^\s*(?:[-*•]|\d+\.)\s+', '', t)             # viñetas / listas numeradas
     t = re.sub(r'(?m)^\s*#+\s*', '', t)                          # encabezados

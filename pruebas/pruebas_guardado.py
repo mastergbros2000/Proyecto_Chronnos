@@ -1058,7 +1058,9 @@ def _nivel1_rutas_en_voz(filas: list[dict], ns: dict, k: int) -> int:
     """Las rutas/nombres de archivo no se alteran: ni el divisor de oraciones (cerebro.py) ni el limpiador del TTS
     (audio.py, extraído por AST) las parten o les quitan guiones bajos. Origen del 'quien_soy. txt' del caso 7."""
     src = (RAIZ / "audio.py").read_text(encoding="utf-8")
-    ns_a = {"re": re}
+    import rutas_voz
+    ns_a = {"re": re, "rutas_voz": rutas_voz}
+    escritorio, docs = rutas_voz.carpeta_conocida("desktop"), rutas_voz.carpeta_conocida("docs")
     for nodo in ast.parse(src).body:
         if getattr(nodo, "name", None) == "limpiar_texto_tts":
             exec(compile(ast.Module([nodo], []), "audio.py", "exec"), ns_a)
@@ -1083,8 +1085,27 @@ def _nivel1_rutas_en_voz(filas: list[dict], ns: dict, k: int) -> int:
         ("streaming: '.' al final del acumulador espera al siguiente fragmento", extraer("Guardé quien_soy."),
          lambda r: r[2] is False),
         ("streaming: '. ' sí corta", extraer("Hola. Qué tal"), lambda r: r == ("Hola.", " Qué tal", True)),
-        ("TTS: conserva guiones bajos y punto internos de una ruta", limpiar(f"Guardado en {ruta}"),
-         lambda r: ruta in r),
+        ("TTS: un nombre suelto conserva guiones bajos y puntos internos", limpiar("Guardado como quien_soy.txt y mi_archivo.v2.txt"),
+         lambda r: "quien_soy.txt" in r and "mi_archivo.v2.txt" in r),
+        ("TTS: un nombre suelto con '_' al inicio de palabra tampoco pierde letras",
+         limpiar("Se llama _prueba_chronnos_quien_soy.txt"), lambda r: "prueba_chronnos_quien_soy.txt" in r),
+        # --- red de seguridad: rutas ABSOLUTAS de Windows -> ubicación natural ---
+        ("TTS: ruta absoluta de archivo -> ubicación natural + nombre sin extensión, sin la ruta",
+         limpiar(f"He guardado el documento en {escritorio}\\quién soy 2.0.txt. ¿Algo más?"),
+         lambda r: r == "He guardado el documento en el escritorio, con el nombre quién soy 2.0. ¿Algo más?"),
+        ("TTS: ruta con '/' y en Documentos", limpiar(f"Lo dejé en {docs}/informe final.md"),
+         lambda r: r == "Lo dejé en Documentos, con el nombre informe final"),
+        ("TTS: carpeta absoluta -> 'en la carpeta X'", limpiar(r"Está en C:\Users\otro\Proyectos\Clientes y listo"),
+         lambda r: r == "Está en la carpeta Clientes y listo"),
+        ("TTS: la puntuación final de la frase se conserva", limpiar(f"Guardé en {escritorio}\\notas.txt."),
+         lambda r: r == "Guardé en el escritorio, con el nombre notas."),
+        ("TTS: varias rutas en el mismo texto", limpiar(f"De {escritorio}\\a.txt a {docs}\\b.txt"),
+         lambda r: "C:" not in r and "con el nombre a" in r and "con el nombre b" in r),
+        ("TTS: una URL no se confunde con una ruta", limpiar("Mira https://ejemplo.com/a/b.txt ahora"),
+         lambda r: "https://ejemplo.com/a/b.txt" in r),
+        ("TTS: la hora y las barras sueltas no se tocan", limpiar("Son las 10:30 / 11:00 en punto"),
+         lambda r: r == "Son las 10:30 / 11:00 en punto"),
+        ("TTS: texto sin ':' pasa idéntico (camino rápido)", limpiar("Hola qué tal"), lambda r: r == "Hola qué tal"),
         ("TTS: sigue quitando markdown (**negrita**, _cursiva_, `código`)", limpiar("**Hola** _mundo_ `x`"),
          lambda r: r == "Hola mundo x"),
     ]
