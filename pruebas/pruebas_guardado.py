@@ -302,10 +302,10 @@ def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
     ruta_creada = os.path.join(carpeta_tmp, PREFIJO + "l1_sin_titulo.txt")
     nombres = ("_actuar_en_dialogo", "_ventana_sigue_abierta", "_buscar_guardar_como", "_otras_ventanas_visibles",
                "_tiene_cambios_sin_guardar", "_esperar_dialogo", "_pulsar_boton", "_editor_nombre",
-               "_leer_texto_control", "_carpeta_conocida", "_describir_ventanas",
+               "_leer_texto_control", "_carpeta_conocida", "_describir_ventanas", "_es_edit_una_linea",
                "_ESPERA_DIALOGO_S", "_ESPERA_GUARDAR_COMO_S")
     original = {n: getattr(cs, n) for n in nombres}
-    sm_orig, pm_orig = cs.win32gui.SendMessage, cs.win32gui.PostMessage
+    sm_orig, pm_orig, ic_orig = cs.win32gui.SendMessage, cs.win32gui.PostMessage, cs.win32gui.IsChild
     e = {"aparece": False, "cierres": 0, "texto": "", "ventanas": []}
 
     def actuar(clave):
@@ -345,9 +345,11 @@ def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
         cs._leer_texto_control = lambda h: e["texto"]
         cs._carpeta_conocida = lambda clave: carpeta_tmp
         cs._describir_ventanas = lambda h, p: "Desconocida 'Raro'"
+        cs._es_edit_una_linea = lambda h: True
         cs._ESPERA_DIALOGO_S = 0.3
         cs._ESPERA_GUARDAR_COMO_S = 0.3
         cs.win32gui.SendMessage, cs.win32gui.PostMessage = sendmsg, post
+        cs.win32gui.IsChild = lambda padre, hijo: False
 
         # 1) Caso 4: carpeta sin nombre, 'Guardar como' aún no visible tras el clic -> pregunta el nombre (fase 'nombre').
         preparar(aparece_tras_reintento=False)
@@ -401,10 +403,79 @@ def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
     finally:
         for n, f in original.items():
             setattr(cs, n, f)
-        cs.win32gui.SendMessage, cs.win32gui.PostMessage = sm_orig, pm_orig
+        cs.win32gui.SendMessage, cs.win32gui.PostMessage, cs.win32gui.IsChild = sm_orig, pm_orig, ic_orig
         cs._limpiar_pendiente()
         if os.path.isfile(ruta_creada):
             os.remove(ruta_creada)
+
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
+def _nivel1_exclusion_documento(filas: list[dict], cs, k: int) -> int:
+    """WM_SETTEXT jamás debe escribir la ruta en el DOCUMENTO. Con una tabla de ventanas simulada se verifica que el
+    reconocimiento de 'Guardar como' excluye la ventana principal, otras ventanas de documento del mismo proceso
+    (misma clase), otros procesos y todo Edit multilínea; y que la última defensa antes de escribir lo impide."""
+    ES_ML = cs.win32con.ES_MULTILINE
+    vent = {10: {"cls": "Notepad", "pid": 5, "edits": [(110, "")]},    # ventana principal (documento)
+            11: {"cls": "Notepad", "pid": 5, "edits": [(111, "")]},    # otro documento del mismo proceso
+            12: {"cls": "#32770", "pid": 5, "edits": [(112, "")]},     # 'Guardar como' (Edit de una línea, id 1001)
+            13: {"cls": "Notepad", "pid": 9, "edits": [(113, "")]}}    # otro proceso
+    estilos = {110: ES_ML, 111: ES_ML, 112: 0, 113: ES_ML}
+    ids = {110: 15, 111: 15, 112: 1001, 113: 15}
+    g, p = cs.win32gui, cs.win32process
+    nombres_gui = ("EnumWindows", "IsWindowVisible", "GetClassName", "GetWindowLong", "GetDlgCtrlID", "GetParent",
+                   "IsChild", "SendMessage")
+    orig_gui = {n: getattr(g, n) for n in nombres_gui}
+    orig_pid = p.GetWindowThreadProcessId
+    orig_cs = {n: getattr(cs, n) for n in ("_hijos_clase", "_visible", "_editor_nombre", "_carpeta_conocida")}
+    escrito = []
+    pruebas = []
+    try:
+        g.EnumWindows = lambda cb, x: [cb(h, x) for h in list(vent)]
+        g.IsWindowVisible = lambda h: True
+        g.GetClassName = lambda h: vent[h]["cls"] if h in vent else "Edit"
+        g.GetWindowLong = lambda h, i: estilos.get(h, 0)
+        g.GetDlgCtrlID = lambda h: ids.get(h, 0)
+        g.GetParent = lambda h: h - 100
+        g.IsChild = lambda padre, hijo: False
+        g.SendMessage = lambda h, m, w, l: escrito.append((h, m, l))
+        p.GetWindowThreadProcessId = lambda h: (0, vent[h]["pid"])
+        cs._hijos_clase = lambda d, clase: list(vent[d]["edits"]) if clase == "Edit" and d in vent else []
+
+        pruebas.append(("reconoce 'Guardar como' (12) y no la principal (10), ni otro documento (11), ni otro proceso (13)",
+                        cs._buscar_guardar_como(10, 5) == 12, f"obtenido={cs._buscar_guardar_como(10, 5)}"))
+        guardado = vent.pop(12)
+        pruebas.append(("sin 'Guardar como': NO toma la ventana principal ni otro documento del mismo proceso (devuelve 0)",
+                        cs._buscar_guardar_como(10, 5) == 0, f"obtenido={cs._buscar_guardar_como(10, 5)}"))
+        vent[12] = guardado
+        ids[110] = 1001   # aunque el Edit del documento tuviera el id 1001, al ser multilínea no sirve como nombre
+        pruebas.append(("_editor_nombre rechaza el Edit multilínea del documento (aun con id 1001) y elige el de una línea",
+                        cs._editor_nombre(10) == 0 and cs._editor_nombre(11) == 0 and cs._editor_nombre(12) == 112,
+                        f"principal={cs._editor_nombre(10)} otro={cs._editor_nombre(11)} guardar_como={cs._editor_nombre(12)}"))
+
+        # Última defensa en _completar_guardar_como: aunque _editor_nombre devolviera un control del documento.
+        cs._visible = lambda h: True
+        cs._carpeta_conocida = lambda clave: tempfile.gettempdir()
+        for etiqueta, edit, es_hijo in (("Edit hijo de la ventana del documento", 110, True),
+                                        ("Edit multilínea aunque no sea hijo", 111, False)):
+            escrito.clear()
+            cs._editor_nombre = lambda d, _e=edit: _e
+            g.IsChild = lambda padre, hijo, _h=es_hijo: _h
+            cs._fijar_pendiente(10, 5, "*Sin título: Bloc de notas", fase="nombre", dialogo=12)
+            r = cs._completar_guardar_como(cs._leer_pendiente(), "prueba")
+            pruebas.append((f"última defensa: no escribe la ruta si el cuadro es {etiqueta}",
+                            "pertenece al documento" in r and not any(m == cs.win32con.WM_SETTEXT for _h, m, _l in escrito),
+                            f"escrituras={[(h, m) for h, m, _l in escrito]} r={r[:60]}"))
+    finally:
+        for n, f in orig_gui.items():
+            setattr(g, n, f)
+        p.GetWindowThreadProcessId = orig_pid
+        for n, f in orig_cs.items():
+            setattr(cs, n, f)
+        cs._limpiar_pendiente()
 
     for nombre, ok, detalle in pruebas:
         k += 1
@@ -688,6 +759,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_regla_descarte(filas, cs, k)
     k = _nivel1_espera_guardar_como(filas, cs, k)
     k = _nivel1_guardar_sin_titulo(filas, cs, k)
+    k = _nivel1_exclusion_documento(filas, cs, k)
     k = _nivel1_enrutador(filas, cs, ns, k)
     k = _nivel1_limpieza(filas, k)
     k = _nivel1_formato_sonda(filas, k)

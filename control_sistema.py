@@ -790,9 +790,17 @@ def _leer_texto_control(h: int) -> str:
     enviar(h, win32con.WM_GETTEXT, n + 1, ctypes.cast(buf, ctypes.c_void_p))
     return buf.value
 
+def _es_edit_una_linea(h: int) -> bool:
+    """True si el Edit es de UNA línea (cuadro de nombre). El área de texto de un documento es multilínea
+    (ES_MULTILINE): nunca debe tratarse como cuadro de nombre, o WM_SETTEXT reemplazaría el documento."""
+    try:
+        return not (win32gui.GetWindowLong(h, win32con.GWL_STYLE) & win32con.ES_MULTILINE)
+    except win32gui.error:
+        return False   # ante la duda, no es un cuadro de nombre
+
 def _editor_nombre(dialogo: int) -> int:
-    """Control Edit del nombre de archivo en 'Guardar como' (id 1001 o hijo de ComboBox). 0 si no hay."""
-    editores = [h for h, _ in _hijos_clase(dialogo, "Edit")]
+    """Control Edit del nombre de archivo en 'Guardar como' (id 1001 o hijo de ComboBox), siempre de una línea. 0 si no hay."""
+    editores = [h for h, _ in _hijos_clase(dialogo, "Edit") if _es_edit_una_linea(h)]
     for h in editores:
         if win32gui.GetDlgCtrlID(h) == 1001:
             return h
@@ -830,10 +838,21 @@ def _otras_ventanas_visibles(hwnd: int, pid: int, excluir=()) -> list[int]:
     return res
 
 def _buscar_guardar_como(hwnd: int, pid: int, excluir=()) -> int:
-    """'Guardar como': ventana visible del proceso, de CUALQUIER clase o título, con un control Edit. 0 si no hay.
-    No depende de que sea un #32770 ni de su título (que cambia con el idioma y la versión)."""
+    """'Guardar como': ventana visible del proceso, de CUALQUIER clase o título, con un Edit de UNA línea. 0 si no hay.
+    No depende de que sea un #32770 ni de su título (que cambia con el idioma y la versión). Quedan fuera:
+    la ventana principal (hwnd), las excluidas, otras ventanas de DOCUMENTO del mismo proceso (misma clase que la
+    principal, p. ej. un segundo Bloc de notas en el mismo proceso) y cualquier Edit multilínea (texto de documento)."""
+    try:
+        clase_principal = win32gui.GetClassName(hwnd)
+    except win32gui.error:
+        clase_principal = ""
     for h in _otras_ventanas_visibles(hwnd, pid, excluir):
-        if _hijos_clase(h, "Edit"):
+        try:
+            if clase_principal and win32gui.GetClassName(h) == clase_principal:
+                continue
+        except win32gui.error:
+            continue   # desapareció: se ignora
+        if any(_es_edit_una_linea(e) for e, _ in _hijos_clase(h, "Edit")):
             return h
     return 0
 
@@ -898,6 +917,9 @@ def _completar_guardar_como(pend: dict, destino: str) -> str:
     edit = _editor_nombre(dlg)
     if not edit:
         return "No encontré el cuadro de nombre en 'Guardar como'. Lo dejo como está." + sfx
+    # Última defensa antes de escribir: jamás sobre un control de la ventana del documento ni sobre un Edit multilínea.
+    if win32gui.IsChild(pend["hwnd"], edit) or not _es_edit_una_linea(edit):
+        return "El cuadro que encontré pertenece al documento, no a 'Guardar como'. No escribí nada." + sfx
     win32gui.SendMessage(edit, win32con.WM_SETTEXT, 0, ruta)
     if _leer_texto_control(edit) != ruta:
         return "No pude escribir el nombre en 'Guardar como'. Lo dejo como está." + sfx
