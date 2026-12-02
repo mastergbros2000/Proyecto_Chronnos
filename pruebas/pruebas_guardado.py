@@ -300,6 +300,55 @@ def _nivel1_espera_guardar_como(filas: list[dict], cs, k: int) -> int:
     return k
 
 
+def _nivel1_guardar_como_tardio(filas: list[dict], cs, k: int) -> int:
+    """Caso 4 en vivo: 'Guardar como' aparece DESPUÉS de la espera (durante el reintento). No se debe pulsar
+    'Guardar' sobre él (nombre vacío). Con una confirmación real (sin cuadro de nombre) sí se pulsa, una vez."""
+    nombres = ("_buscar_guardar_como", "_esperar_dialogo", "_pulsar_boton", "_es_guardar_como", "_esperar_valor",
+               "_otras_ventanas_visibles", "_tiene_cambios_sin_guardar", "_describir_ventanas", "_ESPERA_GUARDAR_COMO_S")
+    original = {n: getattr(cs, n) for n in nombres}
+    original_post = cs.win32gui.PostMessage
+    estado = {"tarde": False, "clics": [], "wm_close": 0}
+    pruebas = []
+
+    def esperar_dialogo(hwnd, pid, *a, **kw):
+        estado["tarde"] = estado["tarde"] or estado["modo"] == "tarde"   # 'Guardar como' llega mientras se espera
+        return 88
+
+    def buscar(hwnd, pid, excluir=()):
+        return 77 if (estado["tarde"] or estado["clics"]) and 88 not in excluir else 0
+
+    try:
+        cs._ESPERA_GUARDAR_COMO_S = 0.2
+        cs._otras_ventanas_visibles = lambda h, p, excluir=(): []
+        cs._tiene_cambios_sin_guardar = lambda h: True
+        cs._describir_ventanas = lambda h, p: "ninguna"
+        cs._esperar_dialogo = esperar_dialogo
+        cs._buscar_guardar_como = buscar
+        cs._es_guardar_como = lambda d: d == 88 and estado["modo"] == "tarde"
+        cs._pulsar_boton = lambda d, clave: estado["clics"].append((d, clave)) or "ok"
+        cs.win32gui.PostMessage = lambda *a: estado.__setitem__("wm_close", estado["wm_close"] + 1)
+
+        for etiqueta, modo in (("'Guardar como' aparece tarde: no se pulsa 'Guardar' sobre él", "tarde"),
+                               ("confirmación real (sin cuadro de nombre): se pulsa 'Guardar' una vez", "real")):
+            estado.update(tarde=False, clics=[], wm_close=0, modo=modo)
+            dlg, _ = cs._localizar_guardar_como({"hwnd": 1, "pid": 1})
+            if modo == "tarde":
+                ok = dlg == 77 and estado["clics"] == []
+            else:
+                # tras el clic en la confirmación el diálogo aparece: se simula activándolo al pulsar
+                ok = estado["clics"] == [(88, "guardar")] and estado["wm_close"] == 1
+            pruebas.append((etiqueta, ok, f"dlg={dlg} clics={estado['clics']} WM_CLOSE={estado['wm_close']}"))
+    finally:
+        cs.win32gui.PostMessage = original_post
+        for n, f in original.items():
+            setattr(cs, n, f)
+
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
 def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
     """Caso 4 en vivo: «guárdalos en el escritorio» (carpeta sin nombre) con 'Guardar como' sin aparecer aún.
     Antes el pendiente quedaba en 'confirmar' ('No te entendí' al decir el nombre). Ahora pasa a 'nombre' con la
@@ -1233,6 +1282,7 @@ def nivel1() -> list[dict]:
 
     k = _nivel1_regla_descarte(filas, cs, k)
     k = _nivel1_espera_guardar_como(filas, cs, k)
+    k = _nivel1_guardar_como_tardio(filas, cs, k)
     k = _nivel1_guardar_sin_titulo(filas, cs, k)
     k = _nivel1_exclusion_documento(filas, cs, k)
     k = _nivel1_enrutador(filas, cs, ns, k)
