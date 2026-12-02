@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -360,6 +361,46 @@ def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
     return k
 
 
+def _nivel1_limpieza(filas: list[dict], k: int) -> int:
+    """La limpieza de la carpeta temporal del caso 10 borra solo lo propio: archivos con prefijo y la carpeta
+    vacía; un archivo ajeno dentro NO se toca (y la carpeta se conserva); una carpeta fuera de %TEMP% se ignora."""
+    import types
+    base = Path(tempfile.gettempdir())
+    propia = base / (PREFIJO + "prueba_limpieza_l1")
+    con_ajeno = base / (PREFIJO + "prueba_limpieza_l1_ajeno")
+    fuera = RAIZ / "pruebas" / "resultados" / (PREFIJO + "no_tocar_l1")
+    creadas = [propia, con_ajeno, fuera]
+    pruebas = []
+    try:
+        for c in creadas:
+            c.mkdir(parents=True, exist_ok=False)
+            for i in range(3):
+                (c / f"{PREFIJO}a{i}.py").write_text("x", encoding="utf-8")
+        ajeno = con_ajeno / "documento_ajeno.txt"
+        ajeno.write_text("no me borres", encoding="utf-8")
+        falso = types.SimpleNamespace(propios=set(), carpetas={str(propia), str(con_ajeno), str(fuera)})
+        Entorno.borrar_propios(falso)
+        pruebas.append(("limpieza: borra archivos con prefijo y la carpeta temporal propia", not propia.exists(), ""))
+        pruebas.append(("limpieza: no toca un archivo ajeno ni su carpeta",
+                        ajeno.is_file() and not any(con_ajeno.glob(PREFIJO + "*")), f"ajeno={ajeno.is_file()}"))
+        pruebas.append(("limpieza: ignora carpetas fuera de %TEMP%",
+                        fuera.is_dir() and len(list(fuera.glob(PREFIJO + "*"))) == 3, ""))
+    finally:
+        for c in creadas:   # solo lo que este mismo test creó
+            if c.is_dir():
+                for f in c.iterdir():
+                    if f.is_file() and (f.name.startswith(PREFIJO) or f.name == "documento_ajeno.txt"):
+                        f.unlink()
+                try:
+                    c.rmdir()
+                except OSError as e:
+                    log(f"[aviso] no pude borrar {c}: {e}")
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
 def nivel1() -> list[dict]:
     filas = []
     ns = _cargar_funciones_cerebro()
@@ -417,6 +458,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_regla_descarte(filas, cs, k)
     k = _nivel1_espera_guardar_como(filas, cs, k)
     k = _nivel1_enrutador(filas, cs, ns, k)
+    k = _nivel1_limpieza(filas, k)
 
     # Criterio de «coherente» del caso 10: acepta cifras y palabras (falso negativo con «ciento cuarenta y cuatro»).
     for resp, n, esp in CASOS_NUMERO:
@@ -484,6 +526,7 @@ class Entorno:
         self.botones: list[tuple] = []        # (accion, resultado) de cada _pulsar_boton de producción
         self.procs: list[subprocess.Popen] = []
         self.propios: set[str] = set()        # rutas que el script creó (únicas que puede borrar)
+        self.carpetas: set[str] = set()       # carpetas temporales que el script creó (con prefijo, bajo %TEMP%)
         self.escritorio = Path(control_sistema._carpeta_conocida("desktop"))
         self.docs = Path(control_sistema._carpeta_conocida("docs"))
         self._instalar_grabadoras()
@@ -561,6 +604,28 @@ class Entorno:
                 except OSError as e:
                     log(f"[aviso] no pude borrar {ruta}: {e}")
         self.propios.clear()
+        # Carpetas temporales propias: solo se borran los archivos con el prefijo y luego la carpeta vacía
+        # (os.rmdir falla si quedara algo ajeno: nunca se borra contenido que el script no creó).
+        raiz_tmp = os.path.normcase(os.path.realpath(tempfile.gettempdir()))
+        for carpeta in sorted(self.carpetas):
+            nombre = os.path.basename(carpeta)
+            if not nombre.startswith(PREFIJO) or os.path.dirname(os.path.normcase(os.path.realpath(carpeta))) != raiz_tmp:
+                log(f"[aviso] no borro {carpeta}: no es una carpeta temporal propia")
+                continue
+            if not os.path.isdir(carpeta):
+                continue
+            for archivo in os.listdir(carpeta):
+                ruta = os.path.join(carpeta, archivo)
+                if archivo.startswith(PREFIJO) and os.path.isfile(ruta):
+                    try:
+                        os.remove(ruta)
+                    except OSError as e:
+                        log(f"[aviso] no pude borrar {ruta}: {e}")
+            try:
+                os.rmdir(carpeta)
+            except OSError as e:
+                log(f"[aviso] no pude borrar la carpeta {carpeta} (¿contenido ajeno?): {e}")
+        self.carpetas.clear()
 
     def limpiar_todo(self):
         self.matar_procesos()
@@ -862,9 +927,23 @@ def caso_escribir_una_vez(ctx: Contexto):
     ctx.notas.append(f"documento={texto!r}")
 
 
+N_ARCHIVOS_BUSQUEDA = 60
+
+
 def caso_busqueda_larga(ctx: Contexto):
+    # Carpeta temporal PROPIA con ~60 archivos: el listado supera de sobra los 800 caracteres (antes la búsqueda
+    # sobre el repo devolvía 88 y nunca probaba el truncado). Se registra ANTES de crear nada para que se borre siempre.
+    carpeta = Path(tempfile.gettempdir()) / (PREFIJO + "carpeta_60")
+    if carpeta.exists():
+        raise RuntimeError(f"{carpeta} ya existe y no lo creó el script: no la toco; bórrala a mano y repite")
+    carpeta.mkdir()
+    ctx.env.carpetas.add(str(carpeta))
+    for i in range(N_ARCHIVOS_BUSQUEDA):
+        (carpeta / f"{PREFIJO}archivo_{i:02d}.py").write_text("# prueba\n", encoding="utf-8")
     n_ini = len(ctx.herramientas_usadas())
-    ctx.pc(f"busca todos los archivos .py en la carpeta {RAIZ}")
+    r1 = ctx.pc(f"explora la carpeta {carpeta} y dime cuántos archivos hay")
+    conteo = (f"conteo del modelo vs {N_ARCHIVOS_BUSQUEDA} reales: "
+              f"{'coincide' if respuesta_contiene_numero(r1, N_ARCHIVOS_BUSQUEDA) else 'no coincide'}")
     busquedas = [h for h in ctx.herramientas_usadas()[n_ini:] if h[0] in ("buscar_archivo_en_disco", "explorar_carpeta")]
     tools_buffer = [t for t in ctx.env.memoria.memoria_activa._turnos if t.rol == "tool"]
     for t in tools_buffer:
@@ -874,10 +953,14 @@ def caso_busqueda_larga(ctx: Contexto):
         ctx.inconcluso = "el modelo no usó buscar_archivo_en_disco/explorar_carpeta"
     elif max(h[2] for h in busquedas) <= ctx.env.memoria.MAX_RESULTADO_HERRAMIENTA:
         ctx.inconcluso = f"resultado de solo {max(h[2] for h in busquedas)} chars: no supera el límite de 800"
-    else:
-        ctx.notas.append(f"resultado completo {max(h[2] for h in busquedas)} chars; en buffer ≤800")
+    resumen = ""
+    if not ctx.inconcluso:
+        resumen = (f"resultado completo {max(h[2] for h in busquedas)} chars (herramienta {busquedas[0][0]}); "
+                   f"en buffer ≤800; {conteo}")
     r = ctx.pc("¿cuánto es 12 por 12?")
     ctx.verificar(respuesta_contiene_numero(r, 144), f"respuesta incoherente tras la búsqueda larga: {r[:120]}")
+    if resumen:
+        ctx.notas.append(resumen)
 
 
 def caso_existente(ctx: Contexto):
