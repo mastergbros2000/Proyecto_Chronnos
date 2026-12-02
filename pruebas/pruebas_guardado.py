@@ -137,8 +137,10 @@ def _cargar_funciones_cerebro() -> dict:
     quiero = {"_sin_tildes", "_tipo_verbo_guardado", "_clasificar_confirmacion_guardado",
               "_extraer_destino_guardado", "_NEGADORES_GUARDADO", "_RELLENO_GUARDADO", "VENTANA_NEGACION",
               "_enrutar_guardado_pendiente", "_partir_en_oraciones", "_extraer_oracion_lista",
-              "_RE_ORDEN_CICLO_VIDA", "_es_orden_ciclo_vida", "_registrar_ruta_accion"}
-    ns = {"re": re, "unicodedata": unicodedata}
+              "_RE_ORDEN_CICLO_VIDA", "_es_orden_ciclo_vida", "_registrar_ruta_accion",
+              "_ejecutar_herramienta_individual"}
+    from PIL import Image   # solo para evaluar la anotación de _ejecutar_herramienta_individual
+    ns = {"re": re, "unicodedata": unicodedata, "Image": Image, "_frase_usuario_actual": ""}
     for nodo in ast.parse(src).body:
         nombre = getattr(nodo, "name", None)
         if nombre is None and isinstance(nodo, ast.Assign) and isinstance(nodo.targets[0], ast.Name):
@@ -725,6 +727,70 @@ def _nivel1_voz_sin_rutas(filas: list[dict], cs, ns: dict, k: int) -> int:
     return k
 
 
+def _nivel1_ruta_inventada(filas: list[dict], cs, ns: dict, k: int) -> int:
+    r"""Punto 2: el modelo mandó 4 veces ruta_guardado='C:\Users\marga\Desktop\notas.txt' (usuario inexistente).
+    a) la ruta de guardado sale SOLO de la frase real del usuario (el despachador ignora la del modelo y el parámetro
+    ya no figura en el esquema); b) nunca se guarda fuera de %USERPROFILE%."""
+    escritorio, docs = cs._carpeta_conocida("desktop"), cs._carpeta_conocida("docs")
+    perfil = os.path.expanduser("~")
+    fantasma = r"C:\Users\_usuario_inexistente_chronnos\Desktop"
+    pruebas = []
+
+    # --- b) validación bajo %USERPROFILE% ---
+    for ruta, esperado in ((escritorio, True), (docs, True), (os.path.join(escritorio, "Proyectos", "x"), True),
+                           (tempfile.gettempdir(), True), (perfil, True),
+                           (fantasma, False), (os.path.join(fantasma, "notas.txt"), False), (r"C:\Windows\System32", False),
+                           (r"C:\temp", False), (os.path.join(escritorio, "..", "..", "..", "Windows"), False),
+                           (perfil + "_otro", False), (r"D:\datos", False)):
+        pruebas.append((f"ruta permitida {'sí' if esperado else 'NO'}: {ruta[-48:]}",
+                        cs._ruta_permitida(ruta) == esperado, f"esperado={esperado}"))
+    cs._fijar_pendiente(1, 1, "*Sin título: Bloc de notas", fase="nombre")
+    try:
+        for destino in (os.path.join(fantasma, "notas.txt"), r"C:\Windows\x.txt", r"D:\datos\y.txt"):
+            r = cs._completar_guardar_como(cs._leer_pendiente(), destino)
+            pruebas.append((f"destino fuera del perfil rechazado: {destino[-40:]}",
+                            "carpeta de usuario" in r and "no he guardado nada" in r
+                            and cs.estado_guardado_pendiente() == "nombre" and "usuario_inexistente" not in r,
+                            f"r={r[:70]} fase={cs.estado_guardado_pendiente()}"))
+    finally:
+        cs._limpiar_pendiente()
+
+    # --- a) el despachador ignora la ruta del modelo ---
+    recibido = []
+    ns["resolver_confirmacion_cierre"] = lambda accion, ruta=None: recibido.append((accion, ruta)) or "OK"
+    despachar = ns["_ejecutar_herramienta_individual"]
+    inventada = r"C:\Users\marga\Desktop\notas.txt"
+    for frase, esperado in (("guárdalo", None), ("sí", None),
+                            ("guárdalo en el escritorio como informe", "guárdalo en el escritorio como informe")):
+        recibido.clear()
+        ns["_frase_usuario_actual"] = frase
+        despachar("resolver_confirmacion_cierre", {"accion": "guardar", "ruta_guardado": inventada})
+        pruebas.append((f"el modelo manda ruta inventada con la frase «{frase}»: se ignora",
+                        recibido == [("guardar", esperado)], f"recibido={recibido}"))
+    recibido.clear()
+    ns["_frase_usuario_actual"] = "guárdalo"
+    despachar("resolver_confirmacion_cierre", {"accion": "cancelar"})
+    pruebas.append(("sin ruta del modelo funciona igual (cancelar)", recibido == [("cancelar", None)], f"recibido={recibido}"))
+    ns["_frase_usuario_actual"] = ""
+
+    # --- el esquema que ve el modelo ya no tiene 'ruta_guardado' ---
+    src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
+    arbol = ast.parse(src)
+    wrapper = next(n for n in arbol.body if isinstance(n, ast.FunctionDef) and n.name == "_herramienta_resolver_confirmacion_cierre")
+    pruebas.append(("herramienta del modelo: el único parámetro es 'accion'",
+                    [a.arg for a in wrapper.args.args] == ["accion"], str([a.arg for a in wrapper.args.args])))
+    linea_json = next(l for l in src.splitlines() if '"name": "resolver_confirmacion_cierre"' in l)
+    pruebas.append(("esquema JSON (OpenAI/SambaNova/...): sin 'ruta_guardado'", "ruta_guardado" not in linea_json, ""))
+    tools = src[src.index("tools=["):src.index("tools=[") + 900]
+    pruebas.append(("lista de herramientas de Gemini usa la versión sin ruta",
+                    "_herramienta_resolver_confirmacion_cierre" in tools and " resolver_confirmacion_cierre," not in tools, ""))
+
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
 def _nivel1_texto_confirmacion(filas: list[dict], cs, k: int) -> int:
     """Punto 6: el texto hablado de la confirmación no contiene '/' (el TTS lo lee «barra diagonal») y es el pedido."""
     src_cerebro = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
@@ -908,6 +974,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_formato_sonda(filas, k)
     k = _nivel1_rutas_en_voz(filas, ns, k)
     k = _nivel1_voz_sin_rutas(filas, cs, ns, k)
+    k = _nivel1_ruta_inventada(filas, cs, ns, k)
     k = _nivel1_texto_confirmacion(filas, cs, k)
     k = _nivel1_extension_y_ruta_real(filas, cs, k)
 

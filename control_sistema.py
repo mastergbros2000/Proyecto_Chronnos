@@ -942,6 +942,24 @@ def _localizar_guardar_como(pend: dict) -> tuple[int, str]:
             return dlg, ""
     return 0, _describir_ventanas(hwnd, pid)
 
+def _raices_permitidas() -> list[str]:
+    """Carpetas bajo las que se permite guardar: el perfil del usuario (%USERPROFILE%) y las carpetas conocidas
+    (Escritorio/Documentos/Descargas, que Windows puede tener redirigidas fuera del perfil)."""
+    raices = [os.path.expanduser("~"), os.environ.get("USERPROFILE", "")]
+    raices += [_carpeta_conocida(c) for c in ("desktop", "docs", "downloads")]
+    return [os.path.normcase(os.path.realpath(r)) for r in raices if r]
+
+def _ruta_permitida(ruta: str) -> bool:
+    """True si la ruta (resuelta: sin '..' ni enlaces) está dentro de %USERPROFILE% o de una carpeta conocida."""
+    try:
+        real = os.path.normcase(os.path.realpath(ruta))
+    except (OSError, ValueError):
+        return False
+    return any(real == r or real.startswith(r.rstrip("\\/") + os.sep) for r in _raices_permitidas())
+
+_MSG_FUERA_DE_PERFIL = ("Solo guardo dentro de tu carpeta de usuario, y esa ubicación queda fuera. "
+                        "Dime otra carpeta; no he guardado nada.")
+
 def _completar_guardar_como(pend: dict, destino: str) -> str:
     """Escribe el nombre con WM_SETTEXT y pulsa 'Guardar' con BM_CLICK. Devuelve la ruta completa. Sin teclado.
     Con carpeta y sin nombre recuerda la carpeta y pregunta el nombre (fase 'nombre') sin necesitar aún el diálogo:
@@ -950,6 +968,10 @@ def _completar_guardar_como(pend: dict, destino: str) -> str:
     dlg = pend.get("dialogo", 0)
     carpeta, nombre = _interpretar_destino(destino)
     carpeta = carpeta or pend.get("carpeta") or None   # carpeta dicha en un turno anterior
+    if carpeta and not _ruta_permitida(carpeta):
+        # Ni siquiera se consulta si existe: una ruta fuera del perfil (p. ej. de un usuario inexistente) se rechaza.
+        print(f"[Seguridad guardado] Carpeta fuera de %USERPROFILE% rechazada: {carpeta}")
+        return _MSG_FUERA_DE_PERFIL + _sufijo(pend)
     if not nombre:
         _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre",
                          dialogo=dlg if _visible(dlg) else 0, carpeta=carpeta or "")
@@ -969,6 +991,9 @@ def _completar_guardar_como(pend: dict, destino: str) -> str:
         print(f"[Guardado] La carpeta no existe: {carpeta}")   # ruta completa solo al log, nunca a la voz
         return f"Esa carpeta no existe ({describir_ubicacion(carpeta)}). Dime otra carpeta; no he guardado nada."
     ruta = os.path.normpath(os.path.join(carpeta, nombre))
+    if not _ruta_permitida(ruta):
+        print(f"[Seguridad guardado] Ruta fuera de %USERPROFILE% rechazada: {ruta}")
+        return _MSG_FUERA_DE_PERFIL + _sufijo(pend)
 
     sfx = _sufijo(pend)
     edit = _editor_nombre(dlg)

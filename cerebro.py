@@ -200,6 +200,17 @@ PROMPT_SISTEMA_BASE = (
 # Órdenes de ciclo de vida solicitadas por el LLM; main.py las consume tras procesar_respuesta().
 _orden_sistema_pendiente: str | None = None
 
+# Frase REAL del usuario en el turno en curso. Única fuente de la ruta/nombre de guardado: el modelo no puede
+# inventarla (llegó a mandar 'C:\Users\marga\Desktop\notas.txt', un usuario inexistente).
+_frase_usuario_actual: str = ""
+
+def _herramienta_resolver_confirmacion_cierre(accion: str) -> str:
+    """Resuelve el diálogo de confirmación de guardado de una ventana. 'accion' es 'guardar', 'descartar' (o 'no guardar') o 'cancelar'. El nombre y la carpeta del archivo los toma el sistema de lo que dijo el usuario: NO los envíes."""
+    return resolver_confirmacion_cierre(accion)
+
+# Mismo nombre de herramienta para todos los proveedores, pero con el esquema SIN 'ruta_guardado'.
+_herramienta_resolver_confirmacion_cierre.__name__ = "resolver_confirmacion_cierre"
+
 def apagar_chronnos() -> str:
     """Apaga y cierra el programa Chronnos (este asistente), guardando su memoria. NO apaga ni reinicia el computador. Úsala cuando el usuario diga 'apagar sistema', 'apágate', 'desconéctate' o 'eso es todo, ciérrate'."""
     global _orden_sistema_pendiente
@@ -251,7 +262,7 @@ def _armar_prompt_sistema_actualizado() -> str:
         f"- Ante un retorno de 'REQUIERE_CONFIRMACION_GUARDADO', pregunta al usuario exactamente: «¿Quieres guardar los cambios, descartarlos o cancelar?» (sin barras ni símbolos).\n"
         f"- Cuando el usuario responda a esa pregunta con 'guardar', 'descartar', 'no guardar' o 'cancelar', invoca 'resolver_confirmacion_cierre'.\n"
         f"- NUNCA elijas tú 'descartar' ni afirmes que cerraste 'sin guardar': solo si el usuario lo dijo explícitamente; el sistema rechaza un descarte no confirmado.\n"
-        f"- Ante 'REQUIERE_NOMBRE_GUARDADO', pregunta nombre y carpeta; al responder, invoca 'resolver_confirmacion_cierre' con accion 'guardar' y ruta_guardado con lo dicho. Dile al usuario solo lo que devuelva la herramienta (ubicación en lenguaje natural y nombre sin extensión), nunca una ruta completa.\n"
+        f"- Ante 'REQUIERE_NOMBRE_GUARDADO', pregunta nombre y carpeta; al responder, invoca 'resolver_confirmacion_cierre' con accion 'guardar' (el sistema toma el nombre y la carpeta de lo que dijo el usuario; NUNCA inventes ni envíes rutas). Dile al usuario solo lo que devuelva la herramienta (ubicación en lenguaje natural y nombre sin extensión), nunca una ruta completa.\n"
         f"- Para consultar especificaciones detalladas de hardware (CPU, GPU, RAM, placa), invoca 'obtener_especificaciones_hardware'.\n"
     )
 
@@ -271,7 +282,7 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "obtener_ventana_activa", "description": "Obtiene los datos de la ventana que actualmente tiene el foco en primer plano.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "cerrar_ventana_especifica", "description": "Cierra una ventana específica identificada por coincidencia de nombre en su título o proceso.", "parameters": {"type": "object", "properties": {"nombre_o_patron": {"type": "string", "description": "Texto presente en el título o proceso de la ventana a cerrar."}}, "required": ["nombre_o_patron"]}}},
         {"type": "function", "function": {"name": "cerrar_grupo_ventanas", "description": "Cierra múltiples ventanas que coincidan con un patrón o tipo común.", "parameters": {"type": "object", "properties": {"nombre_o_patron": {"type": "string", "description": "Patrón o nombre del grupo de ventanas a cerrar."}}, "required": ["nombre_o_patron"]}}},
-        {"type": "function", "function": {"name": "resolver_confirmacion_cierre", "description": "Resuelve un diálogo de confirmación de guardado de una ventana enviando la opción elegida: 'guardar', 'descartar' o 'cancelar'.", "parameters": {"type": "object", "properties": {"accion": {"type": "string", "description": "Acción a ejecutar: 'guardar', 'descartar' (o 'no guardar'), o 'cancelar'."}, "ruta_guardado": {"type": "string", "description": "Ruta o nombre de archivo opcional para guardar."}}, "required": ["accion"]}}},
+        {"type": "function", "function": {"name": "resolver_confirmacion_cierre", "description": "Resuelve un diálogo de confirmación de guardado de una ventana enviando la opción elegida: 'guardar', 'descartar' o 'cancelar'.", "parameters": {"type": "object", "properties": {"accion": {"type": "string", "description": "Acción a ejecutar: 'guardar', 'descartar' (o 'no guardar'), o 'cancelar'. El nombre y la carpeta de guardado los toma el sistema de lo que dijo el usuario: no los envíes."}}, "required": ["accion"]}}},
         {"type": "function", "function": {"name": "obtener_especificaciones_hardware", "description": "Obtiene las especificaciones detalladas del hardware del PC (CPU, GPU, RAM, placa madre, almacenamiento).", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "buscar_y_reproducir_youtube", "description": "Busca y reproduce videos en YouTube.", "parameters": {"type": "object", "properties": {"busqueda": {"type": "string"}}, "required": ["busqueda"]}}},
         {"type": "function", "function": {"name": "buscar_mercadolibre", "description": "Busca un producto en Mercado Libre.", "parameters": {"type": "object", "properties": {"producto": {"type": "string"}}, "required": ["producto"]}}},
@@ -775,7 +786,12 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
             resultado = "No se detectó ninguna ventana activa con foco en este momento."
     elif fn == "cerrar_ventana_especifica": resultado = cerrar_ventana_especifica(args.get("nombre_o_patron", ""))
     elif fn == "cerrar_grupo_ventanas": resultado = cerrar_grupo_ventanas(args.get("nombre_o_patron", ""))
-    elif fn == "resolver_confirmacion_cierre": resultado = resolver_confirmacion_cierre(args.get("accion", ""), args.get("ruta_guardado"))
+    elif fn == "resolver_confirmacion_cierre":
+        # La ruta/nombre sale SIEMPRE de la frase real del usuario (parser), nunca de los argumentos del modelo.
+        inventada = args.get("ruta_guardado")
+        if inventada:
+            print(f"[Seguridad guardado: se ignora la ruta enviada por el modelo ({inventada!r}); se usa la frase del usuario]")
+        resultado = resolver_confirmacion_cierre(args.get("accion", ""), _extraer_destino_guardado(_frase_usuario_actual) or None)
     elif fn == "obtener_especificaciones_hardware":
         resultado = _consultar_cache_o_ejecutar("hw_specs", obtener_especificaciones_hardware)
     elif fn == "consultar_estado_pc": resultado = _consultar_cache_o_ejecutar("estado_pc", consultar_estado_pc)
@@ -875,6 +891,8 @@ def _enrutar_guardado_pendiente(comando: str) -> str | None:
     return res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
 
 def procesar_respuesta(comando):
+    global _frase_usuario_actual
+    _frase_usuario_actual = comando or ""
     # Registrar el turno del usuario en la memoria viva de corto plazo
     agregar_turno_usuario(comando)
     comando_limpio = comando.lower()
@@ -955,7 +973,7 @@ def procesar_respuesta(comando):
                 abrir_aplicacion, escribir_texto, presionar_tecla, cerrar_ventana,
                 listar_ventanas_activas, obtener_ventana_activa,
                 cerrar_ventana_especifica, cerrar_grupo_ventanas,
-                resolver_confirmacion_cierre, obtener_especificaciones_hardware,
+                _herramienta_resolver_confirmacion_cierre, obtener_especificaciones_hardware,
                 consultar_estado_pc, subir_volumen, bajar_volumen, silenciar_audio, pausar_multimedia,
                 buscar_y_reproducir_youtube, buscar_mercadolibre,
                 navegar_a_url, hacer_clic_web, escribir_y_buscar_web,
