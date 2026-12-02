@@ -467,6 +467,16 @@ def estado_guardado_pendiente() -> str | None:
     p = _leer_pendiente()
     return p["fase"] if p else None
 
+def pendiente_obsoleto() -> str | None:
+    """Si hay un guardado pendiente pero su ventana ya no existe, descarta ese estado y devuelve el aviso
+    para el usuario (None si no hay pendiente o sigue siendo válido)."""
+    pend = _leer_pendiente()
+    if not pend or _ventana_sigue_abierta(pend["hwnd"]):
+        return None
+    _limpiar_pendiente()
+    return (f"'{pend['titulo']}' ya no está abierta, así que no queda nada pendiente de guardar o descartar. "
+            f"¿Qué necesitas ahora?")
+
 def obtener_ultima_ruta_guardada() -> str:
     """Última ruta completa donde Chronnos guardó un documento ('' si ninguna)."""
     return _ULTIMA_RUTA_GUARDADA

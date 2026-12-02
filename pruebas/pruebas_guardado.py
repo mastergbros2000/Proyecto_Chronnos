@@ -133,7 +133,8 @@ def _cargar_funciones_cerebro() -> dict:
     """Extrae por AST las funciones puras de cerebro.py (importarlo entero tarda ~1 min)."""
     src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
     quiero = {"_sin_tildes", "_tipo_verbo_guardado", "_clasificar_confirmacion_guardado",
-              "_extraer_destino_guardado", "_NEGADORES_GUARDADO", "_RELLENO_GUARDADO", "VENTANA_NEGACION"}
+              "_extraer_destino_guardado", "_NEGADORES_GUARDADO", "_RELLENO_GUARDADO", "VENTANA_NEGACION",
+              "_enrutar_guardado_pendiente"}
     ns = {"re": re, "unicodedata": unicodedata}
     for nodo in ast.parse(src).body:
         nombre = getattr(nodo, "name", None)
@@ -291,6 +292,74 @@ def _nivel1_espera_guardar_como(filas: list[dict], cs, k: int) -> int:
     return k
 
 
+def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
+    """Con un guardado pendiente la siguiente frase va al flujo de guardado y NO al LLM (enrutador real de
+    cerebro.py extraído por AST, conectado a control_sistema con ventanas simuladas)."""
+    for n in ("estado_guardado_pendiente", "pendiente_obsoleto", "resolver_confirmacion_cierre",
+              "autorizar_descarte_por_usuario"):
+        ns[n] = getattr(cs, n)
+    enrutar = ns["_enrutar_guardado_pendiente"]
+    estado = {"abierta": True, "acciones": [], "guardar": []}
+    original = {n: getattr(cs, n) for n in ("_actuar_en_dialogo", "_ventana_sigue_abierta", "guardar_y_cerrar")}
+
+    def actuar(clave):
+        estado["acciones"].append(clave)
+        estado["abierta"] = False
+        return cs._leer_pendiente(), None
+
+    def pendiente(fase="confirmar"):
+        estado.update(abierta=True, acciones=[], guardar=[])
+        cs._fijar_pendiente(1, 1, "Documento de prueba", fase=fase)
+
+    pruebas = []
+    try:
+        cs._actuar_en_dialogo = actuar
+        cs._ventana_sigue_abierta = lambda h: estado["abierta"]
+        cs.guardar_y_cerrar = lambda destino=None: estado["guardar"].append(destino) or "GUARDADO"
+
+        cs._limpiar_pendiente()
+        pruebas.append(("sin pendiente: la frase sigue su camino (None)", enrutar("¿qué hora es?") is None, ""))
+
+        pendiente()
+        r = enrutar("¿qué hora es?")
+        pruebas.append(("pendiente y frase ajena: va al flujo de guardado y repregunta (no al LLM)",
+                        r is not None and "No te entendí" in r and cs.estado_guardado_pendiente() == "confirmar", str(r)[:70]))
+
+        pendiente()
+        r = enrutar("guárdalo")
+        pruebas.append(("pendiente y «guárdalo»: llama a guardar sin depender del texto previo del asistente",
+                        r == "GUARDADO" and estado["guardar"] == [None], f"r={r} guardar={estado['guardar']}"))
+
+        pendiente("nombre")
+        r = enrutar("_Prueba_Chronnos_X")
+        pruebas.append(("pendiente 'nombre': la frase completa es el destino (conserva mayúsculas)",
+                        r == "GUARDADO" and estado["guardar"] == ["_Prueba_Chronnos_X"], f"guardar={estado['guardar']}"))
+
+        pendiente()
+        cs._DESCARTE_AUTORIZADO_TS = 0.0
+        r = enrutar("no lo guardes")
+        pruebas.append(("«no lo guardes» autoriza y pulsa 'descartar' una vez",
+                        estado["acciones"] == ["descartar"], f"acciones={estado['acciones']} r={str(r)[:50]}"))
+
+        pendiente()
+        estado["abierta"] = False
+        r = enrutar("guárdalo")
+        r2 = enrutar("hola")
+        pruebas.append(("estado obsoleto (ventana cerrada): avisa, limpia y la frase siguiente sigue normal",
+                        r is not None and "ya no está abierta" in r and not estado["guardar"] and r2 is None,
+                        f"r={str(r)[:60]} siguiente={r2}"))
+    finally:
+        for n, f in original.items():
+            setattr(cs, n, f)
+        cs._limpiar_pendiente()
+        cs._DESCARTE_AUTORIZADO_TS = 0.0
+
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
 def nivel1() -> list[dict]:
     filas = []
     ns = _cargar_funciones_cerebro()
@@ -347,6 +416,7 @@ def nivel1() -> list[dict]:
 
     k = _nivel1_regla_descarte(filas, cs, k)
     k = _nivel1_espera_guardar_como(filas, cs, k)
+    k = _nivel1_enrutador(filas, cs, ns, k)
 
     # Criterio de «coherente» del caso 10: acepta cifras y palabras (falso negativo con «ciento cuarenta y cuatro»).
     for resp, n, esp in CASOS_NUMERO:

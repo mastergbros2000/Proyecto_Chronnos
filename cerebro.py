@@ -38,6 +38,7 @@ from control_sistema import (
     resolver_confirmacion_cierre,
     estado_guardado_pendiente,
     autorizar_descarte_por_usuario,
+    pendiente_obsoleto,
     obtener_ultima_ruta_guardada,
     obtener_especificaciones_hardware
 )
@@ -810,6 +811,35 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
         
     return resultado, imagen_extraida
 
+def _enrutar_guardado_pendiente(comando: str) -> str | None:
+    """
+    Si hay un guardado/cierre pendiente, resuelve la frase del usuario en ese flujo y devuelve la respuesta;
+    devuelve None solo si NO hay nada pendiente (entonces la frase sigue su camino normal).
+    - Estado obsoleto (la ventana ya no existe): avisa y se descarta el pendiente.
+    - Ante la duda NUNCA se descarta. Cancelar > descartar > guardar; frase ambigua -> se repregunta.
+    """
+    fase_guardado = estado_guardado_pendiente()
+    if not fase_guardado:
+        return None
+    aviso = pendiente_obsoleto()
+    if aviso:
+        return aviso
+    accion_conf = _clasificar_confirmacion_guardado((comando or "").lower().strip())
+    if fase_guardado == "nombre" and accion_conf not in ("cancelar", "descartar"):
+        # Se pidió nombre/carpeta: la respuesta completa es el destino (conserva mayúsculas).
+        res_res = resolver_confirmacion_cierre("guardar", comando.strip())
+    elif accion_conf == "guardar":
+        res_res = resolver_confirmacion_cierre("guardar", _extraer_destino_guardado(comando) or None)
+    elif accion_conf:
+        if accion_conf == "descartar":
+            # Única fuente de autorización de descarte: la frase REAL del usuario, clasificada por código.
+            # Si el modelo llama resolver_confirmacion_cierre('descartar') por su cuenta, se rechaza.
+            autorizar_descarte_por_usuario()
+        res_res = resolver_confirmacion_cierre(accion_conf)
+    else:
+        res_res = "No te entendí. ¿Deseas guardar los cambios, descartarlos o cancelar?"
+    return res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
+
 def procesar_respuesta(comando):
     # Registrar el turno del usuario en la memoria viva de corto plazo
     agregar_turno_usuario(comando)
@@ -831,37 +861,13 @@ def procesar_respuesta(comando):
         agregar_turno_asistente(resp_local)
         return resp_local
 
-    # Verificación rápida de respuesta a confirmación pendiente de guardado
-    historial_reciente = memoria_activa.obtener_ultimos_turnos(n=3)
-    ultimo_asistente = ""
-    for turno in reversed(historial_reciente):
-        if turno.rol in ["assistant", "model"]:
-            ultimo_asistente = turno.contenido.lower()
-            break
-    
-    fase_guardado = estado_guardado_pendiente()
-    if fase_guardado and ("cambios sin guardar" in ultimo_asistente or "¿deseas guardar" in ultimo_asistente
-                          or "con qué nombre" in ultimo_asistente):
-        comando_directo = comando_limpio.strip()
-        # Principio: ante la duda NUNCA descartar. Cancelar > descartar > guardar; ambiguo -> repreguntar.
-        accion_conf = _clasificar_confirmacion_guardado(comando_directo)
-        if fase_guardado == "nombre" and accion_conf not in ("cancelar", "descartar"):
-            # Se pidió nombre/carpeta: la respuesta completa es el destino (conserva mayúsculas).
-            res_res = resolver_confirmacion_cierre("guardar", comando.strip())
-        elif accion_conf == "guardar":
-            res_res = resolver_confirmacion_cierre("guardar", _extraer_destino_guardado(comando) or None)
-        elif accion_conf:
-            if accion_conf == "descartar":
-                # Única fuente de autorización de descarte: la frase REAL del usuario, clasificada por código.
-                # Si el modelo llama resolver_confirmacion_cierre('descartar') por su cuenta, se rechaza.
-                autorizar_descarte_por_usuario()
-            res_res = resolver_confirmacion_cierre(accion_conf)
-        else:
-            res_res = "No te entendí. ¿Deseas guardar los cambios, descartarlos o cancelar?"
-        res_res = res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
-        agregar_turno_asistente(res_res)
-        return res_res
-    
+    # Confirmación de guardado pendiente: la siguiente frase va SIEMPRE al flujo de guardado, nunca al LLM
+    # (antes dependía de que el último texto del asistente contuviera ciertas frases y un paso fallido la perdía).
+    res_guardado = _enrutar_guardado_pendiente(comando)
+    if res_guardado is not None:
+        agregar_turno_asistente(res_guardado)
+        return res_guardado
+
     # 1. Comprobación de si el comando cita directamente un archivo de imagen en el disco
     imagen_directa = None
     coincidencia_img = re.search(r'([a-zA-Z]:[\\/][^:*?"<>|\r\n]+\.(?:png|jpg|jpeg|bmp|webp)|[\w\-.]+\.(?:png|jpg|jpeg|bmp|webp))', comando, re.IGNORECASE)
