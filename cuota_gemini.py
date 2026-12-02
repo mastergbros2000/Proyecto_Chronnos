@@ -36,7 +36,9 @@ MODELOS: dict[str, ModeloGemini] = {m.nombre: m for m in (
     ModeloGemini("gemini-3.5-flash-lite", 15, 500, True, True),   # sondeo 2026-12-02: herramientas e imagen OK
     ModeloGemini("gemini-3.1-flash-lite", 15, None, None, None),
     ModeloGemini("gemini-2.5-flash-lite", 10, None, None, None),
-    ModeloGemini("gemini-3.6-flash", 5, 20, None, None),
+    # 3.6-flash: verificado por USO HISTÓRICO (fue el modelo principal en las Fases 1-4 y llamó herramientas e imágenes
+    # en uso real). El 504 del sondeo del 2026-12-02 fue saturación, no falta de soporte.
+    ModeloGemini("gemini-3.6-flash", 5, 20, True, True),
     ModeloGemini("gemini-3.8-flash", 5, 20, None, None),
     ModeloGemini("gemini-4-hydrogen", 5, 20, None, None),
 )}
