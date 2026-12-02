@@ -159,6 +159,9 @@ def _clasificar_error(e: BaseException) -> tuple[float | None, str]:
 def _penalizar_proveedor(nombre: str, e: BaseException) -> None:
     """Aplica la penalización que corresponde al tipo de error; los permanentes se registran una sola vez."""
     segundos, motivo = _clasificar_error(e)
+    if nombre.startswith("Gemini (") and _codigo_http(e) == 429:
+        # Autocalibración: un 429 con quotaValue corrige el límite guardado de ESE modelo (completa los 'desconocido').
+        cuota.calibrar_429(nombre[len("Gemini ("):-1], e)
     if segundos is None:
         if nombre not in proveedores_deshabilitados:
             proveedores_deshabilitados[nombre] = motivo

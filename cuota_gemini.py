@@ -46,6 +46,34 @@ ROTACION_COMPLEJA = ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen"
 RESPALDO_COMPLEJO = "gemini-3.5-flash-lite"
 
 
+def parsear_429(error) -> tuple[list[dict], float | None]:
+    """(violaciones de QuotaFailure, retryDelay en s) de un 429 de google-genai (`error.details`, un dict con
+    error.details[...]), de un dict ya cargado, o —si no hay estructura— del texto del error."""
+    detalles = getattr(error, "details", error)
+    violaciones: list[dict] = []
+    retry_s: float | None = None
+    items = []
+    if isinstance(detalles, dict):
+        items = (detalles.get("error") or detalles).get("details", []) or []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        tipo = str(it.get("@type", ""))
+        if tipo.endswith("QuotaFailure"):
+            violaciones += [v for v in it.get("violations", []) if isinstance(v, dict)]
+        elif tipo.endswith("RetryInfo"):
+            m = re.fullmatch(r"\s*([\d.]+)s\s*", str(it.get("retryDelay", "")))
+            retry_s = float(m.group(1)) if m else None
+    if not violaciones:   # sin estructura: se busca en el texto ('quotaId': '...', 'quotaValue': '20')
+        texto = str(error)
+        for m in re.finditer(r"quotaId['\"]?\s*:\s*['\"]([^'\"]+)['\"].*?quotaValue['\"]?\s*:\s*['\"]?(\d+)", texto, re.S):
+            violaciones.append({"quotaId": m.group(1), "quotaValue": m.group(2)})
+        if retry_s is None:
+            m = re.search(r"retryDelay['\"]?\s*:\s*['\"]([\d.]+)s", texto)
+            retry_s = float(m.group(1)) if m else None
+    return violaciones, retry_s
+
+
 def ruta_por_defecto() -> str:
     base = os.environ.get("APPDATA") or os.path.expanduser("~")
     return os.path.join(base, "Chronnos", "cuota_gemini.json")
@@ -53,7 +81,7 @@ def ruta_por_defecto() -> str:
 
 def _estado_inicial(m: ModeloGemini) -> dict:
     return {"rpm": m.rpm, "rpd": m.rpd, "fuente_rpd": "documentado" if m.rpd is not None else "desconocido",
-            "dia_pacifico": "", "usadas_hoy": 0, "ultimas_60s": [], "bloqueado_hasta": 0.0}
+            "fuente_rpm": "documentado", "dia_pacifico": "", "usadas_hoy": 0, "ultimas_60s": [], "bloqueado_hasta": 0.0}
 
 
 class CuotaGemini:
@@ -178,6 +206,46 @@ class CuotaGemini:
                 return False
             self._imprimir(f"[Cuota Gemini] {nombre} en su límite de RPM; espero {valor:.1f} s")
             self._dormir(valor + 0.05)
+
+    # ------------------------------------------------------------------ autocalibración por 429
+    def calibrar_429(self, nombre: str, error) -> dict:
+        """Aprende del 429: si trae quotaValue actualiza el límite guardado de ese modelo (completa los 'desconocido') y
+        bloquea el modelo hasta que la cuota se libere (reinicio del Pacífico si es diario; retryDelay si es por minuto).
+        Devuelve lo que cambió ({} si el 429 no traía datos de cuota: queda la penalización normal de cerebro)."""
+        if nombre not in self._modelos:
+            return {}
+        violaciones, retry_s = parsear_429(error)
+        cambios: dict = {}
+        with self._lock:
+            t = self._reloj()
+            st = self._al_dia(nombre, t)
+            for v in violaciones:
+                qid, valor = str(v.get("quotaId", "")), v.get("quotaValue")
+                solo_peticiones = "Requests" in qid
+                try:
+                    valor = int(valor)
+                except (TypeError, ValueError):
+                    valor = None
+                if solo_peticiones and "PerDay" in qid:
+                    if valor is not None:
+                        st["rpd"], st["fuente_rpd"] = valor, "429"
+                        cambios["rpd"] = valor
+                    st["usadas_hoy"] = max(st["usadas_hoy"], st["rpd"] or 0)   # el servidor dice que ya no queda hoy
+                    st["bloqueado_hasta"] = max(st["bloqueado_hasta"], t + self.segundos_hasta_reinicio(t))
+                    cambios["bloqueado_hasta_reinicio"] = True
+                elif solo_peticiones and "PerMinute" in qid:
+                    if valor is not None:
+                        st["rpm"], st["fuente_rpm"] = valor, "429"
+                        cambios["rpm"] = valor
+                    st["bloqueado_hasta"] = max(st["bloqueado_hasta"], t + (retry_s if retry_s else VENTANA_RPM_S))
+                    cambios["bloqueado_s"] = retry_s if retry_s else VENTANA_RPM_S
+                elif retry_s:   # otro límite (p. ej. tokens por minuto): sin calibrar, solo se respeta el retryDelay
+                    st["bloqueado_hasta"] = max(st["bloqueado_hasta"], t + retry_s)
+                    cambios["bloqueado_s"] = retry_s
+            if cambios:
+                self._guardar()
+                self._imprimir(f"[Cuota Gemini] 429 de {nombre}: calibrado {cambios}")
+        return cambios
 
     # ------------------------------------------------------------------ rutas de la cascada
     def _soporta(self, nombre: str, herramientas: bool, imagen: bool) -> bool:

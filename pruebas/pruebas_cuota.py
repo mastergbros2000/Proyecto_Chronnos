@@ -327,8 +327,82 @@ def pruebas_cerebro():
         prueba(f"{nombre}: el stream elige modelo con _elegir_modelo_gemini (cuota) y no uno fijo", "_elegir_modelo_gemini(" in seg, "")
 
 
+def _error_429(quota_id: str, valor: str, modelo: str, retry: str | None = "23s"):
+    """429 con la forma real de google-genai (ClientError.details = cuerpo JSON de la respuesta)."""
+    from google.genai import errors
+    detalles = [{"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                 "violations": [{"quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+                                 "quotaId": quota_id, "quotaDimensions": {"location": "global", "model": modelo},
+                                 "quotaValue": valor}]},
+                {"@type": "type.googleapis.com/google.rpc.Help", "links": []}]
+    if retry:
+        detalles.append({"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": retry})
+    return errors.ClientError(429, {"error": {"code": 429, "message": "You exceeded your current quota",
+                                              "status": "RESOURCE_EXHAUSTED", "details": detalles}})
+
+
+def pruebas_autocalibracion():
+    original = cg.MODELOS
+    cg.MODELOS = _todos_capaces()
+    env, c = con_entorno()
+    try:
+        t0 = env.reloj.t
+        prueba("3.1-lite arranca con RPD desconocido", c.estado(L31)["rpd"] is None and c.estado(L31)["fuente_rpd"] == "desconocido", "")
+        ca = c.calibrar_429(L31, _error_429("GenerateRequestsPerDayPerProjectPerModel-FreeTier", "250", L31))
+        st = c.estado(L31)
+        prueba("429 por día con quotaValue: completa el RPD desconocido (250) y lo marca como '429'",
+               st["rpd"] == 250 and st["fuente_rpd"] == "429" and ca.get("rpd") == 250, f"{st['rpd']} {st['fuente_rpd']}")
+        accion, motivo = c.decision(L31)
+        prueba("tras el 429 diario el modelo queda saltado hasta el reinicio del Pacífico",
+               accion == "saltar" and st["bloqueado_hasta"] - t0 <= c.segundos_hasta_reinicio(t0) + 1e-6
+               and st["bloqueado_hasta"] - t0 > c.segundos_hasta_reinicio(t0) - 1, f"{accion} {motivo}")
+        prueba("y se considera agotado hoy (usadas = límite)", st["usadas_hoy"] == 250, str(st["usadas_hoy"]))
+        # se persiste y sobrevive al reinicio
+        c2 = env.nueva()
+        prueba("lo calibrado persiste en disco y se recupera al reiniciar", c2.estado(L31)["rpd"] == 250 and c2.estado(L31)["fuente_rpd"] == "429", "")
+        # tras el reinicio del día vuelve a estar disponible, con el límite aprendido
+        env.reloj.t = t0 + c.segundos_hasta_reinicio(t0) + 1
+        prueba("al día siguiente vuelve a estar disponible con el límite aprendido",
+               c2.decision(L31)[0] == "ok" and c2.estado(L31)["rpd"] == 250, str(c2.decision(L31)))
+        env.reloj.t = t0
+        # el límite documentado se corrige si el 429 dice otra cosa (20 -> 25)
+        c.calibrar_429(M36, _error_429("GenerateRequestsPerDayPerProjectPerModel-FreeTier", "25", M36))
+        prueba("429 con otro valor corrige el límite documentado (20 -> 25)", c.estado(M36)["rpd"] == 25 and c.estado(M36)["fuente_rpd"] == "429", "")
+        # por minuto
+        ca = c.calibrar_429(M38, _error_429("GenerateRequestsPerMinutePerProjectPerModel-FreeTier", "4", M38, retry="17s"))
+        st = c.estado(M38)
+        prueba("429 por minuto: actualiza el RPM (5 -> 4) y bloquea el retryDelay (17 s)",
+               st["rpm"] == 4 and st["fuente_rpm"] == "429" and abs((st["bloqueado_hasta"] - t0) - 17) < 1e-6
+               and st["rpd"] == 20 and st["usadas_hoy"] == 0, f"rpm={st['rpm']} bloq={st['bloqueado_hasta'] - t0}")
+        prueba("el bloqueo por minuto expira solo", (env.reloj.__setattr__("t", t0 + 18) or c.decision(M38)[0]) == "ok", "")
+        env.reloj.t = t0
+        # límite que NO es de peticiones (tokens): no se calibra, solo se respeta retryDelay
+        ca = c.calibrar_429(MH, _error_429("GenerateContentInputTokensPerMinutePerProjectPerModel-FreeTier", "250000", MH, retry="9s"))
+        prueba("límite de tokens: no toca RPM/RPD, solo bloquea el retryDelay",
+               c.estado(MH)["rpm"] == 5 and c.estado(MH)["rpd"] == 20 and abs(c.estado(MH)["bloqueado_hasta"] - t0 - 9) < 1e-6, str(ca))
+        # 429 sin detalles de cuota: no cambia nada (queda la penalización normal de cerebro)
+        from google.genai import errors
+        ca = c.calibrar_429(L25, errors.ClientError(429, {"error": {"code": 429, "message": "Resource exhausted", "status": "RESOURCE_EXHAUSTED"}}))
+        prueba("429 sin quotaValue: no cambia el límite ni bloquea", ca == {} and c.estado(L25)["rpd"] is None, str(ca))
+        # solo con texto (sin estructura)
+        class Texto(Exception):
+            pass
+        e = Texto("429 RESOURCE_EXHAUSTED. {'error': {'details': [{'violations': [{'quotaId': 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', 'quotaValue': '1500'}]}]}}")
+        ca = c.calibrar_429(L25, e)
+        prueba("sin estructura: se extrae quotaId/quotaValue del texto del error", c.estado(L25)["rpd"] == 1500, str(ca))
+        # modelo desconocido
+        prueba("modelo desconocido: se ignora sin lanzar", c.calibrar_429("gpt-x", _error_429("GenerateRequestsPerDayPerProjectPerModel-FreeTier", "1", "x")) == {}, "")
+        # el enlace con cerebro: _penalizar_proveedor llama a la calibración solo para Gemini y 429
+        src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
+        prueba("cerebro._penalizar_proveedor llama a cuota.calibrar_429 para 'Gemini (…)' con HTTP 429",
+               'nombre.startswith("Gemini (")' in src and "cuota.calibrar_429(" in src, "")
+    finally:
+        cg.MODELOS = original
+        env.limpiar()
+
+
 def main():
-    for f in (pruebas_cerebro, pruebas_dia_pacifico, pruebas_rotacion_compleja, pruebas_rpd, pruebas_rpm, pruebas_reinicio_medianoche,
+    for f in (pruebas_autocalibracion, pruebas_cerebro, pruebas_dia_pacifico, pruebas_rotacion_compleja, pruebas_rpd, pruebas_rpm, pruebas_reinicio_medianoche,
               pruebas_persistencia, pruebas_capacidades):
         try:
             f()
