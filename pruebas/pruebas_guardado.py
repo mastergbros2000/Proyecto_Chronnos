@@ -43,6 +43,7 @@ FRASE_CERRAR = "cierra el bloc de notas"
 DIR_RESULTADOS = RAIZ / "pruebas" / "resultados"
 SONDEO_DIALOGO_S = 3.0       # diagnóstico: tras «cierra el bloc de notas», cuánto se vigila el diálogo
 SONDEO_INTERVALO_S = 0.1
+ETIQUETAS_SONDEO = ("4", "6")  # casos donde se muestrean las ventanas del proceso tras cada clic
 ESPERAR_DIALOGO = True       # --respuesta-inmediata lo pone en False: solo una foto instantánea, sin esperar
 
 for _flujo in (sys.stdout, sys.stderr):
@@ -453,6 +454,26 @@ def _nivel1_rutas_en_voz(filas: list[dict], ns: dict, k: int) -> int:
     return k
 
 
+def _nivel1_formato_sonda(filas: list[dict], k: int) -> int:
+    """El diagnóstico de ventanas tras un clic muestra qué aparece/desaparece, con clase y título."""
+    principal = ("Notepad", "*Sin título: Bloc de notas", True)
+    guardar_como = ("#32770", "Guardar como", True)
+    s = {"n": 1, "boton": "&Guardar", "error": "",
+         "muestras": [(0, frozenset({principal})), (240, frozenset({principal, guardar_como})),
+                      (900, frozenset({principal}))]}
+    txt = Entorno.formatear_sonda(s)
+    ok = ("clic #1" in txt and "t=0ms +Notepad" in txt and "t=240ms +#32770 'Guardar como' [Edit]" in txt
+          and "t=900ms -#32770 'Guardar como'" in txt and "último cambio a 900 ms" in txt)
+    vacio = Entorno.formatear_sonda({"n": 2, "boton": "x", "error": "", "muestras": []})
+    k += 1
+    filas.append(fila(f"L1-{k:02d}", "formato del diagnóstico de ventanas tras un clic", "OK" if ok else "FALLA",
+                      txt[:90], 0.0))
+    k += 1
+    filas.append(fila(f"L1-{k:02d}", "diagnóstico sin muestras no falla", "OK" if "último cambio a 0 ms" in vacio else "FALLA",
+                      vacio[:90], 0.0))
+    return k
+
+
 def _nivel1_limpieza(filas: list[dict], k: int) -> int:
     """La limpieza de la carpeta temporal del caso 10 borra solo lo propio: archivos con prefijo y la carpeta
     vacía; un archivo ajeno dentro NO se toca (y la carpeta se conserva); una carpeta fuera de %TEMP% se ignora."""
@@ -551,6 +572,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_espera_guardar_como(filas, cs, k)
     k = _nivel1_enrutador(filas, cs, ns, k)
     k = _nivel1_limpieza(filas, k)
+    k = _nivel1_formato_sonda(filas, k)
     k = _nivel1_rutas_en_voz(filas, ns, k)
 
     # Criterio de «coherente» del caso 10: acepta cifras y palabras (falso negativo con «ciento cuarenta y cuatro»).
@@ -603,7 +625,8 @@ class Tee:
 class Entorno:
     """Estado global del nivel 2: módulos cargados, grabadoras de teclado/herramientas, recursos propios."""
     def __init__(self):
-        import win32gui, win32con, win32process
+        import pywintypes, win32gui, win32con, win32process
+        self.pywintypes = pywintypes
         self.win32gui, self.win32con, self.win32process = win32gui, win32con, win32process
         log("Cargando cerebro (≈1 min la primera vez: sentence-transformers)...")
         t0 = time.time()
@@ -620,7 +643,9 @@ class Entorno:
         self.procs: list[subprocess.Popen] = []
         self.propios: set[str] = set()        # rutas que el script creó (únicas que puede borrar)
         self.carpetas: set[str] = set()       # carpetas temporales que el script creó (con prefijo, bajo %TEMP%)
-        self.escritorio = Path(control_sistema._carpeta_conocida("desktop"))
+        self.sondear = False                  # diagnóstico: tras cada BM_CLICK, muestrear las ventanas del proceso
+        self.sondas: list[dict] = []
+        self.escritorio =Path(control_sistema._carpeta_conocida("desktop"))
         self.docs = Path(control_sistema._carpeta_conocida("docs"))
         self._instalar_grabadoras()
 
@@ -645,6 +670,8 @@ class Entorno:
         def envoltura_pm(h, msg, w, l, _o=original_pm):
             if msg in (wm_close, bm_click):
                 self.mensajes.append((time.monotonic(), "WM_CLOSE" if msg == wm_close else "BM_CLICK", h))
+            if msg == bm_click and self.sondear:
+                self._iniciar_sonda(h)
             return _o(h, msg, w, l)
         self.win32gui.PostMessage = envoltura_pm
         original_pb = self.cs._pulsar_boton
@@ -653,6 +680,64 @@ class Entorno:
             self.botones.append((clave, r))
             return r
         self.cs._pulsar_boton = envoltura_pb
+
+    # ---- Diagnóstico de ventanas tras un clic ----
+    def _ventanas_pid(self, pid: int) -> frozenset:
+        """Ventanas visibles de nivel superior del proceso: {(clase, título, tiene_Edit)}. Solo lectura."""
+        res = set()
+        def cb(h, _):
+            try:
+                if self.win32gui.IsWindowVisible(h) and self.win32process.GetWindowThreadProcessId(h)[1] == pid:
+                    res.add((self.win32gui.GetClassName(h), self.win32gui.GetWindowText(h),
+                             bool(self.cs._hijos_clase(h, "Edit"))))
+            except self.pywintypes.error:
+                return True   # la ventana desapareció durante la enumeración
+            return True
+        self.win32gui.EnumWindows(cb, None)
+        return frozenset(res)
+
+    def _iniciar_sonda(self, boton: int):
+        """Tras un BM_CLICK sobre un botón de un Bloc de notas lanzado por el script: durante SONDEO_DIALOGO_S, cada
+        100 ms, anota cuándo aparecen/desaparecen ventanas del proceso (clase y título). Solo observa."""
+        try:
+            pid = self.win32process.GetWindowThreadProcessId(boton)[1]
+            texto = self.win32gui.GetWindowText(boton)
+        except self.pywintypes.error as e:
+            log(f"[aviso] sonda: no pude leer el botón {boton}: {e}")
+            return
+        if pid not in {p.pid for p in self.procs}:
+            return
+        sonda = {"n": len(self.sondas) + 1, "boton": texto, "muestras": [], "error": ""}
+
+        def muestrear():
+            t0 = time.monotonic()
+            previo = None
+            try:
+                while time.monotonic() - t0 < SONDEO_DIALOGO_S:
+                    v = self._ventanas_pid(pid)
+                    if v != previo:
+                        sonda["muestras"].append((int((time.monotonic() - t0) * 1000), v))
+                        previo = v
+                    time.sleep(SONDEO_INTERVALO_S)
+            except self.pywintypes.error as e:
+                sonda["error"] = str(e)
+
+        sonda["hilo"] = threading.Thread(target=muestrear, daemon=True)
+        self.sondas.append(sonda)
+        sonda["hilo"].start()
+
+    @staticmethod
+    def formatear_sonda(s: dict) -> str:
+        partes, previo = [], frozenset()
+        for t, v in s["muestras"]:
+            cambios = ([f"+{c} {ti!r}{' [Edit]' if e else ''}" for c, ti, e in sorted(v - previo)]
+                       + [f"-{c} {ti!r}" for c, ti, _e in sorted(previo - v)])
+            partes.append(f"t={t}ms {' '.join(cambios)}")
+            previo = v
+        ultimo = s["muestras"][-1][0] if s["muestras"] else 0
+        return (f"[diag tras clic #{s['n']} en {s['boton']!r}] " + "; ".join(partes)
+                + f"; sin más cambios hasta los {SONDEO_DIALOGO_S * 1000:.0f} ms (último cambio a {ultimo} ms)"
+                + (f"; error: {s['error']}" if s["error"] else ""))
 
     # ---- Bloc de notas ----
     def ventanas_bloc(self) -> list[int]:
@@ -769,6 +854,8 @@ class Contexto:
         self.t_total = 0.0
         self.diag: list[str] = []
         self.diag_cierre = ""            # diagnóstico del primer comando de cierre (se agrega al detalle del caso)
+        self.diag_clics = ""             # ventanas del proceso tras cada clic (casos 4 y 6)
+        self.sonda_ini = len(env.sondas)
         self.dialogo_existio = False     # ¿apareció realmente el diálogo tras pedir el cierre?
         self.teclas_ini = len(env.teclas)
         self.herr_ini = len(env.herramientas)
@@ -869,6 +956,13 @@ class Contexto:
         if ESPERAR_DIALOGO:   # con --respuesta-inmediata la foto en t=0 puede no verlo sin que sea un fallo
             self.verificar(self.dialogo_existio, "tras pedir el cierre NO existe el diálogo de confirmación")
         return r1
+
+    def finalizar_sondas(self):
+        """Espera a que terminen los muestreos de este caso y arma el diagnóstico de ventanas tras cada clic."""
+        propias = self.env.sondas[self.sonda_ini:]
+        for s in propias:
+            s["hilo"].join(SONDEO_DIALOGO_S + 2)
+        self.diag_clics = " | ".join(Entorno.formatear_sonda(s) for s in propias)
 
     def botones_pulsados(self) -> list[tuple]:
         """[(acción, resultado)] de los _pulsar_boton de producción durante este caso."""
@@ -1100,6 +1194,7 @@ def casos_nivel2() -> list[tuple]:
 
 def ejecutar_caso(env: Entorno, etiqueta: str, nombre: str, fn, args: tuple) -> tuple[dict, Contexto]:
     limpiar_estado(env)
+    env.sondear = etiqueta in ETIQUETAS_SONDEO   # solo los casos de guardado en dos pasos: el 4 (falla) y el 6 (control)
     args = tuple(env.escritorio if a == "ESCRITORIO" else env.docs if a == "DOCUMENTOS" else a for a in args)
     ctx = Contexto(env)
     caja: dict = {}
@@ -1116,10 +1211,12 @@ def ejecutar_caso(env: Entorno, etiqueta: str, nombre: str, fn, args: tuple) -> 
     hilo.join(TIMEOUT_CASO_S)
     dt = time.time() - t0
     def det(base: str) -> str:
-        """Detalle del caso + diagnóstico del cierre (siempre presente, también en OK)."""
-        return base + (" || " + ctx.diag_cierre if ctx.diag_cierre else "")
+        """Detalle del caso + diagnósticos (cierre y ventanas tras los clics), siempre presentes, también en OK."""
+        return base + "".join(" || " + d for d in (ctx.diag_cierre, ctx.diag_clics) if d)
 
     try:
+        if env.sondear:
+            ctx.finalizar_sondas()
         if hilo.is_alive():
             return fila(etiqueta, nombre, "TIMEOUT", det(f"superó {TIMEOUT_CASO_S} s"), dt), ctx
         if "exc" in caja:
@@ -1160,6 +1257,8 @@ def nivel2(solo_caso: int | None) -> tuple[list[dict], list[str]]:
             log(f"    -> {f['res']} ({f['t']:.1f} s) {f['detalle'].split(' || ')[0][:100]}")
             if ctx.diag_cierre:
                 log(f"       {ctx.diag_cierre[:300]}")
+            if ctx.diag_clics:
+                log(f"       {ctx.diag_clics[:600]}")
             if etiqueta == "9":
                 diag = ctx.diag
     finally:
