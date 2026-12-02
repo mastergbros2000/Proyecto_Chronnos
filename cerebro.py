@@ -45,6 +45,7 @@ from control_sistema import (
     reiniciar_frases_no_entendidas,
     MAX_FRASES_NO_ENTENDIDAS,
     obtener_ultima_ruta_guardada,
+    PREGUNTA_GUARDADO,
     obtener_especificaciones_hardware
 )
 from navegador_web import (
@@ -244,7 +245,7 @@ def _armar_prompt_sistema_actualizado() -> str:
         f"Ventanas actualmente abiertas en el escritorio: {ventanas_str}.\n"
         f"- Para listar ventanas abiertas en detalle, invoca 'listar_ventanas_activas'.\n"
         f"- Para cerrar cualquier ventana específica o grupo de ventanas, invoca 'cerrar_ventana_especifica' o 'cerrar_grupo_ventanas'.\n"
-        f"- Ante un retorno de 'REQUIERE_CONFIRMACION_GUARDADO', pregunta al usuario si desea Guardar, No guardar / Descartar o Cancelar.\n"
+        f"- Ante un retorno de 'REQUIERE_CONFIRMACION_GUARDADO', pregunta al usuario exactamente: «¿Quieres guardar los cambios, descartarlos o cancelar?» (sin barras ni símbolos).\n"
         f"- Cuando el usuario responda a esa pregunta con 'guardar', 'descartar', 'no guardar' o 'cancelar', invoca 'resolver_confirmacion_cierre'.\n"
         f"- NUNCA elijas tú 'descartar' ni afirmes que cerraste 'sin guardar': solo si el usuario lo dijo explícitamente; el sistema rechaza un descarte no confirmado.\n"
         f"- Ante 'REQUIERE_NOMBRE_GUARDADO', pregunta nombre y carpeta; al responder, invoca 'resolver_confirmacion_cierre' con accion 'guardar' y ruta_guardado con lo dicho. Dile al usuario la ruta completa que devuelva la herramienta.\n"
@@ -864,7 +865,7 @@ def _enrutar_guardado_pendiente(comando: str) -> str | None:
     elif registrar_frase_no_entendida() >= MAX_FRASES_NO_ENTENDIDAS:
         res_res = cancelar_cierre_automatico()   # la frase siguiente ya sigue su camino normal (no hay pendiente)
     else:
-        res_res = "No te entendí. ¿Deseas guardar los cambios, descartarlos o cancelar?"
+        res_res = f"No te entendí. {PREGUNTA_GUARDADO}"
     return res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
 
 def procesar_respuesta(comando):

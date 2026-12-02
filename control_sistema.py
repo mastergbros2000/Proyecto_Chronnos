@@ -360,7 +360,7 @@ def cerrar_ventana_especifica(nombre_o_patron: str) -> str:
         return f"He cerrado la ventana '{titulo}' exitosamente."
     if estado == "dialogo":
         _fijar_pendiente(hwnd, pid, titulo)
-        return f"REQUIERE_CONFIRMACION_GUARDADO: La ventana '{titulo}' contiene cambios sin guardar. ¿Deseas Guardar, No guardar / Descartar o Cancelar?"
+        return f"REQUIERE_CONFIRMACION_GUARDADO: La ventana '{titulo}' contiene cambios sin guardar. {PREGUNTA_GUARDADO}"
 
     # Segundo intento con Alt+F4 solo si el foco está realmente en la ventana objetivo
     # (si SetForegroundWindow falló, Alt+F4 cerraría otra ventana, p. ej. VS Code).
@@ -372,7 +372,7 @@ def cerrar_ventana_especifica(nombre_o_patron: str) -> str:
         return f"He cerrado la ventana '{titulo}' exitosamente."
     if estado == "dialogo":
         _fijar_pendiente(hwnd, pid, titulo)
-        return f"REQUIERE_CONFIRMACION_GUARDADO: La ventana '{titulo}' contiene cambios sin guardar. ¿Deseas Guardar, No guardar / Descartar o Cancelar?"
+        return f"REQUIERE_CONFIRMACION_GUARDADO: La ventana '{titulo}' contiene cambios sin guardar. {PREGUNTA_GUARDADO}"
 
     return f"He enviado la orden de cierre para '{titulo}'."
 
@@ -417,6 +417,9 @@ def cerrar_grupo_ventanas(nombre_o_patron: str) -> str:
 # encuentra el diálogo o el botón, se informa y NO se pulsa ninguna tecla.
 # -------------------------------------------------------------------------
 
+# Pregunta de confirmación: sin '/' ni paréntesis (el TTS lee la barra como «barra diagonal»).
+PREGUNTA_GUARDADO = "¿Quieres guardar los cambios, descartarlos o cancelar?"
+
 _ESTADO_LOCK = threading.Lock()
 _CIERRE_PENDIENTE: dict | None = None   # {hwnd, pid, titulo, fase: 'confirmar'|'nombre', dialogo, ts}
 _ULTIMA_RUTA_GUARDADA = ""
@@ -432,7 +435,7 @@ _BOTONES = {
 # Cada mensaje de error con la confirmación aún abierta repite la pregunta: así el enrutador de cerebro.py
 # (que exige esas frases en el último turno del asistente) sigue interpretando la siguiente respuesta del usuario.
 _SUFIJO_PENDIENTE = {
-    "confirmar": " Sigue pendiente: ¿deseas guardar los cambios, descartarlos o cancelar?",
+    "confirmar": f" Sigue pendiente: {PREGUNTA_GUARDADO}",
     "nombre": " Sigue pendiente: ¿con qué nombre lo guardo?",
 }
 

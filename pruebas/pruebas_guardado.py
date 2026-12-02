@@ -488,7 +488,8 @@ def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
     cerebro.py extraído por AST, conectado a control_sistema con ventanas simuladas)."""
     for n in ("estado_guardado_pendiente", "pendiente_obsoleto", "resolver_confirmacion_cierre",
               "autorizar_descarte_por_usuario", "cancelar_pendiente_por_orden", "cancelar_cierre_automatico",
-              "registrar_frase_no_entendida", "reiniciar_frases_no_entendidas", "MAX_FRASES_NO_ENTENDIDAS"):
+              "registrar_frase_no_entendida", "reiniciar_frases_no_entendidas", "MAX_FRASES_NO_ENTENDIDAS",
+              "PREGUNTA_GUARDADO"):
         ns[n] = getattr(cs, n)
     enrutar = ns["_enrutar_guardado_pendiente"]
     estado = {"abierta": True, "acciones": [], "guardar": []}
@@ -595,6 +596,25 @@ def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
         cs._limpiar_pendiente()
         cs._DESCARTE_AUTORIZADO_TS = 0.0
 
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
+def _nivel1_texto_confirmacion(filas: list[dict], cs, k: int) -> int:
+    """Punto 6: el texto hablado de la confirmación no contiene '/' (el TTS lo lee «barra diagonal») y es el pedido."""
+    src_cerebro = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
+    pruebas = [
+        ("pregunta de confirmación = «¿Quieres guardar los cambios, descartarlos o cancelar?»",
+         cs.PREGUNTA_GUARDADO == "¿Quieres guardar los cambios, descartarlos o cancelar?", cs.PREGUNTA_GUARDADO),
+        ("la pregunta no contiene '/' ni '\'", "/" not in cs.PREGUNTA_GUARDADO and "\\" not in cs.PREGUNTA_GUARDADO, ""),
+        ("el sufijo 'Sigue pendiente' usa la misma pregunta", cs.PREGUNTA_GUARDADO in cs._SUFIJO_PENDIENTE["confirmar"],
+         cs._SUFIJO_PENDIENTE["confirmar"]),
+        ("ningún texto del flujo conserva «No guardar / Descartar»",
+         "No guardar / Descartar" not in src_cerebro
+         and "No guardar / Descartar" not in (RAIZ / "control_sistema.py").read_text(encoding="utf-8"), ""),
+    ]
     for nombre, ok, detalle in pruebas:
         k += 1
         filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
@@ -764,6 +784,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_limpieza(filas, k)
     k = _nivel1_formato_sonda(filas, k)
     k = _nivel1_rutas_en_voz(filas, ns, k)
+    k = _nivel1_texto_confirmacion(filas, cs, k)
 
     # Criterio de «coherente» del caso 10: acepta cifras y palabras (falso negativo con «ciento cuarenta y cuatro»).
     for resp, n, esp in CASOS_NUMERO:
@@ -1140,7 +1161,7 @@ class Contexto:
         h0, m0 = len(self.env.herramientas), len(self.env.mensajes)
         r1 = self.pc(FRASE_CERRAR)
         self.diagnosticar_cierre(bloc, h0, m0)
-        self.verificar("cambios sin guardar" in r1.lower() or "deseas guardar" in r1.lower(),
+        self.verificar("cambios sin guardar" in r1.lower() or "quieres guardar" in r1.lower(),
                        f"el cierre no pidió confirmación: {r1[:100]}")
         self.verificar(bloc.vivo(), "el Bloc de notas se cerró antes de confirmar")
         if ESPERAR_DIALOGO:   # con --respuesta-inmediata la foto en t=0 puede no verlo sin que sea un fallo
@@ -1274,7 +1295,7 @@ def caso_ambiguo(ctx: Contexto):
     ctx.pedir_cierre(bloc)
     r2 = ctx.pc("mmm no sé")
     time.sleep(1.0)
-    ctx.verificar("no te entendí" in r2.lower() or "deseas guardar" in r2.lower(), f"no repreguntó: {r2[:100]}")
+    ctx.verificar("no te entendí" in r2.lower() or "quieres guardar" in r2.lower(), f"no repreguntó: {r2[:100]}")
     ctx.verificar(bloc.vivo(), "la ventana debía seguir abierta")
     if bloc.vivo():
         ctx.verificar(bloc.contenido() == TEXTO_BASE, f"el documento cambió: {bloc.contenido()!r}")
