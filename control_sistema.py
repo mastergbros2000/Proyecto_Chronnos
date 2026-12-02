@@ -801,20 +801,94 @@ def _editor_nombre(dialogo: int) -> int:
             return h
     return 0
 
+_ESPERA_GUARDAR_COMO_S = 10.0   # 'Guardar como' en frío puede tardar bastante más que el cierre de una ventana
+
+def _esperar_valor(funcion, max_s: float, intervalo: float = 0.1):
+    """Llama a funcion() cada intervalo hasta que devuelva algo verdadero o pasen max_s; devuelve el último valor."""
+    limite = time.time() + max_s
+    while True:
+        v = funcion()
+        if v or time.time() >= limite:
+            return v
+        time.sleep(intervalo)
+
+def _otras_ventanas_visibles(hwnd: int, pid: int, excluir=()) -> list[int]:
+    """Ventanas visibles de nivel superior del proceso (cualquier clase), salvo la principal y las excluidas."""
+    res = []
+    def _cb(h, _):
+        try:
+            if h != hwnd and h not in excluir and win32gui.IsWindowVisible(h):
+                if win32process.GetWindowThreadProcessId(h)[1] == pid:
+                    res.append(h)
+        except win32gui.error:
+            pass   # la ventana desapareció durante la enumeración
+        return True
+    try:
+        win32gui.EnumWindows(_cb, None)
+    except win32gui.error as e:
+        print(f"[Diálogo: error al enumerar ventanas del proceso]: {e}")
+    return res
+
+def _buscar_guardar_como(hwnd: int, pid: int, excluir=()) -> int:
+    """'Guardar como': ventana visible del proceso, de CUALQUIER clase o título, con un control Edit. 0 si no hay.
+    No depende de que sea un #32770 ni de su título (que cambia con el idioma y la versión)."""
+    for h in _otras_ventanas_visibles(hwnd, pid, excluir):
+        if _hijos_clase(h, "Edit"):
+            return h
+    return 0
+
+def _describir_ventanas(hwnd: int, pid: int) -> str:
+    try:
+        return "; ".join(f"{win32gui.GetClassName(h)} '{win32gui.GetWindowText(h)}'"
+                         for h in _otras_ventanas_visibles(hwnd, pid)) or "ninguna"
+    except win32gui.error as e:
+        return f"(no pude listarlas: {e})"
+
+def _es_sin_titulo(titulo: str) -> bool:
+    """¿El documento aún no tiene nombre? ('*Sin título: Bloc de notas', 'Untitled - Notepad')."""
+    t = _norm_boton((titulo or "").lstrip("* "))
+    return t.startswith("sin titulo") or t.startswith("untitled")
+
+def _localizar_guardar_como(pend: dict) -> tuple[int, str]:
+    """Busca 'Guardar como' esperando hasta ~10 s. Si no aparece y NO hay ninguna otra ventana del proceso, hace UN
+    reintento: reenvía WM_CLOSE y pulsa 'Guardar' en la confirmación (el primer clic pudo no registrarse).
+    Devuelve (hwnd | 0, descripción de las ventanas del proceso si falló). Sin teclado."""
+    hwnd, pid = pend["hwnd"], pend["pid"]
+    dlg = _esperar_valor(lambda: _buscar_guardar_como(hwnd, pid), _ESPERA_GUARDAR_COMO_S)
+    if dlg:
+        return dlg, ""
+    if _otras_ventanas_visibles(hwnd, pid) or not _tiene_cambios_sin_guardar(hwnd):
+        return 0, _describir_ventanas(hwnd, pid)   # hay algo que no reconozco (o no hay nada que guardar): no se toca
+    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    conf = _esperar_dialogo(hwnd, pid)
+    if conf and _buscar_guardar_como(hwnd, pid, excluir=(conf,)) == 0 and _pulsar_boton(conf, "guardar") != "sin_boton":
+        dlg = _esperar_valor(lambda: _buscar_guardar_como(hwnd, pid, excluir=(conf,)), 5.0)
+        if dlg:
+            return dlg, ""
+    return 0, _describir_ventanas(hwnd, pid)
+
 def _completar_guardar_como(pend: dict, destino: str) -> str:
-    """Escribe el nombre con WM_SETTEXT y pulsa 'Guardar' con BM_CLICK. Devuelve la ruta completa. Sin teclado."""
+    """Escribe el nombre con WM_SETTEXT y pulsa 'Guardar' con BM_CLICK. Devuelve la ruta completa. Sin teclado.
+    Con carpeta y sin nombre recuerda la carpeta y pregunta el nombre (fase 'nombre') sin necesitar aún el diálogo:
+    éste se localiza, con espera, solo cuando llega el nombre."""
     global _ULTIMA_RUTA_GUARDADA
     dlg = pend.get("dialogo", 0)
-    if not _visible(dlg):
-        _limpiar_pendiente()
-        return "El diálogo 'Guardar como' ya no está abierto. No he pulsado nada."
     carpeta, nombre = _interpretar_destino(destino)
     carpeta = carpeta or pend.get("carpeta") or None   # carpeta dicha en un turno anterior
     if not nombre:
-        _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre", dialogo=dlg, carpeta=carpeta or "")
+        _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre",
+                         dialogo=dlg if _visible(dlg) else 0, carpeta=carpeta or "")
         if carpeta:
             return f"REQUIERE_NOMBRE_GUARDADO: ¿Con qué nombre lo guardo en {carpeta}?"
         return _MSG_PEDIR_NOMBRE
+    if not _visible(dlg):
+        dlg, ventanas = _localizar_guardar_como(pend)
+        if not dlg:
+            _limpiar_pendiente()
+            return (f"No apareció el diálogo 'Guardar como' (esperé {_ESPERA_GUARDAR_COMO_S:.0f} s; ventanas del "
+                    f"proceso: {ventanas}). No he guardado nada; pídeme cerrar el documento de nuevo.")
+        _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre", dialogo=dlg, carpeta=carpeta or "")
+        pend = _leer_pendiente()
     carpeta = carpeta or _carpeta_conocida("docs")
     if not os.path.isdir(carpeta):
         return f"La carpeta '{carpeta}' no existe. Dime otra carpeta; no he guardado nada."
@@ -867,10 +941,10 @@ def guardar_y_cerrar(ruta_o_nombre: str = None) -> str:
     def _evaluar():
         if not _ventana_sigue_abierta(pend["hwnd"]):
             return True
-        for d in _dialogos_del_proceso(pend["pid"], excluir=(confirm,)):
-            if _hijos_clase(d, "Edit"):
-                resultado["d"] = d
-                return True
+        d = _buscar_guardar_como(pend["hwnd"], pend["pid"], excluir=(confirm,))   # cualquier clase/título con un Edit
+        if d:
+            resultado["d"] = d
+            return True
         return False
     # 'Guardar como' (o el cierre de la ventana) puede tardar en aparecer tras el clic: se espera hasta ~3 s,
     # consultando cada 100 ms, ANTES de decidir (con 2.5 s/0.15 s un arranque en frío daba un falso 'sigue abierta').
@@ -882,6 +956,13 @@ def guardar_y_cerrar(ruta_o_nombre: str = None) -> str:
     if not _ventana_sigue_abierta(pend["hwnd"]):
         _limpiar_pendiente()
         return f"He guardado los cambios y cerrado '{pend['titulo']}'."
+    if _es_sin_titulo(pend["titulo"]):
+        # Documento sin nombre: tras 'Guardar' SOLO puede venir 'Guardar como'; si aún no lo vemos (arranque en
+        # frío) se pasa igualmente a la fase 'nombre' (con la carpeta dicha, si la hubo): se pregunta el nombre y
+        # el diálogo se localiza, con espera y un reintento, cuando llegue. Antes el pendiente quedaba en
+        # 'confirmar' y el nombre del archivo recibía 'No te entendí'.
+        _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre", dialogo=0)
+        return _completar_guardar_como(_leer_pendiente(), ruta_o_nombre)
     # No se pierde el estado: el pendiente sigue vivo (sin diálogo guardado), así que la siguiente respuesta del
     # usuario vuelve a este flujo y _actuar_en_dialogo reenviará WM_CLOSE para recuperar el diálogo.
     _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"])

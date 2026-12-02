@@ -247,8 +247,7 @@ def _nivel1_regla_descarte(filas: list[dict], cs, k: int) -> int:
 def _nivel1_espera_guardar_como(filas: list[dict], cs, k: int) -> int:
     """Tras pulsar 'Guardar' se espera hasta ~3 s a 'Guardar como' (antes 2.5 s: falso 'sigue abierta' en frío)
     y, si no aparece, el estado pendiente NO se pierde. Determinista: ventanas simuladas, restauradas siempre."""
-    nombres = ("_actuar_en_dialogo", "_ventana_sigue_abierta", "_dialogos_del_proceso", "_hijos_clase",
-               "_completar_guardar_como")
+    nombres = ("_actuar_en_dialogo", "_ventana_sigue_abierta", "_buscar_guardar_como", "_completar_guardar_como")
     original = {n: getattr(cs, n) for n in nombres}
     inicio = {"t": 0.0, "aparece_en": 0.0}   # aparece_en < 0 -> nunca
 
@@ -257,16 +256,15 @@ def _nivel1_espera_guardar_como(filas: list[dict], cs, k: int) -> int:
         p["dialogo"] = 5
         return p, None
 
-    def dialogos(pid, excluir=()):
+    def guardar_como(hwnd, pid, excluir=()):
         a = inicio["aparece_en"]
-        return [77] if a >= 0 and time.time() - inicio["t"] >= a else []
+        return 77 if a >= 0 and time.time() - inicio["t"] >= a else 0
 
     pruebas = []
     try:
         cs._actuar_en_dialogo = actuar
         cs._ventana_sigue_abierta = lambda h: True
-        cs._dialogos_del_proceso = dialogos
-        cs._hijos_clase = lambda d, clase: [(1, "")] if clase == "Edit" else []
+        cs._buscar_guardar_como = guardar_como
         cs._completar_guardar_como = lambda pend, destino: "COMPLETADO"
 
         for etiqueta, aparece, esperado in (("'Guardar como' aparece a los 2.7 s (antes se rendía a 2.5 s)", 2.7, "COMPLETADO"),
@@ -288,6 +286,125 @@ def _nivel1_espera_guardar_como(filas: list[dict], cs, k: int) -> int:
         for n, f in original.items():
             setattr(cs, n, f)
         cs._limpiar_pendiente()
+
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
+def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
+    """Caso 4 en vivo: «guárdalos en el escritorio» (carpeta sin nombre) con 'Guardar como' sin aparecer aún.
+    Antes el pendiente quedaba en 'confirmar' ('No te entendí' al decir el nombre). Ahora pasa a 'nombre' con la
+    carpeta fijada, y el diálogo se localiza (con espera y un reintento) al llegar el nombre. Ventanas simuladas;
+    la carpeta 'Escritorio' se sustituye por una temporal y se borra lo creado."""
+    carpeta_tmp = tempfile.gettempdir()
+    ruta_creada = os.path.join(carpeta_tmp, PREFIJO + "l1_sin_titulo.txt")
+    nombres = ("_actuar_en_dialogo", "_ventana_sigue_abierta", "_buscar_guardar_como", "_otras_ventanas_visibles",
+               "_tiene_cambios_sin_guardar", "_esperar_dialogo", "_pulsar_boton", "_editor_nombre",
+               "_leer_texto_control", "_carpeta_conocida", "_describir_ventanas",
+               "_ESPERA_DIALOGO_S", "_ESPERA_GUARDAR_COMO_S")
+    original = {n: getattr(cs, n) for n in nombres}
+    sm_orig, pm_orig = cs.win32gui.SendMessage, cs.win32gui.PostMessage
+    e = {"aparece": False, "cierres": 0, "texto": "", "ventanas": []}
+
+    def actuar(clave):
+        p = cs._leer_pendiente()
+        p["dialogo"] = 5
+        return p, None
+
+    def pulsar(dlg, clave):
+        if dlg == 88 and clave == "guardar":      # 'Guardar' de 'Guardar como': crea el archivo (simulado)
+            Path(ruta_creada).write_text("x", encoding="utf-8")
+        if dlg == 55 and clave == "guardar":      # 'Guardar' de la confirmación reenviada: ahora sí abre 'Guardar como'
+            e["aparece"] = True
+        return "ok"
+
+    def post(h, msg, w, l):
+        if msg == cs.win32con.WM_CLOSE:
+            e["cierres"] += 1                     # el reintento reenvía el cierre; la confirmación (55) se simula aparte
+
+    def sendmsg(h, msg, w, l):
+        if msg == cs.win32con.WM_SETTEXT:
+            e["texto"] = l
+
+    def preparar(aparece_tras_reintento: bool, ventanas=()):
+        e.update(aparece=not aparece_tras_reintento, cierres=0, texto="", ventanas=list(ventanas))
+        cs._fijar_pendiente(1, 1, "*Sin título: Bloc de notas")
+
+    pruebas = []
+    try:
+        cs._actuar_en_dialogo = actuar
+        cs._ventana_sigue_abierta = lambda h: True
+        cs._buscar_guardar_como = lambda h, p, excluir=(): 88 if e["aparece"] else 0
+        cs._otras_ventanas_visibles = lambda h, p, excluir=(): list(e["ventanas"])
+        cs._tiene_cambios_sin_guardar = lambda h: True
+        cs._esperar_dialogo = lambda h, p, max_s=3.0, intervalo=0.1: 55
+        cs._pulsar_boton = pulsar
+        cs._editor_nombre = lambda d: 9
+        cs._leer_texto_control = lambda h: e["texto"]
+        cs._carpeta_conocida = lambda clave: carpeta_tmp
+        cs._describir_ventanas = lambda h, p: "Desconocida 'Raro'"
+        cs._ESPERA_DIALOGO_S = 0.3
+        cs._ESPERA_GUARDAR_COMO_S = 0.3
+        cs.win32gui.SendMessage, cs.win32gui.PostMessage = sendmsg, post
+
+        # 1) Caso 4: carpeta sin nombre, 'Guardar como' aún no visible tras el clic -> pregunta el nombre (fase 'nombre').
+        preparar(aparece_tras_reintento=False)
+        e["aparece"] = False
+        r = cs.guardar_y_cerrar("guárdalos en el escritorio")
+        p = cs._leer_pendiente() or {}
+        pruebas.append(("carpeta sin nombre y 'Guardar como' aún no visible: pasa a fase 'nombre' con la carpeta",
+                        "con qué nombre" in r.lower() and p.get("fase") == "nombre" and p.get("carpeta") == carpeta_tmp,
+                        f"fase={p.get('fase')} carpeta={p.get('carpeta')} r={r[:60]}"))
+
+        # 2) Llega el nombre y 'Guardar como' ya aparece: se completa con la ruta completa (sin 'No te entendí').
+        e["aparece"] = True
+        r = cs.guardar_y_cerrar(PREFIJO + "l1_sin_titulo")
+        pruebas.append(("al llegar el nombre localiza 'Guardar como' y guarda con la carpeta fijada",
+                        r == f"He guardado el documento en la ruta {os.path.normpath(ruta_creada)}."
+                        and os.path.normcase(e["texto"]) == os.path.normcase(os.path.normpath(ruta_creada))
+                        and cs.estado_guardado_pendiente() is None,
+                        f"r={r[:70]} texto={e['texto'][-40:]}"))
+        if os.path.isfile(ruta_creada):
+            os.remove(ruta_creada)
+
+        # 3) 'Guardar como' no aparece y no hay otras ventanas: UN reintento (WM_CLOSE + Guardar) y entonces sí.
+        preparar(aparece_tras_reintento=True)
+        r = cs.guardar_y_cerrar(f"en el escritorio como {PREFIJO}l1_sin_titulo")
+        pruebas.append(("sin 'Guardar como' ni otras ventanas: un único reintento (WM_CLOSE + Guardar) y guarda",
+                        r.startswith("He guardado el documento en la ruta") and e["cierres"] == 1,
+                        f"cierres={e['cierres']} r={r[:60]}"))
+        if os.path.isfile(ruta_creada):
+            os.remove(ruta_creada)
+
+        # 4) Hay una ventana que no se reconoce: NO se reenvía nada, se limpia el pendiente y se describen las ventanas.
+        preparar(aparece_tras_reintento=False, ventanas=[123])
+        e["aparece"] = False
+        r = cs.guardar_y_cerrar(f"en el escritorio como {PREFIJO}l1_sin_titulo")
+        pruebas.append(("ventana no reconocida: no reenvía cierre, describe las ventanas y no deja el estado atrapado",
+                        "No apareció" in r and "Desconocida 'Raro'" in r and e["cierres"] == 0
+                        and cs.estado_guardado_pendiente() is None, f"cierres={e['cierres']} r={r[:80]}"))
+
+        # 5) Un documento CON nombre sigue el camino anterior (no pasa a 'nombre'): conserva el pendiente en 'confirmar'.
+        cs._fijar_pendiente(1, 1, "notas.txt - Bloc de notas")
+        e.update(aparece=False, ventanas=[])
+        r = cs.guardar_y_cerrar()
+        pruebas.append(("documento con nombre y sin 'Guardar como': sigue pendiente en 'confirmar' (camino anterior)",
+                        cs.estado_guardado_pendiente() == "confirmar" and "sigue abierta" in r, r[:70]))
+
+        # 6) Detección de documento sin título.
+        casos = {"*Sin título: Bloc de notas": True, "Sin título - Bloc de notas": True, "*Untitled - Notepad": True,
+                 "notas.txt - Bloc de notas": False, "*informe.txt: Bloc de notas": False}
+        malos = {t: cs._es_sin_titulo(t) for t, esp in casos.items() if cs._es_sin_titulo(t) != esp}
+        pruebas.append(("_es_sin_titulo distingue documentos sin nombre", not malos, f"errores={malos}"))
+    finally:
+        for n, f in original.items():
+            setattr(cs, n, f)
+        cs.win32gui.SendMessage, cs.win32gui.PostMessage = sm_orig, pm_orig
+        cs._limpiar_pendiente()
+        if os.path.isfile(ruta_creada):
+            os.remove(ruta_creada)
 
     for nombre, ok, detalle in pruebas:
         k += 1
@@ -570,6 +687,7 @@ def nivel1() -> list[dict]:
 
     k = _nivel1_regla_descarte(filas, cs, k)
     k = _nivel1_espera_guardar_como(filas, cs, k)
+    k = _nivel1_guardar_sin_titulo(filas, cs, k)
     k = _nivel1_enrutador(filas, cs, ns, k)
     k = _nivel1_limpieza(filas, k)
     k = _nivel1_formato_sonda(filas, k)
