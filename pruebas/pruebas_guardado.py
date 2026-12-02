@@ -315,7 +315,7 @@ def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
 
     def pulsar(dlg, clave):
         if dlg == 88 and clave == "guardar":      # 'Guardar' de 'Guardar como': crea el archivo (simulado)
-            Path(ruta_creada).write_text("x", encoding="utf-8")
+            Path(e.get("crear") or ruta_creada).write_text("x", encoding="utf-8")
         if dlg == 55 and clave == "guardar":      # 'Guardar' de la confirmación reenviada: ahora sí abre 'Guardar como'
             e["aparece"] = True
         return "ok"
@@ -400,6 +400,32 @@ def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
                  "notas.txt - Bloc de notas": False, "*informe.txt: Bloc de notas": False}
         malos = {t: cs._es_sin_titulo(t) for t, esp in casos.items() if cs._es_sin_titulo(t) != esp}
         pruebas.append(("_es_sin_titulo distingue documentos sin nombre", not malos, f"errores={malos}"))
+
+        # 7) Punto 4: 'quién soy 2.0' ya no cuenta '.0' como extensión; y si la app añade .txt por su cuenta,
+        #    se verifica con y sin .txt y se reporta la ruta que REALMENTE existe.
+        nombre_raro = PREFIJO + "l1_ext.docx"          # extensión conocida: se respeta; la app «añade» .txt
+        real_esperada = os.path.normpath(os.path.join(carpeta_tmp, nombre_raro + ".txt"))
+        e["crear"] = real_esperada
+        preparar(aparece_tras_reintento=False)
+        e["aparece"] = True
+        r = cs.guardar_y_cerrar(f"en el escritorio como {nombre_raro}")
+        pruebas.append(("la app añadió .txt por su cuenta: reporta la ruta que existe (con .txt) y no un falso error",
+                        r == f"He guardado el documento en la ruta {real_esperada}."
+                        and cs.obtener_ultima_ruta_guardada() == real_esperada, f"r={r[-70:]}"))
+        if os.path.isfile(real_esperada):
+            os.remove(real_esperada)
+        e["crear"] = None
+        ruta_pedida = os.path.normpath(os.path.join(carpeta_tmp, PREFIJO + "l1_nada.docx"))
+        preparar(aparece_tras_reintento=False)
+        e["aparece"] = True
+        cs._fijar_pendiente(1, 1, "*Sin título: Bloc de notas")
+        e["crear"] = os.path.join(carpeta_tmp, PREFIJO + "otro_nombre.txt")   # la app guarda con OTRO nombre: no se acepta
+        r = cs.guardar_y_cerrar(f"en el escritorio como {PREFIJO}l1_nada.docx")
+        pruebas.append(("si no existe ni la ruta pedida ni con .txt: avisa de verdad que no la encuentra",
+                        "no encuentro el archivo" in r and ruta_pedida in r, f"r={r[:90]}"))
+        if os.path.isfile(e["crear"]):
+            os.remove(e["crear"])
+        e["crear"] = None
     finally:
         for n, f in original.items():
             setattr(cs, n, f)
@@ -602,6 +628,48 @@ def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
     return k
 
 
+def _nivel1_extension_y_ruta_real(filas: list[dict], cs, k: int) -> int:
+    """Punto 4: «quién soy 2.0» guardó bien pero se buscó sin .txt. Se añade .txt salvo extensión conocida y se
+    verifica con y sin .txt."""
+    escritorio = cs._carpeta_conocida("desktop")
+    base = Path(tempfile.gettempdir())
+    creados = []
+    pruebas = []
+    try:
+        casos_nombre = {"quién soy 2.0": "quién soy 2.0.txt", "nota": "nota.txt", "informe.md": "informe.md",
+                        "datos.CSV": "datos.CSV", "script.py": "script.py", "registro.log": "registro.log",
+                        "config.json": "config.json", "v2.0": "v2.0.txt", "informe 3.5 final": "informe 3.5 final.txt",
+                        "ya.txt": "ya.txt", "punto.": "punto.txt"}
+        for entrada, esperado in casos_nombre.items():
+            obt = cs._sanear_nombre(entrada)
+            pruebas.append((f"nombre «{entrada}» -> «{esperado}»", obt == esperado, f"obtenido={obt}"))
+        obt = cs._interpretar_destino("guárdalo en el escritorio como quién soy 2.0")
+        pruebas.append(("destino «en el escritorio como quién soy 2.0» -> quién soy 2.0.txt",
+                        obt == (escritorio, "quién soy 2.0.txt"), f"obtenido={obt}"))
+
+        # Ruta real tras guardar: con y sin .txt.
+        con_txt = base / (PREFIJO + "real_a.v2.txt")
+        sin_txt = base / (PREFIJO + "real_b.v2")
+        ninguna = base / (PREFIJO + "real_c.v2")
+        creados += [con_txt, sin_txt]
+        con_txt.write_text("x", encoding="utf-8")
+        sin_txt.write_text("x", encoding="utf-8")
+        pruebas.append(("ruta real: pedida sin .txt pero la app creó .v2.txt -> devuelve la que existe",
+                        cs._ruta_guardada_real(str(base / (PREFIJO + "real_a.v2")), 0.3) == str(con_txt), ""))
+        pruebas.append(("ruta real: existe tal cual la pedida -> la devuelve",
+                        cs._ruta_guardada_real(str(sin_txt), 0.3) == str(sin_txt), ""))
+        pruebas.append(("ruta real: no existe ni con ni sin .txt -> None",
+                        cs._ruta_guardada_real(str(ninguna), 0.3) is None, ""))
+    finally:
+        for c in creados:
+            if c.is_file():
+                c.unlink()
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
 def _nivel1_texto_confirmacion(filas: list[dict], cs, k: int) -> int:
     """Punto 6: el texto hablado de la confirmación no contiene '/' (el TTS lo lee «barra diagonal») y es el pedido."""
     src_cerebro = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
@@ -785,6 +853,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_formato_sonda(filas, k)
     k = _nivel1_rutas_en_voz(filas, ns, k)
     k = _nivel1_texto_confirmacion(filas, cs, k)
+    k = _nivel1_extension_y_ruta_real(filas, cs, k)
 
     # Criterio de «coherente» del caso 10: acepta cifras y palabras (falso negativo con «ciento cuarenta y cuatro»).
     for resp, n, esp in CASOS_NUMERO:

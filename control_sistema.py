@@ -775,13 +775,39 @@ def _interpretar_destino(texto: str):
         nombre = t
     return carpeta, (_sanear_nombre(nombre) if nombre else None)
 
+# Extensiones que se respetan tal cual al guardar. Cualquier otro sufijo tras un punto ('quién soy 2.0' -> '0') es
+# parte del nombre, no una extensión, y se le añade .txt (antes '2.0' contaba como extensión y se buscaba sin .txt).
+_EXTENSIONES_CONOCIDAS = frozenset({
+    "txt", "md", "csv", "tsv", "log", "json", "xml", "yaml", "yml", "ini", "cfg", "conf", "toml", "rtf",
+    "py", "js", "ts", "html", "htm", "css", "bat", "cmd", "ps1", "sql", "java", "c", "cpp", "h", "cs", "sh",
+    "doc", "docx", "xls", "xlsx", "pdf", "odt",
+})
+
+def _tiene_extension_conocida(nombre: str) -> bool:
+    m = re.search(r"\.([A-Za-z0-9]+)$", nombre or "")
+    return bool(m) and m.group(1).lower() in _EXTENSIONES_CONOCIDAS
+
 def _sanear_nombre(nombre: str) -> str | None:
     n = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", nombre or "").strip(" .\t\"'")
     if not n:
         return None
-    if not re.search(r"\.\w{1,5}$", n):
+    if not _tiene_extension_conocida(n):
         n += ".txt"
     return n
+
+def _ruta_guardada_real(ruta: str, max_s: float = 2.0) -> str | None:
+    """Ruta que REALMENTE existe tras guardar: la pedida o la misma con .txt añadido (el Bloc de notas lo añade a
+    veces por su cuenta). Espera hasta max_s. None si no aparece ninguna de las dos."""
+    candidatas = [ruta] if ruta.lower().endswith(".txt") else [ruta, ruta + ".txt"]
+    encontrada = {"r": None}
+    def _existe() -> bool:
+        for c in candidatas:
+            if os.path.isfile(c):
+                encontrada["r"] = c
+                return True
+        return False
+    _esperar(_existe, max_s)
+    return encontrada["r"]
 
 def _leer_texto_control(h: int) -> str:
     """Texto de un control Edit de OTRO proceso con WM_GETTEXT (GetWindowText devuelve '' en esos controles)."""
@@ -939,10 +965,11 @@ def _completar_guardar_como(pend: dict, destino: str) -> str:
             return (f"Ya existe un archivo en {ruta}. No lo reemplacé. Dime otro nombre: ¿con qué nombre lo guardo?")
         return "Pulsé 'Guardar' pero el diálogo no respondió. Lo dejo como está." + sfx
 
-    if _esperar(lambda: os.path.isfile(ruta), 2.0):
-        _ULTIMA_RUTA_GUARDADA = ruta
+    real = _ruta_guardada_real(ruta)
+    if real:
+        _ULTIMA_RUTA_GUARDADA = real
         _limpiar_pendiente()
-        return f"He guardado el documento en la ruta {ruta}."
+        return f"He guardado el documento en la ruta {real}."
     return f"Pulsé 'Guardar' pero no encuentro el archivo en {ruta}."
 
 def guardar_y_cerrar(ruta_o_nombre: str = None) -> str:
