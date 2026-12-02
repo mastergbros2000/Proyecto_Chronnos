@@ -907,6 +907,10 @@ def _es_sin_titulo(titulo: str) -> bool:
     t = _norm_boton((titulo or "").lstrip("* "))
     return t.startswith("sin titulo") or t.startswith("untitled")
 
+def _es_guardar_como(dialogo: int) -> bool:
+    """¿Este diálogo es un 'Guardar como'? (tiene un cuadro Edit de UNA línea; la confirmación solo tiene botones)."""
+    return any(_es_edit_una_linea(e) for e, _ in _hijos_clase(dialogo, "Edit"))
+
 def _localizar_guardar_como(pend: dict) -> tuple[int, str]:
     """Busca 'Guardar como' esperando hasta ~10 s. Si no aparece y NO hay ninguna otra ventana del proceso, hace UN
     reintento: reenvía WM_CLOSE y pulsa 'Guardar' en la confirmación (el primer clic pudo no registrarse).
@@ -919,7 +923,13 @@ def _localizar_guardar_como(pend: dict) -> tuple[int, str]:
         return 0, _describir_ventanas(hwnd, pid)   # hay algo que no reconozco (o no hay nada que guardar): no se toca
     win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
     conf = _esperar_dialogo(hwnd, pid)
-    if conf and _buscar_guardar_como(hwnd, pid, excluir=(conf,)) == 0 and _pulsar_boton(conf, "guardar") != "sin_boton":
+    # 'Guardar como' pudo llegar tarde (justo durante la espera): se vuelve a buscar ANTES de pulsar nada.
+    tarde = _buscar_guardar_como(hwnd, pid)
+    if tarde:
+        return tarde, ""
+    # Jamás se pulsa 'Guardar' sin verificar a qué diálogo pertenece el botón: si el diálogo hallado tiene un
+    # cuadro de nombre de una línea, es 'Guardar como' (cuyo 'Guardar' con nombre vacío no hace nada útil).
+    if conf and not _es_guardar_como(conf) and _pulsar_boton(conf, "guardar") != "sin_boton":
         dlg = _esperar_valor(lambda: _buscar_guardar_como(hwnd, pid, excluir=(conf,)), 5.0)
         if dlg:
             return dlg, ""

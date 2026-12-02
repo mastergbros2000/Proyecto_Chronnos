@@ -116,11 +116,10 @@ client_hf = InferenceClient(api_key=HUGGINGFACE_API_KEY, timeout=TIMEOUT_RED) if
 client_github = OpenAI(api_key=GITHUB_MODELS_API_KEY, base_url="https://models.github.ai/inference", timeout=TIMEOUT_RED, max_retries=0) if GITHUB_MODELS_API_KEY else None
 client_sambanova = OpenAI(api_key=SAMBANOVA_API_KEY, base_url="https://api.sambanova.ai/v1", timeout=TIMEOUT_RED, max_retries=0) if SAMBANOVA_API_KEY else None
 
-# Modelos de Gemini (misma clave, cuota independiente por modelo).
-MODELO_GEMINI_PRINCIPAL = "gemini-3.6-flash"
-# Completar con un modelo "flash" listado por: python scratch_test_gemini.py --listar
-# Vacío = no se agrega el respaldo a la cascada.
-MODELO_GEMINI_RESPALDO = "gemini-3.5-flash-lite"
+# Modelos de Gemini: cada uno es un proveedor separado de la cascada (misma clave, cuota independiente por modelo).
+# Rutas, límites (RPM/RPD) y contador persistente: ver cuota_gemini.py.
+from cuota_gemini import CuotaGemini, ESPERA_MAX_COMPLEJO_S
+cuota = CuotaGemini()
 
 # penalizaciones_api[nombre] = instante (time.time()) en que vence la penalización.
 penalizaciones_api = {}
@@ -160,6 +159,9 @@ def _clasificar_error(e: BaseException) -> tuple[float | None, str]:
 def _penalizar_proveedor(nombre: str, e: BaseException) -> None:
     """Aplica la penalización que corresponde al tipo de error; los permanentes se registran una sola vez."""
     segundos, motivo = _clasificar_error(e)
+    if nombre.startswith("Gemini (") and _codigo_http(e) == 429:
+        # Autocalibración: un 429 con quotaValue corrige el límite guardado de ESE modelo (completa los 'desconocido').
+        cuota.calibrar_429(nombre[len("Gemini ("):-1], e)
     if segundos is None:
         if nombre not in proveedores_deshabilitados:
             proveedores_deshabilitados[nombre] = motivo
@@ -377,6 +379,7 @@ def llamar_api_gemini(contenido_a_enviar, config_herramientas, modelo):
             return client_gemini.models.generate_content(model=modelo, contents=historial_gemini, config=config_herramientas)
         except Exception as eg:
             print(f"[Gemini Memoria Fallback]: {eg}")
+            cuota.registrar(modelo)   # el reintento sin historial es OTRA petición contra la cuota
     return client_gemini.models.generate_content(model=modelo, contents=contenido_a_enviar, config=config_herramientas)
 
 def llamar_api_sambanova(contenido_a_enviar, config_herramientas, modelo):
@@ -583,6 +586,23 @@ def _clasificar_confirmacion_guardado(texto: str) -> str | None:
         return "descartar"
     return None
 
+# Última acción con ruta (guardar/escribir/abrir). Alimenta la respuesta determinista a «¿dónde guardaste...?».
+_ULTIMA_ACCION_RUTA = {"verbo": "", "ruta": ""}
+
+_RE_DONDE_GUARDASTE = re.compile(r"\bd[oó]nde\b[^.?!]{0,40}\b(?:guardaste|guard[oó]|escribiste)\b", re.IGNORECASE)
+
+def _responder_donde_guardaste(comando: str) -> str | None:
+    """Respuesta determinista (sin LLM) a «¿dónde guardaste ese archivo?» desde el registro de la última acción.
+    None si la frase no es esa pregunta o no hay un guardado/escritura registrado (entonces sigue el camino normal)."""
+    if not _RE_DONDE_GUARDASTE.search(comando or ""):
+        return None
+    verbo, ruta = _ULTIMA_ACCION_RUTA["verbo"], _ULTIMA_ACCION_RUTA["ruta"]
+    if not ruta or not verbo.startswith(("Guardé", "Escribí")):
+        return None
+    accion = "guardé" if verbo.startswith("Guardé") else "escribí"
+    return (f"Lo {accion} como {nombre_hablado(ruta)} "
+            f"{describir_ubicacion(os.path.dirname(os.path.normpath(ruta)))}.")
+
 def _registrar_ruta_accion(fn: str, args: dict, resultado: str):
     """Deja en el buffer un turno breve con la última ruta guardada/abierta para responder
     '¿dónde guardaste ese archivo?' sin buscar en disco."""
@@ -596,6 +616,7 @@ def _registrar_ruta_accion(fn: str, args: dict, resultado: str):
     elif fn == "leer_archivo_local" and not resultado.lower().startswith("error"):
         ruta, verbo = str(args.get("ruta", "")), "Abrí el archivo"
     if ruta:
+        _ULTIMA_ACCION_RUTA["verbo"], _ULTIMA_ACCION_RUTA["ruta"] = verbo, ruta
         # Lo que se DICE: nombre sin extensión y ubicación en lenguaje natural (el buffer alimenta las respuestas
         # habladas, p. ej. '¿dónde guardaste ese archivo?'). La ruta completa solo va a la terminal.
         print(f"[Acción] {verbo}, ruta completa: {ruta}")
@@ -688,6 +709,22 @@ def _extraer_oracion_lista(acumulador: str) -> tuple[str | None, str, bool]:
     return None, acumulador, False
 
 
+def _elegir_modelo_gemini(complejo: bool, herramientas: bool, imagen: bool, espera_max_s: float) -> str | None:
+    """Primer modelo de Gemini de la ruta que no esté penalizado y tenga cuota local (queda reservada = contada)."""
+    for modelo in cuota.ruta(complejo, herramientas, imagen):
+        if _segundos_penalizacion(f"Gemini ({modelo})") > 0:
+            continue
+        if cuota.reservar(modelo, espera_max_s):
+            return modelo
+    return None
+
+def _ordenar_por_sano(apis: list[dict], ultimo: str | None) -> list[dict]:
+    """Sube al frente el último proveedor que respondió bien. Los modelos de Gemini quedan fuera: su orden lo manda
+    la cuota (rotación por cuota restante), no la última respuesta."""
+    if ultimo and not ultimo.startswith("Gemini") and _segundos_penalizacion(ultimo) == 0:
+        return sorted(apis, key=lambda api: 0 if api["nombre"] == ultimo else 1)
+    return apis
+
 def generar_stream_oraciones(contenido_a_enviar, config_herramientas):
     """
     Generador de oraciones en streaming con delimitación por comas (umbral >= 8 palabras).
@@ -706,11 +743,12 @@ def generar_stream_oraciones(contenido_a_enviar, config_herramientas):
             yield oracion
         return
 
-    modelo_gemini = MODELO_GEMINI_PRINCIPAL
+    complejo_stream = analizar_complejidad(texto_prompt) == "COMPLEJO"
+    modelo_gemini = (_elegir_modelo_gemini(complejo_stream, False, False,
+                                           ESPERA_MAX_COMPLEJO_S if complejo_stream else 0.0) if client_gemini else None)
     nombre_gemini = f"Gemini ({modelo_gemini})"
-    penalizado = _segundos_penalizacion(nombre_gemini) > 0
 
-    if client_gemini and not penalizado:
+    if modelo_gemini:
         print(f"[Coordinador Stream: Iniciando stream con {nombre_gemini}...]")
         acumulador = ""
         stream = None
@@ -892,6 +930,8 @@ def _enrutar_guardado_pendiente(comando: str) -> str | None:
         res_res = cancelar_cierre_automatico()   # la frase siguiente ya sigue su camino normal (no hay pendiente)
     else:
         res_res = f"No te entendí. {PREGUNTA_GUARDADO}"
+    # Este camino no pasa por el bucle de herramientas: el registro de la última ruta se anota aquí.
+    _registrar_ruta_accion("resolver_confirmacion_cierre", {}, res_res)
     return res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1149,6 +1189,13 @@ def procesar_respuesta(comando):
         agregar_turno_asistente(res_guardado)
         return res_guardado
 
+    # «¿Dónde guardaste ese archivo?»: se responde desde el registro, sin LLM (un modelo pequeño llegó a decir
+    # «no tengo registro» teniendo el dato en el historial).
+    resp_donde = _responder_donde_guardaste(comando)
+    if resp_donde is not None:
+        agregar_turno_asistente(resp_donde)
+        return resp_donde
+
     # 1. Comprobación de si el comando cita directamente un archivo de imagen en el disco
     imagen_directa = None
     coincidencia_img = re.search(r'([a-zA-Z]:[\\/][^:*?"<>|\r\n]+\.(?:png|jpg|jpeg|bmp|webp)|[\w\-.]+\.(?:png|jpg|jpeg|bmp|webp))', comando, re.IGNORECASE)
@@ -1216,11 +1263,13 @@ def procesar_respuesta(comando):
         )
         
     respuesta = None
-    modelo_gemini_stream = MODELO_GEMINI_PRINCIPAL
+    complejo_stream = analizar_complejidad(comando) == "COMPLEJO"
+    modelo_gemini_stream = (_elegir_modelo_gemini(complejo_stream, configuracion_herramientas is not None,
+                                                  len(contenido_a_enviar) > 1,
+                                                  ESPERA_MAX_COMPLEJO_S if complejo_stream else 0.0) if client_gemini else None)
     nombre_gemini_stream = f"Gemini ({modelo_gemini_stream})"
-    penalizado_stream = _segundos_penalizacion(nombre_gemini_stream) > 0
 
-    if client_gemini and not penalizado_stream:
+    if modelo_gemini_stream:
         stream_iter = None
         stream_cedido = False  # True cuando _generador_stream_vivo asume el cierre del stream
         t_stream = time.monotonic()
@@ -1360,8 +1409,6 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
     nivel_complejidad = analizar_complejidad(texto_prompt)
     print(f"\n[Cerebro Coordinador: Nivel de complejidad evaluado -> {nivel_complejidad}]")
     
-    modelo_gemini = MODELO_GEMINI_PRINCIPAL
-    modelo_gemini_respaldo = MODELO_GEMINI_RESPALDO
     modelo_sambanova = "Meta-Llama-3.3-70B-Instruct"
     modelo_github = "openai/gpt-4o" if nivel_complejidad == "COMPLEJO" else "openai/gpt-4o-mini"
     modelo_openrouter = "openrouter/free"
@@ -1372,7 +1419,6 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
     # Enrutamiento dinámico: prioriza Gemini / Cloudflare para tareas rápidas y directas
     if nivel_complejidad == "RAPIDO":
         apis_a_probar = [
-            {"nombre": f"Gemini ({modelo_gemini})", "funcion": lambda cont, conf: llamar_api_gemini(cont, conf, modelo_gemini)},
             {"nombre": f"Cloudflare ({modelo_cloudflare})", "funcion": lambda cont, conf: llamar_api_cloudflare(cont, conf, modelo_cloudflare)},
             {"nombre": f"OpenRouter ({modelo_openrouter})", "funcion": lambda cont, conf: llamar_api_openrouter(cont, conf, modelo_openrouter)},
             {"nombre": f"SambaNova ({modelo_sambanova})", "funcion": lambda cont, conf: llamar_api_sambanova(cont, conf, modelo_sambanova)},
@@ -1382,7 +1428,6 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
         ]
     else:
         apis_a_probar = [
-            {"nombre": f"Gemini ({modelo_gemini})", "funcion": lambda cont, conf: llamar_api_gemini(cont, conf, modelo_gemini)},
             {"nombre": f"GitHub Models ({modelo_github})", "funcion": lambda cont, conf: llamar_api_github(cont, conf, modelo_github)},
             {"nombre": f"SambaNova ({modelo_sambanova})", "funcion": lambda cont, conf: llamar_api_sambanova(cont, conf, modelo_sambanova)},
             {"nombre": f"OpenRouter ({modelo_openrouter})", "funcion": lambda cont, conf: llamar_api_openrouter(cont, conf, modelo_openrouter)},
@@ -1391,10 +1436,14 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
             {"nombre": f"Cohere ({modelo_cohere})", "funcion": lambda cont, conf: llamar_api_cohere(cont, conf, modelo_cohere)}
         ]
     
-    # Segundo modelo de Gemini como proveedor separado (misma clave, cuota propia), justo tras el principal
-    if modelo_gemini_respaldo and modelo_gemini_respaldo != modelo_gemini:
-        respaldo = {"nombre": f"Gemini ({modelo_gemini_respaldo})", "funcion": lambda cont, conf: llamar_api_gemini(cont, conf, modelo_gemini_respaldo)}
-        apis_a_probar.insert(1, respaldo)
+    # Cada modelo de Gemini es un proveedor separado (cuota independiente), delante del resto de la cascada.
+    # RÁPIDO: 3.5-lite -> 3.1-lite -> 2.5-lite. COMPLEJO: rota entre 3.6/3.8/hydrogen por cuota restante y cae a 3.5-lite.
+    es_complejo = nivel_complejidad == "COMPLEJO"
+    con_imagen = isinstance(contenido_a_enviar, list) and len(contenido_a_enviar) > 1
+    gemini_apis = [{"nombre": f"Gemini ({m})", "modelo_gemini": m,
+                    "funcion": lambda cont, conf, m=m: llamar_api_gemini(cont, conf, m)}
+                   for m in cuota.ruta(es_complejo, config_herramientas is not None, con_imagen)]
+    apis_a_probar = gemini_apis + apis_a_probar
 
     # Excluye modelos que no soportan llamadas a funciones JSON
     if config_herramientas:
@@ -1405,8 +1454,7 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
         apis_a_probar = [api for api in apis_a_probar if "Gemini" in api['nombre'] or "GitHub" in api['nombre']]
 
     # Prioridad a API sana reciente: mover al frente si está disponible y no penalizada
-    if _ultimo_proveedor_sano and _segundos_penalizacion(_ultimo_proveedor_sano) == 0:
-        apis_a_probar.sort(key=lambda api: 0 if api['nombre'] == _ultimo_proveedor_sano else 1)
+    apis_a_probar = _ordenar_por_sano(apis_a_probar, _ultimo_proveedor_sano)
 
     # Elegibles = no deshabilitados. Se prueban primero los no penalizados; si todos lo están,
     # se intenta solo el de penalización más próxima a vencer (en vez de fallar en 0 s).
@@ -1431,6 +1479,11 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
             print(f"[Coordinador: Presupuesto de {PRESUPUESTO_CASCADA}s agotado antes de probar {nombre_api}; se aborta la cascada.]")
             return RespuestaFalsa(MENSAJE_SIN_RESPUESTA)
 
+        if api.get("modelo_gemini"):
+            # Cuota local ANTES de llamar (sin esperar al 429). RÁPIDO nunca espera; COMPLEJO espera ≤3 s si cabe.
+            espera = min(ESPERA_MAX_COMPLEJO_S, restante) if es_complejo else 0.0
+            if not cuota.reservar(api["modelo_gemini"], espera):
+                continue
         print(f"[Coordinador: Intentando procesar con {nombre_api}...]")
         try:
             respuesta = _ejecutar_con_plazo(lambda f=api["funcion"]: f(contenido_a_enviar, config_herramientas), min(PLAZO_POR_PROVEEDOR, restante))
