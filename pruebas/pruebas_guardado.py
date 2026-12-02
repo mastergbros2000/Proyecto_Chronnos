@@ -83,6 +83,52 @@ def formatear_tabla(filas: list[dict], ancho_detalle: int | None = 95) -> str:
 # NIVEL 1: clasificador, parser y truncado (sin LLM, sin ventanas)
 # =========================================================================
 
+_UNIDADES = ["cero", "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez", "once",
+             "doce", "trece", "catorce", "quince", "dieciseis", "diecisiete", "dieciocho", "diecinueve", "veinte",
+             "veintiuno", "veintidos", "veintitres", "veinticuatro", "veinticinco", "veintiseis", "veintisiete",
+             "veintiocho", "veintinueve"]
+_DECENAS = {3: "treinta", 4: "cuarenta", 5: "cincuenta", 6: "sesenta", 7: "setenta", 8: "ochenta", 9: "noventa"}
+_CENTENAS = {1: "ciento", 2: "doscientos", 3: "trescientos", 4: "cuatrocientos", 5: "quinientos", 6: "seiscientos",
+             7: "setecientos", 8: "ochocientos", 9: "novecientos"}
+
+
+def numero_en_palabras(n: int) -> str:
+    """0-999 en español sin tildes ('ciento cuarenta y cuatro'). Suficiente para validar respuestas de aritmética."""
+    if n == 100:
+        return "cien"
+    c, r = divmod(n, 100)
+    partes = [_CENTENAS[c]] if c else []
+    if r < 30:
+        if r or not c:
+            partes.append(_UNIDADES[r])
+    else:
+        d, u = divmod(r, 10)
+        partes.append(_DECENAS[d] + (f" y {_UNIDADES[u]}" if u else ""))
+    return " ".join(partes)
+
+
+def respuesta_contiene_numero(texto: str, n: int) -> bool:
+    """¿La respuesta da el número n? Acepta cifras ('144', '144.', '1.44' no) y palabras ('Ciento cuarenta y cuatro',
+    con o sin tildes/mayúsculas). No acepta 1440 ni 'ciento cuarenta' (n más largo o más corto)."""
+    t = "".join(c for c in unicodedata.normalize("NFD", (texto or "").lower()) if unicodedata.category(c) != "Mn")
+    if re.search(rf"(?<![\d.,]){n}(?![\d]|[.,]\d)", t):
+        return True
+    palabras = numero_en_palabras(n)
+    return re.search(rf"(?<!\w){re.escape(palabras)}(?!\w)", re.sub(r"\s+", " ", t)) is not None
+
+
+CASOS_NUMERO = [  # (respuesta, n, esperado)
+    ("Doce por doce es ciento cuarenta y cuatro", 144, True),
+    ("Ciento cuarenta y cuatro.", 144, True),
+    ("12 por 12 son 144, ¿algo más?", 144, True),
+    ("144", 144, True),
+    ("Es 1440", 144, False),
+    ("Doce por doce es ciento cuarenta", 144, False),
+    ("Es ciento cuarenta y cinco", 144, False),
+    ("no sé", 144, False),
+]
+
+
 def _cargar_funciones_cerebro() -> dict:
     """Extrae por AST las funciones puras de cerebro.py (importarlo entero tarda ~1 min)."""
     src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
@@ -249,6 +295,14 @@ def nivel1() -> list[dict]:
                       "OK" if "No hay ninguna confirmación" in r else "FALLA", r[:80], time.time() - t0))
 
     k = _nivel1_regla_descarte(filas, cs, k)
+
+    # Criterio de «coherente» del caso 10: acepta cifras y palabras (falso negativo con «ciento cuarenta y cuatro»).
+    for resp, n, esp in CASOS_NUMERO:
+        k += 1
+        t0 = time.time()
+        obt = respuesta_contiene_numero(resp, n)
+        filas.append(fila(f"L1-{k:02d}", f"criterio número {n} en «{resp}»", "OK" if obt == esp else "FALLA",
+                          f"esperado={esp} obtenido={obt}", time.time() - t0))
 
     # Truncado del buffer: afecta solo al buffer, no a la lista original que usa el ReAct en el turno actual.
     import memoria
@@ -683,7 +737,7 @@ def caso_busqueda_larga(ctx: Contexto):
     else:
         ctx.notas.append(f"resultado completo {max(h[2] for h in busquedas)} chars; en buffer ≤800")
     r = ctx.pc("¿cuánto es 12 por 12?")
-    ctx.verificar("144" in r, f"respuesta incoherente tras la búsqueda larga: {r[:120]}")
+    ctx.verificar(respuesta_contiene_numero(r, 144), f"respuesta incoherente tras la búsqueda larga: {r[:120]}")
 
 
 def caso_existente(ctx: Contexto):
