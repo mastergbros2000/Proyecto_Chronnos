@@ -240,6 +240,57 @@ def _nivel1_regla_descarte(filas: list[dict], cs, k: int) -> int:
     return k
 
 
+def _nivel1_espera_guardar_como(filas: list[dict], cs, k: int) -> int:
+    """Tras pulsar 'Guardar' se espera hasta ~3 s a 'Guardar como' (antes 2.5 s: falso 'sigue abierta' en frío)
+    y, si no aparece, el estado pendiente NO se pierde. Determinista: ventanas simuladas, restauradas siempre."""
+    nombres = ("_actuar_en_dialogo", "_ventana_sigue_abierta", "_dialogos_del_proceso", "_hijos_clase",
+               "_completar_guardar_como")
+    original = {n: getattr(cs, n) for n in nombres}
+    inicio = {"t": 0.0, "aparece_en": 0.0}   # aparece_en < 0 -> nunca
+
+    def actuar(clave):
+        p = cs._leer_pendiente()
+        p["dialogo"] = 5
+        return p, None
+
+    def dialogos(pid, excluir=()):
+        a = inicio["aparece_en"]
+        return [77] if a >= 0 and time.time() - inicio["t"] >= a else []
+
+    pruebas = []
+    try:
+        cs._actuar_en_dialogo = actuar
+        cs._ventana_sigue_abierta = lambda h: True
+        cs._dialogos_del_proceso = dialogos
+        cs._hijos_clase = lambda d, clase: [(1, "")] if clase == "Edit" else []
+        cs._completar_guardar_como = lambda pend, destino: "COMPLETADO"
+
+        for etiqueta, aparece, esperado in (("'Guardar como' aparece a los 2.7 s (antes se rendía a 2.5 s)", 2.7, "COMPLETADO"),
+                                            ("'Guardar como' nunca aparece: no se pierde el pendiente", -1.0, "Sigue pendiente")):
+            cs._fijar_pendiente(1, 1, "Documento de prueba")
+            inicio["t"], inicio["aparece_en"] = time.time(), aparece
+            t0 = time.time()
+            r = cs.guardar_y_cerrar("x")
+            dt = time.time() - t0
+            if aparece >= 0:
+                ok = esperado in r and aparece <= dt < aparece + 0.6
+                det = f"tardó {dt:.1f} s r={r[:60]}"
+            else:
+                ok = (esperado in r and cs.estado_guardado_pendiente() == "confirmar" and 2.9 <= dt < 4.0
+                      and "ventana sigue abierta" in r)
+                det = f"tardó {dt:.1f} s pendiente={cs.estado_guardado_pendiente()} r={r[:60]}"
+            pruebas.append((etiqueta, ok, det))
+    finally:
+        for n, f in original.items():
+            setattr(cs, n, f)
+        cs._limpiar_pendiente()
+
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
 def nivel1() -> list[dict]:
     filas = []
     ns = _cargar_funciones_cerebro()
@@ -295,6 +346,7 @@ def nivel1() -> list[dict]:
                       "OK" if "No hay ninguna confirmación" in r else "FALLA", r[:80], time.time() - t0))
 
     k = _nivel1_regla_descarte(filas, cs, k)
+    k = _nivel1_espera_guardar_como(filas, cs, k)
 
     # Criterio de «coherente» del caso 10: acepta cifras y palabras (falso negativo con «ciento cuarenta y cuatro»).
     for resp, n, esp in CASOS_NUMERO:

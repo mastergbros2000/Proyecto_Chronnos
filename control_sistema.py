@@ -827,15 +827,21 @@ def guardar_y_cerrar(ruta_o_nombre: str = None) -> str:
                 resultado["d"] = d
                 return True
         return False
-    _esperar(_evaluar, 2.5, 0.15)
+    # 'Guardar como' (o el cierre de la ventana) puede tardar en aparecer tras el clic: se espera hasta ~3 s,
+    # consultando cada 100 ms, ANTES de decidir (con 2.5 s/0.15 s un arranque en frío daba un falso 'sigue abierta').
+    _esperar(_evaluar, _ESPERA_DIALOGO_S, 0.1)
 
     if resultado["d"]:
         _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre", dialogo=resultado["d"])
         return _completar_guardar_como(_leer_pendiente(), ruta_o_nombre)
-    _limpiar_pendiente()
     if not _ventana_sigue_abierta(pend["hwnd"]):
+        _limpiar_pendiente()
         return f"He guardado los cambios y cerrado '{pend['titulo']}'."
-    return f"Pulsé 'Guardar' en '{pend['titulo']}', pero la ventana sigue abierta."
+    # No se pierde el estado: el pendiente sigue vivo (sin diálogo guardado), así que la siguiente respuesta del
+    # usuario vuelve a este flujo y _actuar_en_dialogo reenviará WM_CLOSE para recuperar el diálogo.
+    _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"])
+    return (f"Pulsé 'Guardar' en '{pend['titulo']}', pero la ventana sigue abierta y no apareció 'Guardar como'."
+            + _sufijo({"fase": "confirmar"}))
 
 def resolver_confirmacion_cierre(accion: str, ruta_guardado: str = None) -> str:
     """
