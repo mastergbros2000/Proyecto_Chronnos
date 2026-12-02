@@ -17,6 +17,7 @@ import win32process
 import win32service
 import wmi
 import cpuinfo
+import rutas_voz
 
 PROGRAMAS_DIRECTOS = {
     "bloc de notas": "notepad.exe",
@@ -730,44 +731,26 @@ _ALIAS_CARPETAS = {
     "descargas": "downloads", "downloads": "downloads",
 }
 
+# La lógica vive en rutas_voz.py (módulo ligero, compartido con gestor_archivos y el TTS). Estos envoltorios mantienen
+# los nombres de siempre y resuelven _carpeta_conocida en cada llamada (las pruebas la sustituyen).
 def _carpeta_conocida(clave: str) -> str:
     """Ruta real de Escritorio/Documentos/Descargas (respeta redirecciones como OneDrive)."""
-    try:
-        from win32com.shell import shell, shellcon
-        csidl = {"desktop": shellcon.CSIDL_DESKTOPDIRECTORY, "docs": shellcon.CSIDL_PERSONAL}.get(clave)
-        if csidl is not None:
-            return shell.SHGetFolderPath(0, csidl, None, 0)
-    except (ImportError, pywintypes.error, pywintypes.com_error) as e:
-        print(f"[Carpetas: uso ruta por defecto del perfil]: {e}")
-    base = os.path.expanduser("~")
-    return os.path.join(base, {"desktop": "Desktop", "docs": "Documents", "downloads": "Downloads"}[clave])
+    return rutas_voz.carpeta_conocida(clave)
 
 def _misma_ruta(a: str, b: str) -> bool:
-    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+    return rutas_voz.misma_ruta(a, b)
 
 def describir_ubicacion(carpeta: str) -> str:
-    """Carpeta en lenguaje natural PARA LA VOZ: 'en el escritorio', 'en Documentos', 'en Descargas' o
-    'en la carpeta X' (solo el nombre de la última carpeta). La ruta completa nunca se dice en voz alta: va al log."""
-    carpeta = (carpeta or "").strip()
-    if not carpeta:
-        return "en una carpeta desconocida"
-    for clave, frase in (("desktop", "en el escritorio"), ("docs", "en Documentos"), ("downloads", "en Descargas")):
-        if _misma_ruta(carpeta, _carpeta_conocida(clave)):
-            return frase
-    norm = os.path.normpath(carpeta)
-    nombre = os.path.basename(norm)
-    if not nombre:   # raíz de unidad: 'C:\'
-        return f"en la unidad {os.path.splitdrive(norm)[0].rstrip(':') or 'principal'}"
-    return f"en la carpeta {nombre}"
+    """Carpeta en lenguaje natural PARA LA VOZ ('en el escritorio', 'en la carpeta X'); la ruta completa va al log."""
+    return rutas_voz.describir_ubicacion(carpeta, _carpeta_conocida)
 
 def nombre_hablado(ruta: str) -> str:
-    """Nombre del archivo sin extensión, para decirlo en voz alta ('quién soy 2.0.txt' -> 'quién soy 2.0')."""
-    base = os.path.basename(os.path.normpath(ruta or ""))
-    return os.path.splitext(base)[0] or base
+    """Nombre del archivo sin extensión, para decirlo en voz alta."""
+    return rutas_voz.nombre_hablado(ruta)
 
 def describir_archivo(ruta: str) -> str:
     """'quién soy 2.0 en el escritorio': nombre sin extensión + ubicación natural. Sin rutas completas."""
-    return f"{nombre_hablado(ruta)} {describir_ubicacion(os.path.dirname(os.path.normpath(ruta or '')))}"
+    return rutas_voz.describir_archivo(ruta, _carpeta_conocida)
 
 def _interpretar_destino(texto: str):
     """

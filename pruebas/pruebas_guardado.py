@@ -1005,6 +1005,36 @@ def _nivel1_accion_imitada(filas: list[dict], ns: dict, k: int) -> int:
     return k
 
 
+def _nivel1_gestor_archivos_voz(filas: list[dict], cs, k: int) -> int:
+    """El mensaje de crear_o_modificar_archivo (lo que el modelo repite por voz) ya no trae la carpeta completa."""
+    import gestor_archivos
+    carpeta = Path(tempfile.gettempdir()) / (PREFIJO + "gestor_voz_l1")
+    ruta = carpeta / (PREFIJO + "nota_voz.txt")
+    pruebas = []
+    try:
+        r1 = gestor_archivos.crear_o_modificar_archivo(str(ruta), "hola")
+        r2 = gestor_archivos.crear_o_modificar_archivo(str(ruta), "otra línea", "anexar")
+        esperado1 = f"El archivo {PREFIJO}nota_voz fue creado/sobreescrito con éxito en la carpeta {carpeta.name}."
+        esperado2 = f"El archivo {PREFIJO}nota_voz fue actualizado (anexado) con éxito en la carpeta {carpeta.name}."
+        pruebas.append(("crear archivo: nombre sin extensión y carpeta en lenguaje natural", r1 == esperado1, r1[:90]))
+        pruebas.append(("anexar archivo: igual", r2 == esperado2, r2[:90]))
+        pruebas.append(("el mensaje no contiene la ruta completa ni la extensión",
+                        str(carpeta) not in r1 and ":\\" not in r1 and ".txt" not in r1, ""))
+        pruebas.append(("sigue conteniendo «con éxito» (lo usa _registrar_ruta_accion)", "con éxito" in r1 and "con éxito" in r2, ""))
+        pruebas.append(("el archivo se escribió de verdad", ruta.read_text(encoding="utf-8") == "hola\notra línea\n", ""))
+        r3 = gestor_archivos.crear_o_modificar_archivo("CON:\\ruta\\imposible\\x.txt", "x")
+        pruebas.append(("un error sigue siendo un error", r3.startswith("Error al guardar"), r3[:60]))
+    finally:
+        if ruta.is_file():
+            ruta.unlink()
+        if carpeta.is_dir():
+            carpeta.rmdir()
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
 def _nivel1_texto_confirmacion(filas: list[dict], cs, k: int) -> int:
     """Punto 6: el texto hablado de la confirmación no contiene '/' (el TTS lo lee «barra diagonal») y es el pedido."""
     src_cerebro = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
@@ -1188,6 +1218,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_formato_sonda(filas, k)
     k = _nivel1_rutas_en_voz(filas, ns, k)
     k = _nivel1_voz_sin_rutas(filas, cs, ns, k)
+    k = _nivel1_gestor_archivos_voz(filas, cs, k)
     k = _nivel1_ruta_inventada(filas, cs, ns, k)
     k = _nivel1_react_reintentos(filas, ns, k)
     k = _nivel1_accion_imitada(filas, ns, k)
