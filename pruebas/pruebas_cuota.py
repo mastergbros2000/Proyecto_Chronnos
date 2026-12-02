@@ -4,6 +4,7 @@ Uso:  .\\venv\\Scripts\\python.exe pruebas\\pruebas_cuota.py
 Cubre: rotación en la ruta compleja, salto por RPD agotado, espera por RPM, reinicio a medianoche del Pacífico,
 persistencia en disco y autocalibración por 429.
 """
+import ast
 import dataclasses
 import json
 import os
@@ -297,8 +298,37 @@ def pruebas_capacidades():
         env.limpiar()
 
 
+def pruebas_cerebro():
+    """Piezas de cerebro.py extraídas por AST (importarlo entero tarda ~1 min): orden por último sano y cableado."""
+    src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
+    arbol = ast.parse(src)
+    ns = {"_segundos_penalizacion": lambda n: 5.0 if n == "Penalizado" else 0.0}
+    for nodo in arbol.body:
+        if getattr(nodo, "name", None) == "_ordenar_por_sano":
+            exec(compile(ast.Module([nodo], []), "cerebro.py", "exec"), ns)
+    ordenar = ns["_ordenar_por_sano"]
+    apis = [{"nombre": n} for n in ("Gemini (a)", "Gemini (b)", "GitHub Models (x)", "SambaNova (y)", "Penalizado")]
+    nombres = lambda r: [a["nombre"] for a in r]
+    prueba("último sano = GitHub: sube al frente (comportamiento previo de los demás proveedores)",
+           nombres(ordenar(apis, "GitHub Models (x)"))[0] == "GitHub Models (x)", str(nombres(ordenar(apis, "GitHub Models (x)"))))
+    prueba("último sano = un Gemini: NO reordena (manda la cuota)", nombres(ordenar(apis, "Gemini (b)")) == nombres(apis), "")
+    prueba("último sano penalizado: no reordena", nombres(ordenar(apis, "Penalizado")) == nombres(apis), "")
+    prueba("sin último sano: no reordena", nombres(ordenar(apis, None)) == nombres(apis), "")
+    fn = next(n for n in arbol.body if getattr(n, "name", "") == "generar_con_respaldo")
+    cuerpo = ast.get_source_segment(src, fn)
+    prueba("generar_con_respaldo arma los Gemini con cuota.ruta y reserva con cuota.reservar antes de llamar",
+           "cuota.ruta(" in cuerpo and "cuota.reservar(" in cuerpo, "")
+    prueba("ya no existen MODELO_GEMINI_PRINCIPAL/RESPALDO fijos en cerebro.py",
+           "MODELO_GEMINI_PRINCIPAL" not in src and "MODELO_GEMINI_RESPALDO" not in src, "")
+    llamar = ast.get_source_segment(src, next(n for n in arbol.body if getattr(n, "name", "") == "llamar_api_gemini"))
+    prueba("el reintento sin historial de llamar_api_gemini también cuenta como petición", "cuota.registrar(modelo)" in llamar, "")
+    for nombre in ("procesar_respuesta", "generar_stream_oraciones"):
+        seg = ast.get_source_segment(src, next(n for n in arbol.body if getattr(n, "name", "") == nombre))
+        prueba(f"{nombre}: el stream elige modelo con _elegir_modelo_gemini (cuota) y no uno fijo", "_elegir_modelo_gemini(" in seg, "")
+
+
 def main():
-    for f in (pruebas_dia_pacifico, pruebas_rotacion_compleja, pruebas_rpd, pruebas_rpm, pruebas_reinicio_medianoche,
+    for f in (pruebas_cerebro, pruebas_dia_pacifico, pruebas_rotacion_compleja, pruebas_rpd, pruebas_rpm, pruebas_reinicio_medianoche,
               pruebas_persistencia, pruebas_capacidades):
         try:
             f()
