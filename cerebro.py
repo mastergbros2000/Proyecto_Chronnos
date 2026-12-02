@@ -621,7 +621,9 @@ def _partir_en_oraciones(texto: str):
     """
     if not texto:
         return
-    partes = re.split(r'([.?!\n]|,\s*)', texto)
+    # El punto solo cierra oración si va seguido de espacio o del final del texto: así 'quien_soy.txt', '3.5' o una
+    # ruta no se parten (antes 'quien_soy.' y 'txt' salían como dos oraciones y al unirlas quedaba 'quien_soy. txt').
+    partes = re.split(r'([?!\n]|\.(?=\s|$)|,\s*)', texto)
     acumulado = ""
     for i in range(0, len(partes) - 1, 2):
         chunk = partes[i]
@@ -646,7 +648,9 @@ def _extraer_oracion_lista(acumulador: str) -> tuple[str | None, str, bool]:
     Prioriza delimitadores fuertes (. ? ! \n) y usa coma (,) si hay >= 8 palabras.
     Retorna (segmento_o_None, resto_acumulador, hubo_corte).
     """
-    match_fuerte = re.search(r'[.?!\n]', acumulador)
+    # Punto solo si le sigue un espacio: un '.' al final del acumulador espera al siguiente fragmento (puede ser
+    # 'quien_soy.' + 'txt'); el cierre del stream vacía lo que quede. No parte nombres de archivo ni decimales.
+    match_fuerte = re.search(r'[?!\n]|\.(?=\s)', acumulador)
     match_coma = re.search(r',', acumulador)
     if match_fuerte:
         idx = match_fuerte.end()

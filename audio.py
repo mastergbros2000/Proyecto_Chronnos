@@ -127,7 +127,10 @@ def limpiar_texto_tts(texto: str) -> str:
     t = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', texto)          # [texto](url) -> texto
     t = re.sub(r'(?m)^\s*(?:[-*•]|\d+\.)\s+', '', t)             # viñetas / listas numeradas
     t = re.sub(r'(?m)^\s*#+\s*', '', t)                          # encabezados
-    t = re.sub(r'[*_`#~]+', '', t)                               # énfasis, backticks, almohadillas
+    t = re.sub(r'[*`#~]+', '', t)                                # énfasis, backticks, almohadillas
+    # Guion bajo de énfasis (_cursiva_) solo en los bordes de palabra: los internos (quien_soy.txt, rutas) se conservan.
+    # (también se conservan los que siguen a '\', '/' o '.': nombres como C:\...\_prueba_x.txt).
+    t = re.sub(r'(?<![\w\\/.])_+|_+(?![\w.])', '', t)
     t = re.sub(r'\s+', ' ', t).strip()
     return t if re.search(r'[^\W_]', t) else ""
 

@@ -135,7 +135,7 @@ def _cargar_funciones_cerebro() -> dict:
     src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
     quiero = {"_sin_tildes", "_tipo_verbo_guardado", "_clasificar_confirmacion_guardado",
               "_extraer_destino_guardado", "_NEGADORES_GUARDADO", "_RELLENO_GUARDADO", "VENTANA_NEGACION",
-              "_enrutar_guardado_pendiente"}
+              "_enrutar_guardado_pendiente", "_partir_en_oraciones", "_extraer_oracion_lista"}
     ns = {"re": re, "unicodedata": unicodedata}
     for nodo in ast.parse(src).body:
         nombre = getattr(nodo, "name", None)
@@ -361,6 +361,47 @@ def _nivel1_enrutador(filas: list[dict], cs, ns: dict, k: int) -> int:
     return k
 
 
+def _nivel1_rutas_en_voz(filas: list[dict], ns: dict, k: int) -> int:
+    """Las rutas/nombres de archivo no se alteran: ni el divisor de oraciones (cerebro.py) ni el limpiador del TTS
+    (audio.py, extraído por AST) las parten o les quitan guiones bajos. Origen del 'quien_soy. txt' del caso 7."""
+    src = (RAIZ / "audio.py").read_text(encoding="utf-8")
+    ns_a = {"re": re}
+    for nodo in ast.parse(src).body:
+        if getattr(nodo, "name", None) == "limpiar_texto_tts":
+            exec(compile(ast.Module([nodo], []), "audio.py", "exec"), ns_a)
+    if "limpiar_texto_tts" not in ns_a:
+        raise RuntimeError("No se encontró limpiar_texto_tts en audio.py")
+    partir, extraer, limpiar = ns["_partir_en_oraciones"], ns["_extraer_oracion_lista"], ns_a["limpiar_texto_tts"]
+    ruta = r"C:\Users\x\Desktop\_prueba_chronnos_quien_soy.txt"
+
+    def unido(texto):
+        return " ".join(partir(texto))
+
+    pruebas = [
+        ("divisor: la ruta con extensión no se parte", unido(f"He guardado el documento en {ruta}. ¿Algo más?"),
+         lambda r: ruta in r and len(list(partir(f"He guardado el documento en {ruta}. ¿Algo más?"))) == 2),
+        ("divisor: sigue cortando en '. ' y '?'", list(partir("Hola. Qué tal? Bien")),
+         lambda r: r == ["Hola.", "Qué tal?", "Bien"]),
+        ("divisor: decimal 3.5 no se parte", list(partir("Mide 3.5 metros. Listo")),
+         lambda r: r == ["Mide 3.5 metros.", "Listo"]),
+        ("divisor: punto final del texto cierra oración", list(partir("Todo listo.")), lambda r: r == ["Todo listo."]),
+        ("streaming: 'quien_soy.txt' no se corta", extraer("Guardé quien_soy.txt y listo"),
+         lambda r: r[2] is False),
+        ("streaming: '.' al final del acumulador espera al siguiente fragmento", extraer("Guardé quien_soy."),
+         lambda r: r[2] is False),
+        ("streaming: '. ' sí corta", extraer("Hola. Qué tal"), lambda r: r == ("Hola.", " Qué tal", True)),
+        ("TTS: conserva guiones bajos y punto internos de una ruta", limpiar(f"Guardado en {ruta}"),
+         lambda r: ruta in r),
+        ("TTS: sigue quitando markdown (**negrita**, _cursiva_, `código`)", limpiar("**Hola** _mundo_ `x`"),
+         lambda r: r == "Hola mundo x"),
+    ]
+    for nombre, obtenido, cond in pruebas:
+        k += 1
+        ok = bool(cond(obtenido))
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", str(obtenido)[:80], 0.0))
+    return k
+
+
 def _nivel1_limpieza(filas: list[dict], k: int) -> int:
     """La limpieza de la carpeta temporal del caso 10 borra solo lo propio: archivos con prefijo y la carpeta
     vacía; un archivo ajeno dentro NO se toca (y la carpeta se conserva); una carpeta fuera de %TEMP% se ignora."""
@@ -459,6 +500,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_espera_guardar_como(filas, cs, k)
     k = _nivel1_enrutador(filas, cs, ns, k)
     k = _nivel1_limpieza(filas, k)
+    k = _nivel1_rutas_en_voz(filas, ns, k)
 
     # Criterio de «coherente» del caso 10: acepta cifras y palabras (falso negativo con «ciento cuarenta y cuatro»).
     for resp, n, esp in CASOS_NUMERO:
