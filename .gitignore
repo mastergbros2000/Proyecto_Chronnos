@@ -31,3 +31,4 @@ logs/
 build/
 dist/
 .claude/settings.local.json
+.anchor/
