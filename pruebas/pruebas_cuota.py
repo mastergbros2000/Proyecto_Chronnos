@@ -136,7 +136,7 @@ def pruebas_rotacion_compleja():
         prueba("las tres agotadas: elige 3.5-flash-lite", elegido == L35, f"elegido={elegido}")
         env3.limpiar()
         # ruta rápida
-        prueba("ruta RÁPIDA fija: 3.5-lite, 3.1-lite, 2.5-lite", c.ruta(False) == [L35, L31, L25], str(c.ruta(False)))
+        prueba("ruta RÁPIDA fija: 3.5-lite, 3.1-lite (2.5-lite fuera: 404 en el sondeo)", c.ruta(False) == [L35, L31], str(c.ruta(False)))
     finally:
         cg.MODELOS = original
         env.limpiar()

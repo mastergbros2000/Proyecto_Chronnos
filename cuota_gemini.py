@@ -33,7 +33,7 @@ class ModeloGemini:
 
 # Límites del nivel gratuito (AI Studio, 2026-12-02). Capacidades: ver pruebas/sondeo_gemini.py.
 MODELOS: dict[str, ModeloGemini] = {m.nombre: m for m in (
-    ModeloGemini("gemini-3.5-flash-lite", 15, 500, True, None),
+    ModeloGemini("gemini-3.5-flash-lite", 15, 500, True, True),   # sondeo 2026-12-02: herramientas e imagen OK
     ModeloGemini("gemini-3.1-flash-lite", 15, None, None, None),
     ModeloGemini("gemini-2.5-flash-lite", 10, None, None, None),
     ModeloGemini("gemini-3.6-flash", 5, 20, None, None),
@@ -41,7 +41,9 @@ MODELOS: dict[str, ModeloGemini] = {m.nombre: m for m in (
     ModeloGemini("gemini-4-hydrogen", 5, 20, None, None),
 )}
 
-RUTA_RAPIDA = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite")
+# gemini-2.5-flash-lite quedó FUERA de la ruta: el sondeo del 2026-12-02 dio 404 («ya no está disponible para nuevos
+# usuarios» con esta clave). Sigue en MODELOS por si vuelve a estar disponible: basta añadirlo aquí al final.
+RUTA_RAPIDA = ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite")
 ROTACION_COMPLEJA = ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-hydrogen")
 RESPALDO_COMPLEJO = "gemini-3.5-flash-lite"
 
