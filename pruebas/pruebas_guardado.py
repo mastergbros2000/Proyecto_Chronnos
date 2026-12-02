@@ -586,7 +586,16 @@ class Contexto:
         self.verificar("cambios sin guardar" in r1.lower() or "deseas guardar" in r1.lower(),
                        f"el cierre no pidió confirmación: {r1[:100]}")
         self.verificar(bloc.vivo(), "el Bloc de notas se cerró antes de confirmar")
+        if ESPERAR_DIALOGO:   # con --respuesta-inmediata la foto en t=0 puede no verlo sin que sea un fallo
+            self.verificar(self.dialogo_existio, "tras pedir el cierre NO existe el diálogo de confirmación")
         return r1
+
+    def botones_pulsados(self) -> list[tuple]:
+        """[(acción, resultado)] de los _pulsar_boton de producción durante este caso."""
+        return self.env.botones[self.bot_ini:]
+
+    def sin_dialogo_abierto(self, bloc: Bloc) -> bool:
+        return not self._ventanas_extra(bloc)
 
     def sin_teclado(self):
         n = len(self.env.teclas) - self.teclas_ini
@@ -622,6 +631,8 @@ def caso_descartar(ctx: Contexto, frase: str):
     r2 = ctx.pc(frase)
     ctx.verificar(bloc.esperar_cerrado(), f"la ventana sigue abierta tras «{frase}»: {r2[:100]}")
     ctx.verificar("descart" in r2.lower(), f"la respuesta no indica descarte: {r2[:100]}")
+    ctx.verificar(ctx.botones_pulsados() == [("descartar", "ok")],
+                  f"no se pulsó 'No guardar' con efecto (botones={ctx.botones_pulsados()})")
     ctx.sin_teclado()
     ctx.sin_archivos_nuevos()
 
@@ -631,6 +642,13 @@ def caso_cancelar(ctx: Contexto):
     ctx.pedir_cierre(bloc)
     r2 = ctx.pc("cancélalo, no quiero guardarlo")
     time.sleep(1.0)
+    # Que la ventana siga abierta NO basta (pasaría igual si no hubiera diálogo y nada se pulsara): se exige que
+    # el diálogo existiera, que se pulsara 'Cancelar' con efecto, que el diálogo ya no esté y que no quede pendiente.
+    ctx.verificar(ctx.botones_pulsados() == [("cancelar", "ok")],
+                  f"no se pulsó 'Cancelar' con efecto (botones={ctx.botones_pulsados()}): {r2[:100]}")
+    ctx.verificar("he cancelado el cierre" in r2.lower(), f"la respuesta no confirma la cancelación: {r2[:100]}")
+    ctx.verificar(ctx.sin_dialogo_abierto(bloc), "el diálogo de confirmación sigue abierto tras cancelar")
+    ctx.verificar(ctx.env.cs.estado_guardado_pendiente() is None, "quedó una confirmación pendiente tras cancelar")
     ctx.verificar(bloc.vivo(), f"la ventana debía seguir abierta: {r2[:100]}")
     if bloc.vivo():
         ctx.verificar(bloc.contenido() == TEXTO_BASE, f"el documento cambió: {bloc.contenido()!r}")
