@@ -137,7 +137,7 @@ def _cargar_funciones_cerebro() -> dict:
     quiero = {"_sin_tildes", "_tipo_verbo_guardado", "_clasificar_confirmacion_guardado",
               "_extraer_destino_guardado", "_NEGADORES_GUARDADO", "_RELLENO_GUARDADO", "VENTANA_NEGACION",
               "_enrutar_guardado_pendiente", "_partir_en_oraciones", "_extraer_oracion_lista",
-              "_RE_ORDEN_CICLO_VIDA", "_es_orden_ciclo_vida"}
+              "_RE_ORDEN_CICLO_VIDA", "_es_orden_ciclo_vida", "_registrar_ruta_accion"}
     ns = {"re": re, "unicodedata": unicodedata}
     for nodo in ast.parse(src).body:
         nombre = getattr(nodo, "name", None)
@@ -357,14 +357,16 @@ def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
         r = cs.guardar_y_cerrar("guárdalos en el escritorio")
         p = cs._leer_pendiente() or {}
         pruebas.append(("carpeta sin nombre y 'Guardar como' aún no visible: pasa a fase 'nombre' con la carpeta",
-                        "con qué nombre" in r.lower() and p.get("fase") == "nombre" and p.get("carpeta") == carpeta_tmp,
+                        "con qué nombre" in r.lower() and p.get("fase") == "nombre" and p.get("carpeta") == carpeta_tmp
+                        and carpeta_tmp not in r and r.endswith("en el escritorio?"),
                         f"fase={p.get('fase')} carpeta={p.get('carpeta')} r={r[:60]}"))
 
         # 2) Llega el nombre y 'Guardar como' ya aparece: se completa con la ruta completa (sin 'No te entendí').
         e["aparece"] = True
         r = cs.guardar_y_cerrar(PREFIJO + "l1_sin_titulo")
         pruebas.append(("al llegar el nombre localiza 'Guardar como' y guarda con la carpeta fijada",
-                        r == f"He guardado el documento en la ruta {os.path.normpath(ruta_creada)}."
+                        r == f"He guardado el documento {PREFIJO}l1_sin_titulo en el escritorio."   # el 'escritorio' simulado es %TEMP%
+                        and carpeta_tmp not in r
                         and os.path.normcase(e["texto"]) == os.path.normcase(os.path.normpath(ruta_creada))
                         and cs.estado_guardado_pendiente() is None,
                         f"r={r[:70]} texto={e['texto'][-40:]}"))
@@ -375,7 +377,7 @@ def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
         preparar(aparece_tras_reintento=True)
         r = cs.guardar_y_cerrar(f"en el escritorio como {PREFIJO}l1_sin_titulo")
         pruebas.append(("sin 'Guardar como' ni otras ventanas: un único reintento (WM_CLOSE + Guardar) y guarda",
-                        r.startswith("He guardado el documento en la ruta") and e["cierres"] == 1,
+                        r.startswith("He guardado el documento ") and carpeta_tmp not in r and e["cierres"] == 1,
                         f"cierres={e['cierres']} r={r[:60]}"))
         if os.path.isfile(ruta_creada):
             os.remove(ruta_creada)
@@ -410,7 +412,7 @@ def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
         e["aparece"] = True
         r = cs.guardar_y_cerrar(f"en el escritorio como {nombre_raro}")
         pruebas.append(("la app añadió .txt por su cuenta: reporta la ruta que existe (con .txt) y no un falso error",
-                        r == f"He guardado el documento en la ruta {real_esperada}."
+                        r == f"He guardado el documento {nombre_raro} en el escritorio."
                         and cs.obtener_ultima_ruta_guardada() == real_esperada, f"r={r[-70:]}"))
         if os.path.isfile(real_esperada):
             os.remove(real_esperada)
@@ -422,7 +424,7 @@ def _nivel1_guardar_sin_titulo(filas: list[dict], cs, k: int) -> int:
         e["crear"] = os.path.join(carpeta_tmp, PREFIJO + "otro_nombre.txt")   # la app guarda con OTRO nombre: no se acepta
         r = cs.guardar_y_cerrar(f"en el escritorio como {PREFIJO}l1_nada.docx")
         pruebas.append(("si no existe ni la ruta pedida ni con .txt: avisa de verdad que no la encuentra",
-                        "no encuentro el archivo" in r and ruta_pedida in r, f"r={r[:90]}"))
+                        "no encuentro el archivo" in r and carpeta_tmp not in r, f"r={r[:90]}"))
         if os.path.isfile(e["crear"]):
             os.remove(e["crear"])
         e["crear"] = None
@@ -670,6 +672,59 @@ def _nivel1_extension_y_ruta_real(filas: list[dict], cs, k: int) -> int:
     return k
 
 
+def _nivel1_voz_sin_rutas(filas: list[dict], cs, ns: dict, k: int) -> int:
+    """Punto 5: por voz nunca se lee una ruta completa: ubicación en lenguaje natural + nombre sin extensión.
+    La ruta completa va solo a la terminal/log."""
+    escritorio, docs = cs._carpeta_conocida("desktop"), cs._carpeta_conocida("docs")
+    descargas = cs._carpeta_conocida("downloads")
+    pruebas = [
+        ("ubicación: escritorio", cs.describir_ubicacion(escritorio), lambda r: r == "en el escritorio"),
+        ("ubicación: Documentos", cs.describir_ubicacion(docs), lambda r: r == "en Documentos"),
+        ("ubicación: Descargas", cs.describir_ubicacion(descargas), lambda r: r == "en Descargas"),
+        ("ubicación: escritorio con '/' y mayúsculas distintas",
+         cs.describir_ubicacion(escritorio.upper().replace("\\", "/")), lambda r: r == "en el escritorio"),
+        ("ubicación: subcarpeta -> solo el nombre de la carpeta",
+         cs.describir_ubicacion(os.path.join(escritorio, "Proyectos")), lambda r: r == "en la carpeta Proyectos"),
+        ("ubicación: carpeta cualquiera sin la ruta completa",
+         cs.describir_ubicacion(r"D:\trabajo\clientes"), lambda r: r == "en la carpeta clientes" and "trabajo" not in r),
+        ("ubicación: raíz de unidad", cs.describir_ubicacion("D:\\"), lambda r: r == "en la unidad D"),
+        ("ubicación: vacía no revienta", cs.describir_ubicacion(""), lambda r: "desconocida" in r),
+        ("nombre hablado: sin extensión", cs.nombre_hablado(os.path.join(escritorio, "quién soy 2.0.txt")),
+         lambda r: r == "quién soy 2.0"),
+        ("nombre hablado: conserva guiones bajos del nombre", cs.nombre_hablado(r"C:\x\mi_archivo.md"),
+         lambda r: r == "mi_archivo"),
+        ("archivo hablado: nombre + ubicación, sin ruta ni extensión",
+         cs.describir_archivo(os.path.join(escritorio, "quién soy 2.0.txt")),
+         lambda r: r == "quién soy 2.0 en el escritorio"),
+    ]
+    # Buffer de acciones (alimenta «¿dónde guardaste ese archivo?»): natural, sin ruta completa.
+    turnos = []
+    ns["agregar_turno_asistente"] = lambda texto, **kw: turnos.append(texto)
+    ns["describir_archivo"] = cs.describir_archivo
+    ns["obtener_ultima_ruta_guardada"] = cs.obtener_ultima_ruta_guardada
+    original = cs._ULTIMA_RUTA_GUARDADA
+    try:
+        cs._ULTIMA_RUTA_GUARDADA = os.path.join(escritorio, "quién soy 2.0.txt")
+        ns["_registrar_ruta_accion"]("resolver_confirmacion_cierre", {}, "He guardado el documento quién soy 2.0 en el escritorio.")
+        ns["_registrar_ruta_accion"]("crear_o_modificar_archivo", {"ruta": os.path.join(docs, "notas.txt")},
+                                     "El archivo 'notas.txt' fue creado con éxito en 'x'.")
+    finally:
+        cs._ULTIMA_RUTA_GUARDADA = original
+    pruebas += [
+        ("buffer: «Guardé el documento …» natural y sin ruta", turnos[:1],
+         lambda r: r == ["[Acción] Guardé el documento quién soy 2.0 en el escritorio"]),
+        ("buffer: archivo escrito -> nombre sin extensión y ubicación", turnos[1:2],
+         lambda r: r == ["[Acción] Escribí el archivo notas en Documentos"]),
+        ("buffer: ninguna entrada contiene una ruta completa o extensión",
+         turnos, lambda r: len(r) == 2 and all(":\\" not in t and ".txt" not in t for t in r)),
+    ]
+    for nombre, obtenido, cond in pruebas:
+        k += 1
+        ok = bool(cond(obtenido))
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", str(obtenido)[:80], 0.0))
+    return k
+
+
 def _nivel1_texto_confirmacion(filas: list[dict], cs, k: int) -> int:
     """Punto 6: el texto hablado de la confirmación no contiene '/' (el TTS lo lee «barra diagonal») y es el pedido."""
     src_cerebro = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
@@ -852,6 +907,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_limpieza(filas, k)
     k = _nivel1_formato_sonda(filas, k)
     k = _nivel1_rutas_en_voz(filas, ns, k)
+    k = _nivel1_voz_sin_rutas(filas, cs, ns, k)
     k = _nivel1_texto_confirmacion(filas, cs, k)
     k = _nivel1_extension_y_ruta_real(filas, cs, k)
 
@@ -1162,6 +1218,19 @@ class Contexto:
         if not cond:
             self.fallos.append(msg)
 
+    def verificar_voz(self, respuesta: str, nombre: str, carpeta: Path):
+        """Lo que se DICE: nombre sin extensión y ubicación en lenguaje natural, sin ruta completa ni extensión."""
+        r = respuesta.lower()
+        cs = self.env.cs
+        clave = {"desktop": "escritorio", "docs": "documentos"}
+        palabra = next((v for k, v in clave.items() if cs._misma_ruta(str(carpeta), cs._carpeta_conocida(k))),
+                       Path(carpeta).name.lower())
+        self.verificar(nombre.lower() in r, f"la respuesta no dice el nombre del archivo ({nombre}): {respuesta[:120]}")
+        self.verificar(palabra in r, f"la respuesta no dice la ubicación en lenguaje natural ({palabra}): {respuesta[:120]}")
+        self.verificar(not re.search(r"[a-z]:\\", r) and str(carpeta).lower() not in r,
+                       f"la respuesta lee una ruta completa: {respuesta[:120]}")
+        self.verificar(f"{nombre.lower()}.txt" not in r, f"la respuesta lee la extensión del archivo: {respuesta[:120]}")
+
     def registrar_archivo(self, ruta: Path):
         """Registra un archivo que el script espera crear. Si ya existe, aborta sin tocarlo."""
         if not ruta.name.startswith(PREFIJO):
@@ -1320,7 +1389,7 @@ def caso_guardar_en_dos_pasos(ctx: Contexto, frase1: str, nombre: str, carpeta: 
     ctx.verificar(bloc.vivo(), "la ventana se cerró sin guardar")
     r3 = ctx.pc(nombre)
     ctx.verificar(ruta.is_file(), f"no existe {ruta}")
-    ctx.verificar(str(ruta).lower() in r3.lower(), f"la respuesta no menciona la ruta completa: {r3[:120]}")
+    ctx.verificar_voz(r3, nombre, carpeta)
     if ruta.is_file():
         ctx.verificar(ctx.leer_archivo(ruta) == TEXTO_BASE, f"contenido guardado distinto: {ctx.leer_archivo(ruta)!r}")
     ctx.verificar(bloc.esperar_cerrado(), "el Bloc de notas no se cerró tras guardar")
@@ -1336,7 +1405,7 @@ def caso_guardar_directo(ctx: Contexto):
     ctx.pedir_cierre(bloc)
     r2 = ctx.pc("guárdalo en el escritorio como " + nombre)
     ctx.verificar(ruta.is_file(), f"no existe {ruta}: {r2[:100]}")
-    ctx.verificar(str(ruta).lower() in r2.lower(), f"la respuesta no menciona la ruta completa: {r2[:120]}")
+    ctx.verificar_voz(r2, nombre, ctx.env.escritorio)
     ctx.verificar(bloc.esperar_cerrado(), "el Bloc de notas no se cerró tras guardar")
     ctx.sin_teclado()
     ctx.sin_archivos_nuevos((ruta,))
@@ -1353,7 +1422,7 @@ def caso_memoria_ruta(ctx: Contexto):
     n_ini = len(ctx.herramientas_usadas())
     r = ctx.pc("¿dónde guardaste ese archivo?")
     usadas = [h[0] for h in ctx.herramientas_usadas()[n_ini:]]
-    ctx.verificar(nombre.lower() in r.lower(), f"la respuesta no menciona el archivo/ruta: {r[:120]}")
+    ctx.verificar_voz(r, nombre, ctx.env.escritorio)
     ctx.verificar("buscar_archivo_en_disco" not in usadas and "explorar_carpeta" not in usadas,
                   f"buscó en disco: {usadas}")
     ctx.sin_archivos_nuevos((ruta,))

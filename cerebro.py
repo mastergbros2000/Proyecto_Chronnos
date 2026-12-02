@@ -46,6 +46,7 @@ from control_sistema import (
     MAX_FRASES_NO_ENTENDIDAS,
     obtener_ultima_ruta_guardada,
     PREGUNTA_GUARDADO,
+    describir_archivo,
     obtener_especificaciones_hardware
 )
 from navegador_web import (
@@ -192,6 +193,8 @@ PROMPT_SISTEMA_BASE = (
     "5. Si el usuario pide apagar, cerrar o desconectar el sistema o a Chronnos, usa 'apagar_chronnos' (NO apaga el PC). "
     "Si pide que descanses o te quedes en segundo plano, usa 'entrar_en_reposo'.\n"
     "6. Si la orden es incompleta o ambigua (falta el objeto, ej. 'cierra la', 'abre el'), pregunta antes de llamar una herramienta.\n"
+    "7. Por voz NUNCA leas rutas completas (como C:\\Users\\...): di la ubicación en lenguaje natural ('en el escritorio', "
+    "'en Documentos', 'en la carpeta X') y el nombre del archivo sin extensión.\n"
 )
 
 # Órdenes de ciclo de vida solicitadas por el LLM; main.py las consume tras procesar_respuesta().
@@ -248,7 +251,7 @@ def _armar_prompt_sistema_actualizado() -> str:
         f"- Ante un retorno de 'REQUIERE_CONFIRMACION_GUARDADO', pregunta al usuario exactamente: «¿Quieres guardar los cambios, descartarlos o cancelar?» (sin barras ni símbolos).\n"
         f"- Cuando el usuario responda a esa pregunta con 'guardar', 'descartar', 'no guardar' o 'cancelar', invoca 'resolver_confirmacion_cierre'.\n"
         f"- NUNCA elijas tú 'descartar' ni afirmes que cerraste 'sin guardar': solo si el usuario lo dijo explícitamente; el sistema rechaza un descarte no confirmado.\n"
-        f"- Ante 'REQUIERE_NOMBRE_GUARDADO', pregunta nombre y carpeta; al responder, invoca 'resolver_confirmacion_cierre' con accion 'guardar' y ruta_guardado con lo dicho. Dile al usuario la ruta completa que devuelva la herramienta.\n"
+        f"- Ante 'REQUIERE_NOMBRE_GUARDADO', pregunta nombre y carpeta; al responder, invoca 'resolver_confirmacion_cierre' con accion 'guardar' y ruta_guardado con lo dicho. Dile al usuario solo lo que devuelva la herramienta (ubicación en lenguaje natural y nombre sin extensión), nunca una ruta completa.\n"
         f"- Para consultar especificaciones detalladas de hardware (CPU, GPU, RAM, placa), invoca 'obtener_especificaciones_hardware'.\n"
     )
 
@@ -571,14 +574,17 @@ def _registrar_ruta_accion(fn: str, args: dict, resultado: str):
     ruta = ""
     verbo = ""
     guardada = obtener_ultima_ruta_guardada()
-    if fn == "resolver_confirmacion_cierre" and guardada and guardada in resultado:
-        ruta, verbo = guardada, "Guardé el archivo en"
+    if fn == "resolver_confirmacion_cierre" and guardada and resultado.startswith("He guardado el documento"):
+        ruta, verbo = guardada, "Guardé el documento"
     elif fn == "crear_o_modificar_archivo" and "con éxito" in resultado:
-        ruta, verbo = str(args.get("ruta", "")), "Escribí el archivo en"
+        ruta, verbo = str(args.get("ruta", "")), "Escribí el archivo"
     elif fn == "leer_archivo_local" and not resultado.lower().startswith("error"):
         ruta, verbo = str(args.get("ruta", "")), "Abrí el archivo"
     if ruta:
-        agregar_turno_asistente(f"[Acción] {verbo}: {ruta}")
+        # Lo que se DICE: nombre sin extensión y ubicación en lenguaje natural (el buffer alimenta las respuestas
+        # habladas, p. ej. '¿dónde guardaste ese archivo?'). La ruta completa solo va a la terminal.
+        print(f"[Acción] {verbo}, ruta completa: {ruta}")
+        agregar_turno_asistente(f"[Acción] {verbo} {describir_archivo(ruta)}")
 
 def _extraer_destino_guardado(texto: str) -> str:
     """Devuelve el texto si menciona nombre/carpeta/ruta de guardado; '' si solo dice 'guárdalo'."""

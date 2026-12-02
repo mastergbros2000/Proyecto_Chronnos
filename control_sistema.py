@@ -742,6 +742,33 @@ def _carpeta_conocida(clave: str) -> str:
     base = os.path.expanduser("~")
     return os.path.join(base, {"desktop": "Desktop", "docs": "Documents", "downloads": "Downloads"}[clave])
 
+def _misma_ruta(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+def describir_ubicacion(carpeta: str) -> str:
+    """Carpeta en lenguaje natural PARA LA VOZ: 'en el escritorio', 'en Documentos', 'en Descargas' o
+    'en la carpeta X' (solo el nombre de la última carpeta). La ruta completa nunca se dice en voz alta: va al log."""
+    carpeta = (carpeta or "").strip()
+    if not carpeta:
+        return "en una carpeta desconocida"
+    for clave, frase in (("desktop", "en el escritorio"), ("docs", "en Documentos"), ("downloads", "en Descargas")):
+        if _misma_ruta(carpeta, _carpeta_conocida(clave)):
+            return frase
+    norm = os.path.normpath(carpeta)
+    nombre = os.path.basename(norm)
+    if not nombre:   # raíz de unidad: 'C:\'
+        return f"en la unidad {os.path.splitdrive(norm)[0].rstrip(':') or 'principal'}"
+    return f"en la carpeta {nombre}"
+
+def nombre_hablado(ruta: str) -> str:
+    """Nombre del archivo sin extensión, para decirlo en voz alta ('quién soy 2.0.txt' -> 'quién soy 2.0')."""
+    base = os.path.basename(os.path.normpath(ruta or ""))
+    return os.path.splitext(base)[0] or base
+
+def describir_archivo(ruta: str) -> str:
+    """'quién soy 2.0 en el escritorio': nombre sin extensión + ubicación natural. Sin rutas completas."""
+    return f"{nombre_hablado(ruta)} {describir_ubicacion(os.path.dirname(os.path.normpath(ruta or '')))}"
+
 def _interpretar_destino(texto: str):
     """
     Extrae (carpeta | None, nombre | None) de una frase libre o una ruta.
@@ -927,7 +954,7 @@ def _completar_guardar_como(pend: dict, destino: str) -> str:
         _fijar_pendiente(pend["hwnd"], pend["pid"], pend["titulo"], fase="nombre",
                          dialogo=dlg if _visible(dlg) else 0, carpeta=carpeta or "")
         if carpeta:
-            return f"REQUIERE_NOMBRE_GUARDADO: ¿Con qué nombre lo guardo en {carpeta}?"
+            return f"REQUIERE_NOMBRE_GUARDADO: ¿Con qué nombre lo guardo {describir_ubicacion(carpeta)}?"
         return _MSG_PEDIR_NOMBRE
     if not _visible(dlg):
         dlg, ventanas = _localizar_guardar_como(pend)
@@ -939,7 +966,8 @@ def _completar_guardar_como(pend: dict, destino: str) -> str:
         pend = _leer_pendiente()
     carpeta = carpeta or _carpeta_conocida("docs")
     if not os.path.isdir(carpeta):
-        return f"La carpeta '{carpeta}' no existe. Dime otra carpeta; no he guardado nada."
+        print(f"[Guardado] La carpeta no existe: {carpeta}")   # ruta completa solo al log, nunca a la voz
+        return f"Esa carpeta no existe ({describir_ubicacion(carpeta)}). Dime otra carpeta; no he guardado nada."
     ruta = os.path.normpath(os.path.join(carpeta, nombre))
 
     sfx = _sufijo(pend)
@@ -962,15 +990,19 @@ def _completar_guardar_como(pend: dict, destino: str) -> str:
             # 'Confirmar Guardar como' (¿reemplazar?): se responde No para NO sobrescribir y dejar libre 'Guardar como'.
             for d in extras:
                 _pulsar_boton(d, "rechazar")
-            return (f"Ya existe un archivo en {ruta}. No lo reemplacé. Dime otro nombre: ¿con qué nombre lo guardo?")
+            print(f"[Guardado] Ya existía, no se reemplazó: {ruta}")
+            return (f"Ya existe un archivo llamado {describir_archivo(ruta)}. No lo reemplacé. "
+                    f"Dime otro nombre: ¿con qué nombre lo guardo?")
         return "Pulsé 'Guardar' pero el diálogo no respondió. Lo dejo como está." + sfx
 
     real = _ruta_guardada_real(ruta)
     if real:
         _ULTIMA_RUTA_GUARDADA = real
         _limpiar_pendiente()
-        return f"He guardado el documento en la ruta {real}."
-    return f"Pulsé 'Guardar' pero no encuentro el archivo en {ruta}."
+        print(f"[Guardado] Ruta completa: {real}")   # la ruta completa va solo a la terminal/log
+        return f"He guardado el documento {describir_archivo(real)}."
+    print(f"[Guardado] No existe ni {ruta} ni {ruta}.txt")
+    return f"Pulsé 'Guardar' pero no encuentro el archivo {describir_archivo(ruta)}."
 
 def guardar_y_cerrar(ruta_o_nombre: str = None) -> str:
     """
