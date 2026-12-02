@@ -707,7 +707,8 @@ def _nivel1_voz_sin_rutas(filas: list[dict], cs, ns: dict, k: int) -> int:
     # Buffer de acciones (alimenta «¿dónde guardaste ese archivo?»): natural, sin ruta completa.
     turnos = []
     ns["agregar_turno_asistente"] = lambda texto, **kw: turnos.append(texto)
-    ns["describir_archivo"] = cs.describir_archivo
+    ns["describir_ubicacion"], ns["nombre_hablado"] = cs.describir_ubicacion, cs.nombre_hablado
+    ns["os"] = os
     ns["obtener_ultima_ruta_guardada"] = cs.obtener_ultima_ruta_guardada
     original = cs._ULTIMA_RUTA_GUARDADA
     try:
@@ -719,9 +720,9 @@ def _nivel1_voz_sin_rutas(filas: list[dict], cs, ns: dict, k: int) -> int:
         cs._ULTIMA_RUTA_GUARDADA = original
     pruebas += [
         ("buffer: «Guardé el documento …» natural y sin ruta", turnos[:1],
-         lambda r: r == ["[Acción] Guardé el documento quién soy 2.0 en el escritorio"]),
+         lambda r: r == ["[Acción] Guardé el documento: quién soy 2.0, en el escritorio"]),
         ("buffer: archivo escrito -> nombre sin extensión y ubicación", turnos[1:2],
-         lambda r: r == ["[Acción] Escribí el archivo notas en Documentos"]),
+         lambda r: r == ["[Acción] Escribí el archivo: notas, en Documentos"]),
         ("buffer: ninguna entrada contiene una ruta completa o extensión",
          turnos, lambda r: len(r) == 2 and all(":\\" not in t and ".txt" not in t for t in r)),
     ]

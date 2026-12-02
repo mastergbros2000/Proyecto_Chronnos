@@ -47,6 +47,8 @@ from control_sistema import (
     obtener_ultima_ruta_guardada,
     PREGUNTA_GUARDADO,
     describir_archivo,
+    describir_ubicacion,
+    nombre_hablado,
     obtener_especificaciones_hardware
 )
 from navegador_web import (
@@ -195,6 +197,8 @@ PROMPT_SISTEMA_BASE = (
     "6. Si la orden es incompleta o ambigua (falta el objeto, ej. 'cierra la', 'abre el'), pregunta antes de llamar una herramienta.\n"
     "7. Por voz NUNCA leas rutas completas (como C:\\Users\\...): di la ubicación en lenguaje natural ('en el escritorio', "
     "'en Documentos', 'en la carpeta X') y el nombre del archivo sin extensión.\n"
+    "8. Si preguntan dónde guardaste o abriste algo, responde SIEMPRE con el nombre y la ubicación que figuran en la última "
+    "línea '[Acción]' del historial (ej.: 'Lo guardé como quien soy, en el escritorio'); nunca solo la ubicación.\n"
 )
 
 # Órdenes de ciclo de vida solicitadas por el LLM; main.py las consume tras procesar_respuesta().
@@ -512,7 +516,7 @@ def _pide_camara(texto: str) -> bool:
     return any(re.search(p, texto) for p in _PATRONES_CAMARA)
 
 # Diagnóstico del arnés ReAct (imprime iteración, herramienta y duplicados). Poner en False para apagarlo.
-DIAGNOSTICO_REACT = True
+DIAGNOSTICO_REACT = False
 
 # Herramientas con efecto físico/persistente: una llamada idéntica repetida dentro de la MISMA respuesta
 # del modelo (llamadas paralelas duplicadas) se ejecuta una sola vez.
@@ -595,7 +599,7 @@ def _registrar_ruta_accion(fn: str, args: dict, resultado: str):
         # Lo que se DICE: nombre sin extensión y ubicación en lenguaje natural (el buffer alimenta las respuestas
         # habladas, p. ej. '¿dónde guardaste ese archivo?'). La ruta completa solo va a la terminal.
         print(f"[Acción] {verbo}, ruta completa: {ruta}")
-        agregar_turno_asistente(f"[Acción] {verbo} {describir_archivo(ruta)}")
+        agregar_turno_asistente(f"[Acción] {verbo}: {nombre_hablado(ruta)}, {describir_ubicacion(os.path.dirname(os.path.normpath(ruta)))}")
 
 def _extraer_destino_guardado(texto: str) -> str:
     """Devuelve el texto si menciona nombre/carpeta/ruta de guardado; '' si solo dice 'guárdalo'."""
