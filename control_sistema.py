@@ -226,8 +226,10 @@ def _detectar_dialogo_modal(hwnd_padre: int, pid_padre: int) -> bool:
         return True
         
     # 2. Comprobar ventana en primer plano si pertenece al mismo proceso o es cuadro de diálogo
+    # La propia ventana objetivo NO cuenta: su título ("*Sin título: Bloc de notas") contiene "bloc de notas"
+    # y daba un falso positivo inmediato, antes de que el diálogo existiera (carrera tras WM_CLOSE).
     fg_hwnd = win32gui.GetForegroundWindow()
-    if fg_hwnd and win32gui.IsWindowVisible(fg_hwnd):
+    if fg_hwnd and fg_hwnd != hwnd_padre and win32gui.IsWindowVisible(fg_hwnd):
         _, fg_pid = win32process.GetWindowThreadProcessId(fg_hwnd)
         clase = win32gui.GetClassName(fg_hwnd)
         titulo_fg = win32gui.GetWindowText(fg_hwnd).lower()
@@ -424,7 +426,18 @@ _BOTONES = {
     "guardar": {"guardar", "save", "si", "yes"},
     "descartar": {"no guardar", "don't save", "dont save", "discard", "no"},
     "cancelar": {"cancelar", "cancel"},
+    "rechazar": {"no", "cancelar", "cancel"},   # 'Confirmar Guardar como' (¿reemplazar?): se responde No
 }
+
+# Cada mensaje de error con la confirmación aún abierta repite la pregunta: así el enrutador de cerebro.py
+# (que exige esas frases en el último turno del asistente) sigue interpretando la siguiente respuesta del usuario.
+_SUFIJO_PENDIENTE = {
+    "confirmar": " Sigue pendiente: ¿deseas guardar los cambios, descartarlos o cancelar?",
+    "nombre": " Sigue pendiente: ¿con qué nombre lo guardo?",
+}
+
+def _sufijo(pend: dict | None) -> str:
+    return _SUFIJO_PENDIENTE.get((pend or {}).get("fase", ""), "")
 
 def _norm_boton(texto: str) -> str:
     """Texto de botón normalizado: sin '&' (atajo), sin tildes, minúsculas."""
@@ -514,6 +527,36 @@ def _buscar_dialogo_guardado(hwnd: int, pid: int) -> int:
             return d
     return 0
 
+_ESPERA_DIALOGO_S = 3.0
+_EM_GETMODIFY = 0x00B8
+
+def _esperar_dialogo(hwnd: int, pid: int, max_s: float = _ESPERA_DIALOGO_S, intervalo: float = 0.1) -> int:
+    """Espera hasta max_s a que exista el diálogo de confirmación (WM_CLOSE es asíncrono). 0 si no aparece."""
+    limite = time.time() + max_s
+    while True:
+        dlg = _buscar_dialogo_guardado(hwnd, pid)
+        if dlg:
+            return dlg
+        if time.time() >= limite or not win32gui.IsWindow(hwnd):
+            return 0
+        time.sleep(intervalo)
+
+def _tiene_cambios_sin_guardar(hwnd: int) -> bool:
+    """True si la ventana indica cambios sin guardar: título con '*' inicial (Bloc de notas) o control de edición
+    con el indicador de modificado (EM_GETMODIFY). Solo lectura, no envía nada que cambie el documento."""
+    if not _ventana_sigue_abierta(hwnd):
+        return False
+    if (win32gui.GetWindowText(hwnd) or "").lstrip().startswith("*"):
+        return True
+    for clase in ("Edit", "RichEdit20W", "RichEdit50W"):
+        for h, _ in _hijos_clase(hwnd, clase):
+            try:
+                if win32gui.SendMessage(h, _EM_GETMODIFY, 0, 0):
+                    return True
+            except win32gui.error as e:
+                print(f"[Cierre: no pude consultar el indicador de modificado]: {e}")
+    return False
+
 def _pulsar_boton(dialogo: int, clave: str) -> str:
     """Pulsa con BM_CLICK el botón de la acción. Devuelve 'ok' | 'sin_boton' | 'sin_efecto'. Nunca usa teclado."""
     variantes = _BOTONES[clave]
@@ -528,16 +571,36 @@ def _actuar_en_dialogo(clave: str):
     pend = _leer_pendiente()
     if not pend:
         return None, "No hay ninguna confirmación de guardado pendiente. No he pulsado nada."
-    dlg = pend["dialogo"] if _visible(pend.get("dialogo", 0)) else _buscar_dialogo_guardado(pend["hwnd"], pend["pid"])
+    hwnd, pid, titulo, sfx = pend["hwnd"], pend["pid"], pend["titulo"], _sufijo(pend)
+    # 1) Esperar hasta ~3 s al diálogo: WM_CLOSE es asíncrono y la respuesta del usuario puede llegar enseguida.
+    dlg = pend["dialogo"] if _visible(pend.get("dialogo", 0)) else _esperar_dialogo(hwnd, pid)
     if not dlg:
-        if not win32gui.IsWindow(pend["hwnd"]):
+        if not _ventana_sigue_abierta(hwnd):
             _limpiar_pendiente()
-        return pend, f"No encuentro el diálogo de confirmación de '{pend['titulo']}'. No he pulsado nada."
+            return pend, f"'{titulo}' ya no está abierta. No he pulsado nada."
+        if clave == "cancelar":
+            # Cancelar sin diálogo: no hay nada que cancelar y NO se envía nada a la ventana.
+            _limpiar_pendiente()
+            pend["sin_dialogo"] = True
+            return pend, None
+        # 2) Guardar/descartar sin diálogo: si la ventana tiene cambios sin guardar se re-envía WM_CLOSE
+        #    (sigue siendo cierre suave: la propia app pregunta) y se espera al diálogo antes de pulsar.
+        if not _tiene_cambios_sin_guardar(hwnd):
+            _limpiar_pendiente()
+            return pend, f"No veo cambios sin guardar ni diálogo en '{titulo}'. No he hecho nada."
+        win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+        dlg = _esperar_dialogo(hwnd, pid)
+        if not dlg:
+            if not _ventana_sigue_abierta(hwnd):
+                _limpiar_pendiente()
+                return pend, f"'{titulo}' se cerró sin mostrar el diálogo de confirmación. No he pulsado nada."
+            return pend, f"No encuentro el diálogo de confirmación de '{titulo}', ni reenviando el cierre. No he pulsado nada." + sfx
+    pend["dialogo"] = dlg
     r = _pulsar_boton(dlg, clave)
     if r == "sin_boton":
-        return pend, f"No encontré el botón '{clave}' en el diálogo de '{pend['titulo']}'. Lo dejo como está."
+        return pend, f"No encontré el botón '{clave}' en el diálogo de '{titulo}'. Lo dejo como está." + sfx
     if r == "sin_efecto":
-        return pend, f"Pulsé el botón '{clave}' pero el diálogo no respondió. Lo dejo como está."
+        return pend, f"Pulsé el botón '{clave}' pero el diálogo no respondió. Lo dejo como está." + sfx
     return pend, None
 
 def descartar_cambios_cierre() -> str:
@@ -566,6 +629,8 @@ def cancelar_cierre() -> str:
     if err:
         return err
     _limpiar_pendiente()
+    if pend.get("sin_dialogo"):
+        return f"No había ningún diálogo abierto, así que no envié nada. '{pend['titulo']}' sigue abierta."
     return f"He cancelado el cierre de '{pend['titulo']}'; sigue abierta."
 
 _MSG_PEDIR_NOMBRE = ("REQUIERE_NOMBRE_GUARDADO: El documento no tiene título. "
@@ -670,20 +735,25 @@ def _completar_guardar_como(pend: dict, destino: str) -> str:
         return f"La carpeta '{carpeta}' no existe. Dime otra carpeta; no he guardado nada."
     ruta = os.path.normpath(os.path.join(carpeta, nombre))
 
+    sfx = _sufijo(pend)
     edit = _editor_nombre(dlg)
     if not edit:
-        return "No encontré el cuadro de nombre en 'Guardar como'. Lo dejo como está."
+        return "No encontré el cuadro de nombre en 'Guardar como'. Lo dejo como está." + sfx
     win32gui.SendMessage(edit, win32con.WM_SETTEXT, 0, ruta)
     if _leer_texto_control(edit) != ruta:
-        return "No pude escribir el nombre en 'Guardar como'. Lo dejo como está."
+        return "No pude escribir el nombre en 'Guardar como'. Lo dejo como está." + sfx
 
     r = _pulsar_boton(dlg, "guardar")
     if r == "sin_boton":
-        return "No encontré el botón 'Guardar' en 'Guardar como'. Lo dejo como está."
+        return "No encontré el botón 'Guardar' en 'Guardar como'. Lo dejo como está." + sfx
     if r == "sin_efecto":
-        if any(_hijos_clase(d, "Button") for d in _dialogos_del_proceso(pend["pid"], excluir=(dlg,))):
-            return f"Ya existe un archivo en {ruta}. No lo reemplacé; dime otro nombre."
-        return "Pulsé 'Guardar' pero el diálogo no respondió. Lo dejo como está."
+        extras = [d for d in _dialogos_del_proceso(pend["pid"], excluir=(dlg,)) if _hijos_clase(d, "Button")]
+        if extras:
+            # 'Confirmar Guardar como' (¿reemplazar?): se responde No para NO sobrescribir y dejar libre 'Guardar como'.
+            for d in extras:
+                _pulsar_boton(d, "rechazar")
+            return (f"Ya existe un archivo en {ruta}. No lo reemplacé. Dime otro nombre: ¿con qué nombre lo guardo?")
+        return "Pulsé 'Guardar' pero el diálogo no respondió. Lo dejo como está." + sfx
 
     if _esperar(lambda: os.path.isfile(ruta), 2.0):
         _ULTIMA_RUTA_GUARDADA = ruta
@@ -702,10 +772,10 @@ def guardar_y_cerrar(ruta_o_nombre: str = None) -> str:
     if pend["fase"] == "nombre":
         return _completar_guardar_como(pend, ruta_o_nombre)
 
-    confirm = pend.get("dialogo") if _visible(pend.get("dialogo", 0)) else _buscar_dialogo_guardado(pend["hwnd"], pend["pid"])
     pend, err = _actuar_en_dialogo("guardar")
     if err:
         return err
+    confirm = pend.get("dialogo", 0)   # diálogo de confirmación que se acaba de pulsar (se excluye al buscar 'Guardar como')
 
     # Resultado: la ventana se cierra (ya tenía nombre) o aparece 'Guardar como' (tiene un cuadro Edit).
     resultado = {"d": 0}
