@@ -14,7 +14,8 @@ from audio import (
     reproducir_chime_activacion, 
     reproducir_chime_ejecucion
 )
-from cerebro import procesar_respuesta, generar_stream_oraciones, interrupcion_stream
+from cerebro import procesar_respuesta, generar_stream_oraciones, interrupcion_stream, consumir_orden_sistema
+from control_sistema import cancelar_pendiente_por_orden
 from agenda_y_tiempo import registrar_callback_voz, cargar_y_reprogramar_recordatorios_existentes
 from navegador_web import cerrar_navegador
 from memoria import memoria_activa, limpiar_buffer
@@ -107,7 +108,8 @@ def normalizar_wake_word(texto: str) -> list[str]:
     return tokens
 
 _RELLENO_ORDEN = {"por", "favor", "muchas", "ok", "vale"} | VARIANTES_CRONOS
-_ORDENES_APAGAR = {"apaga", "apagar", "apagate", "desconecta", "desconectate", "desconectar", "salir", "finalizar", "ya puedes apagarte"}
+_ORDENES_APAGAR = {"apaga", "apagar", "apagate", "desconecta", "desconectate", "desconectar", "salir", "finalizar", "ya puedes apagarte",
+                   "apagar sistema", "apaga el sistema"}
 _ORDENES_DORMIR = {"gracias", "descansa", "eso es todo", "duerme", "adios",
                    "gracias eso es todo", "eso es todo gracias", "puedes descansar"}
 
@@ -175,17 +177,21 @@ try:
                     comando = escuchar(silencioso=False)
                     
                     if comando is None:
+                        cancelar_pendiente_por_orden()   # un guardado pendiente no debe quedar atrapado al reposar
                         hablar("Entrando en reposo.")
                         break
-                    
+
                     comando_min = comando.lower()
-                    
+
+                    # Apagado y reposo funcionan SIEMPRE: si había un guardado pendiente se cancela antes.
                     if _es_orden_exacta(comando_min, _ORDENES_APAGAR):
+                        cancelar_pendiente_por_orden()
                         apagar_sistema()
 
                     if _es_orden_exacta(comando_min, _ORDENES_DORMIR):
+                        cancelar_pendiente_por_orden()
                         hablar("De acuerdo, me quedo en segundo plano.")
-                        break 
+                        break
                         
                     print("[Chronnos está pensando...]")
                     interrupcion_stream.clear()
@@ -194,6 +200,15 @@ try:
                     # se reproduce el chime de ejecución exitosa y se habla directamente.
                     # Si devuelve un generador (ruta conversacional), se usa hablar_stream.
                     if isinstance(respuesta, str):
+                        # Órdenes de ciclo de vida pedidas por el LLM (herramientas apagar_chronnos / entrar_en_reposo)
+                        orden_llm = consumir_orden_sistema()
+                        if orden_llm in ("apagar", "reposo"):
+                            cancelar_pendiente_por_orden()
+                        if orden_llm == "apagar":
+                            apagar_sistema()
+                        if orden_llm == "reposo":
+                            hablar("De acuerdo, me quedo en segundo plano.")
+                            break
                         reproducir_chime_ejecucion()
                         hablar(respuesta)
                         # Registrar el turno en el buffer de consolidación

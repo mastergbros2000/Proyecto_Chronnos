@@ -7,6 +7,8 @@ import base64
 import io
 import re
 import queue
+import unicodedata
+from types import SimpleNamespace
 from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
@@ -34,6 +36,19 @@ from control_sistema import (
     cerrar_ventana_especifica,
     cerrar_grupo_ventanas,
     resolver_confirmacion_cierre,
+    estado_guardado_pendiente,
+    autorizar_descarte_por_usuario,
+    pendiente_obsoleto,
+    cancelar_pendiente_por_orden,
+    cancelar_cierre_automatico,
+    registrar_frase_no_entendida,
+    reiniciar_frases_no_entendidas,
+    MAX_FRASES_NO_ENTENDIDAS,
+    obtener_ultima_ruta_guardada,
+    PREGUNTA_GUARDADO,
+    describir_archivo,
+    describir_ubicacion,
+    nombre_hablado,
     obtener_especificaciones_hardware
 )
 from navegador_web import (
@@ -86,18 +101,86 @@ GITHUB_MODELS_API_KEY = os.getenv("GITHUB_MODELS_API_KEY")
 SAMBANOVA_API_KEY = os.getenv("SAMBANOVA_API_KEY")
 
 TIMEOUT_RED = 12.0
+# Fase 5 Parte 1: plazos de pared (segundos). TIMEOUT_RED solo acota cada fase de httpx, no el total.
+PLAZO_PRIMER_TEXTO = 8      # máx. espera hasta el primer fragmento de texto/function call de un stream
+PLAZO_STREAM_TOTAL = 30     # máx. duración total de un stream
+PRESUPUESTO_CASCADA = 20    # máx. por cada llamada a generar_con_respaldo (todos los proveedores sumados)
+PLAZO_POR_PROVEEDOR = 8     # máx. por cada proveedor individual, para que uno lento no consuma todo el presupuesto
+MENSAJE_SIN_RESPUESTA = "No pude obtener respuesta, intenta de nuevo."
 
-client_cloudflare = OpenAI(api_key=CLOUDFLARE_API_KEY, base_url=f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1", timeout=TIMEOUT_RED) if CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID else None
+client_cloudflare = OpenAI(api_key=CLOUDFLARE_API_KEY, base_url=f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1", timeout=TIMEOUT_RED, max_retries=0) if CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID else None
 client_gemini = genai.Client(api_key=GOOGLE_API_KEY, http_options=types.HttpOptions(timeout=int(TIMEOUT_RED * 1000))) if GOOGLE_API_KEY else None
-client_openrouter = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1", timeout=TIMEOUT_RED) if OPENROUTER_API_KEY else None
+client_openrouter = OpenAI(api_key=OPENROUTER_API_KEY, base_url="https://openrouter.ai/api/v1", timeout=TIMEOUT_RED, max_retries=0) if OPENROUTER_API_KEY else None
 client_cohere = cohere.ClientV2(COHERE_API_KEY, timeout=TIMEOUT_RED) if COHERE_API_KEY else None
 client_hf = InferenceClient(api_key=HUGGINGFACE_API_KEY, timeout=TIMEOUT_RED) if HUGGINGFACE_API_KEY else None
-client_github = OpenAI(api_key=GITHUB_MODELS_API_KEY, base_url="https://models.inference.ai.azure.com", timeout=TIMEOUT_RED) if GITHUB_MODELS_API_KEY else None
-client_sambanova = OpenAI(api_key=SAMBANOVA_API_KEY, base_url="https://api.sambanova.ai/v1", timeout=TIMEOUT_RED) if SAMBANOVA_API_KEY else None
+client_github = OpenAI(api_key=GITHUB_MODELS_API_KEY, base_url="https://models.github.ai/inference", timeout=TIMEOUT_RED, max_retries=0) if GITHUB_MODELS_API_KEY else None
+client_sambanova = OpenAI(api_key=SAMBANOVA_API_KEY, base_url="https://api.sambanova.ai/v1", timeout=TIMEOUT_RED, max_retries=0) if SAMBANOVA_API_KEY else None
 
+# Modelos de Gemini (misma clave, cuota independiente por modelo).
+MODELO_GEMINI_PRINCIPAL = "gemini-3.6-flash"
+# Completar con un modelo "flash" listado por: python scratch_test_gemini.py --listar
+# Vacío = no se agrega el respaldo a la cascada.
+MODELO_GEMINI_RESPALDO = "gemini-3.5-flash-lite"
+
+# penalizaciones_api[nombre] = instante (time.time()) en que vence la penalización.
 penalizaciones_api = {}
-TIEMPO_CASTIGO = 20
+# Proveedores deshabilitados por error permanente (401/402/403) durante la sesión: nombre -> motivo.
+proveedores_deshabilitados: dict[str, str] = {}
+TIEMPO_CASTIGO = 20          # penalización por defecto (errores no clasificados)
+CASTIGO_RATE_LIMIT = 60      # 429
+CASTIGO_SATURACION = 15      # 503 / 504 / timeout
 _ultimo_proveedor_sano: str | None = None
+
+
+def _codigo_http(e: BaseException) -> int | None:
+    """Extrae el código HTTP de la excepción (openai/cohere: status_code; google-genai: code) o del texto."""
+    for atributo in ("status_code", "code"):
+        valor = getattr(e, atributo, None)
+        if isinstance(valor, int) and 100 <= valor <= 599:
+            return valor
+    m = re.search(r"\b(401|402|403|429|503|504)\b", str(e))
+    return int(m.group(1)) if m else None
+
+
+def _clasificar_error(e: BaseException) -> tuple[float | None, str]:
+    """Devuelve (segundos de penalización, motivo). None = deshabilitar el proveedor toda la sesión."""
+    codigo = _codigo_http(e)
+    msg = str(e).lower()
+    if codigo in (401, 402, 403):
+        return None, f"HTTP {codigo} (credencial/pago/permiso; permanente)"
+    if codigo == 429 or "rate limit" in msg or "resource exhausted" in msg:
+        return CASTIGO_RATE_LIMIT, "429 límite de cuota"
+    if isinstance(e, TimeoutError) or codigo in (503, 504) or any(
+        c in msg for c in ("timeout", "timed out", "unavailable", "overloaded", "deadline")
+    ):
+        return CASTIGO_SATURACION, "503/504/timeout"
+    return TIEMPO_CASTIGO, "error no clasificado"
+
+
+def _penalizar_proveedor(nombre: str, e: BaseException) -> None:
+    """Aplica la penalización que corresponde al tipo de error; los permanentes se registran una sola vez."""
+    segundos, motivo = _clasificar_error(e)
+    if segundos is None:
+        if nombre not in proveedores_deshabilitados:
+            proveedores_deshabilitados[nombre] = motivo
+            print(f"[Coordinador: {nombre} DESHABILITADO el resto de la sesión: {motivo}]")
+        return
+    penalizaciones_api[nombre] = time.time() + segundos
+    print(f"[Coordinador: {nombre} penalizado {int(segundos)}s ({motivo}): {str(e)[:120]}]")
+
+
+def _segundos_penalizacion(nombre: str) -> float:
+    """Segundos que faltan para que venza la penalización de nombre (0 si no está penalizado)."""
+    if nombre in proveedores_deshabilitados:
+        return float("inf")
+    vence = penalizaciones_api.get(nombre)
+    if vence is None:
+        return 0.0
+    restante = vence - time.time()
+    if restante <= 0:
+        penalizaciones_api.pop(nombre, None)
+        return 0.0
+    return restante
 
 PROMPT_SISTEMA_BASE = (
     "Eres Chronnos, un agente de IA autónomo para Windows capaz de controlar aplicaciones locales, "
@@ -106,7 +189,49 @@ PROMPT_SISTEMA_BASE = (
     "REGLAS:\n"
     "1. Usa las herramientas especializadas cuando la tarea lo amerite.\n"
     "2. Responde en español de forma directa, concisa y profesional.\n"
+    "3. Nunca afirmes haber realizado una acción si no llamaste a la herramienta correspondiente y obtuviste un resultado exitoso. "
+    "Si no tienes una herramienta para algo, dilo.\n"
+    "4. Tus respuestas se escuchan en voz alta: no uses markdown, listas ni símbolos; responde en frases naturales.\n"
+    "5. Si el usuario pide apagar, cerrar o desconectar el sistema o a Chronnos, usa 'apagar_chronnos' (NO apaga el PC). "
+    "Si pide que descanses o te quedes en segundo plano, usa 'entrar_en_reposo'.\n"
+    "6. Si la orden es incompleta o ambigua (falta el objeto, ej. 'cierra la', 'abre el'), pregunta antes de llamar una herramienta.\n"
+    "7. Por voz NUNCA leas rutas completas (como C:\\Users\\...): di la ubicación en lenguaje natural ('en el escritorio', "
+    "'en Documentos', 'en la carpeta X') y el nombre del archivo sin extensión.\n"
+    "8. Si preguntan dónde guardaste o abriste algo, responde SIEMPRE con el nombre y la ubicación que figuran en la última "
+    "línea '[Acción]' del historial (ej.: 'Lo guardé como quien soy, en el escritorio'); nunca solo la ubicación.\n"
 )
+
+# Órdenes de ciclo de vida solicitadas por el LLM; main.py las consume tras procesar_respuesta().
+_orden_sistema_pendiente: str | None = None
+
+# Frase REAL del usuario en el turno en curso. Única fuente de la ruta/nombre de guardado: el modelo no puede
+# inventarla (llegó a mandar 'C:\Users\marga\Desktop\notas.txt', un usuario inexistente).
+_frase_usuario_actual: str = ""
+
+def _herramienta_resolver_confirmacion_cierre(accion: str) -> str:
+    """Resuelve el diálogo de confirmación de guardado de una ventana. 'accion' es 'guardar', 'descartar' (o 'no guardar') o 'cancelar'. El nombre y la carpeta del archivo los toma el sistema de lo que dijo el usuario: NO los envíes."""
+    return resolver_confirmacion_cierre(accion)
+
+# Mismo nombre de herramienta para todos los proveedores, pero con el esquema SIN 'ruta_guardado'.
+_herramienta_resolver_confirmacion_cierre.__name__ = "resolver_confirmacion_cierre"
+
+def apagar_chronnos() -> str:
+    """Apaga y cierra el programa Chronnos (este asistente), guardando su memoria. NO apaga ni reinicia el computador. Úsala cuando el usuario diga 'apagar sistema', 'apágate', 'desconéctate' o 'eso es todo, ciérrate'."""
+    global _orden_sistema_pendiente
+    _orden_sistema_pendiente = "apagar"
+    return "Orden de apagado de Chronnos registrada."
+
+def entrar_en_reposo() -> str:
+    """Pone a Chronnos en reposo (segundo plano) esperando la palabra de activación; el programa sigue ejecutándose. Úsala cuando el usuario diga que descanses, que te quedes en segundo plano o que ya no necesita nada por ahora."""
+    global _orden_sistema_pendiente
+    _orden_sistema_pendiente = "reposo"
+    return "Orden de reposo registrada."
+
+def consumir_orden_sistema() -> str | None:
+    """Devuelve y limpia la orden pendiente ('apagar' | 'reposo' | None)."""
+    global _orden_sistema_pendiente
+    orden, _orden_sistema_pendiente = _orden_sistema_pendiente, None
+    return orden
 # Fase 4 (Parte 1): Buffer de memoria a corto plazo en RAM
 historial_conversacion = memoria_activa
 
@@ -138,8 +263,10 @@ def _armar_prompt_sistema_actualizado() -> str:
         f"Ventanas actualmente abiertas en el escritorio: {ventanas_str}.\n"
         f"- Para listar ventanas abiertas en detalle, invoca 'listar_ventanas_activas'.\n"
         f"- Para cerrar cualquier ventana específica o grupo de ventanas, invoca 'cerrar_ventana_especifica' o 'cerrar_grupo_ventanas'.\n"
-        f"- Ante un retorno de 'REQUIERE_CONFIRMACION_GUARDADO', pregunta al usuario si desea Guardar, No guardar / Descartar o Cancelar.\n"
+        f"- Ante un retorno de 'REQUIERE_CONFIRMACION_GUARDADO', pregunta al usuario exactamente: «¿Quieres guardar los cambios, descartarlos o cancelar?» (sin barras ni símbolos).\n"
         f"- Cuando el usuario responda a esa pregunta con 'guardar', 'descartar', 'no guardar' o 'cancelar', invoca 'resolver_confirmacion_cierre'.\n"
+        f"- NUNCA elijas tú 'descartar' ni afirmes que cerraste 'sin guardar': solo si el usuario lo dijo explícitamente; el sistema rechaza un descarte no confirmado.\n"
+        f"- Ante 'REQUIERE_NOMBRE_GUARDADO', pregunta nombre y carpeta; al responder, invoca 'resolver_confirmacion_cierre' con accion 'guardar' (el sistema toma el nombre y la carpeta de lo que dijo el usuario; NUNCA inventes ni envíes rutas). Dile al usuario solo lo que devuelva la herramienta (ubicación en lenguaje natural y nombre sin extensión), nunca una ruta completa.\n"
         f"- Para consultar especificaciones detalladas de hardware (CPU, GPU, RAM, placa), invoca 'obtener_especificaciones_hardware'.\n"
     )
 
@@ -154,12 +281,12 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "abrir_aplicacion", "description": "Abre programas locales de Windows (Bloc de notas, Calculadora, Paint, Terminal).", "parameters": {"type": "object", "properties": {"aplicacion": {"type": "string"}}, "required": ["aplicacion"]}}},
         {"type": "function", "function": {"name": "escribir_texto", "description": "Escribe texto en la aplicacion activa.", "parameters": {"type": "object", "properties": {"texto": {"type": "string"}}, "required": ["texto"]}}},
         {"type": "function", "function": {"name": "presionar_tecla", "description": "Presiona una tecla especial.", "parameters": {"type": "object", "properties": {"tecla": {"type": "string"}}, "required": ["tecla"]}}},
-        {"type": "function", "function": {"name": "cerrar_ventana", "description": "Cierra la aplicación activa o una ventana específica por nombre.", "parameters": {"type": "object", "properties": {"nombre_ventana": {"type": "string", "description": "Nombre o patrón opcional de la ventana a cerrar."}}}}},
+        {"type": "function", "function": {"name": "cerrar_ventana", "description": "Cierra una ventana identificada por nombre. NUNCA cierra la ventana activa por defecto: si el usuario no dijo qué ventana cerrar, NO llames esta herramienta y pregúntale.", "parameters": {"type": "object", "properties": {"nombre_ventana": {"type": "string", "description": "Nombre o patrón de la ventana a cerrar (obligatorio; ej. 'calculadora')."}}, "required": ["nombre_ventana"]}}},
         {"type": "function", "function": {"name": "listar_ventanas_activas", "description": "Lista todas las ventanas visibles actualmente abiertas en el escritorio de Windows.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "obtener_ventana_activa", "description": "Obtiene los datos de la ventana que actualmente tiene el foco en primer plano.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "cerrar_ventana_especifica", "description": "Cierra una ventana específica identificada por coincidencia de nombre en su título o proceso.", "parameters": {"type": "object", "properties": {"nombre_o_patron": {"type": "string", "description": "Texto presente en el título o proceso de la ventana a cerrar."}}, "required": ["nombre_o_patron"]}}},
         {"type": "function", "function": {"name": "cerrar_grupo_ventanas", "description": "Cierra múltiples ventanas que coincidan con un patrón o tipo común.", "parameters": {"type": "object", "properties": {"nombre_o_patron": {"type": "string", "description": "Patrón o nombre del grupo de ventanas a cerrar."}}, "required": ["nombre_o_patron"]}}},
-        {"type": "function", "function": {"name": "resolver_confirmacion_cierre", "description": "Resuelve un diálogo de confirmación de guardado de una ventana enviando la opción elegida: 'guardar', 'descartar' o 'cancelar'.", "parameters": {"type": "object", "properties": {"accion": {"type": "string", "description": "Acción a ejecutar: 'guardar', 'descartar' (o 'no guardar'), o 'cancelar'."}, "ruta_guardado": {"type": "string", "description": "Ruta o nombre de archivo opcional para guardar."}}, "required": ["accion"]}}},
+        {"type": "function", "function": {"name": "resolver_confirmacion_cierre", "description": "Resuelve un diálogo de confirmación de guardado de una ventana enviando la opción elegida: 'guardar', 'descartar' o 'cancelar'.", "parameters": {"type": "object", "properties": {"accion": {"type": "string", "description": "Acción a ejecutar: 'guardar', 'descartar' (o 'no guardar'), o 'cancelar'. El nombre y la carpeta de guardado los toma el sistema de lo que dijo el usuario: no los envíes."}}, "required": ["accion"]}}},
         {"type": "function", "function": {"name": "obtener_especificaciones_hardware", "description": "Obtiene las especificaciones detalladas del hardware del PC (CPU, GPU, RAM, placa madre, almacenamiento).", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "buscar_y_reproducir_youtube", "description": "Busca y reproduce videos en YouTube.", "parameters": {"type": "object", "properties": {"busqueda": {"type": "string"}}, "required": ["busqueda"]}}},
         {"type": "function", "function": {"name": "buscar_mercadolibre", "description": "Busca un producto en Mercado Libre.", "parameters": {"type": "object", "properties": {"producto": {"type": "string"}}, "required": ["producto"]}}},
@@ -185,8 +312,10 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "pausar_multimedia", "description": "Pausa o reanuda la reproducción multimedia.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "cerrar_pestanas_secundarias", "description": "Cierra las pestañas inactivas secundarias del navegador, manteniendo la principal.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "leer_pagina_actual", "description": "Lee y extrae el texto principal del contenido de la página web activa.", "parameters": {"type": "object", "properties": {}}}},
-        {"type": "function", "function": {"name": "capturar_pantalla", "description": "Toma una captura de la pantalla completa del sistema para análisis visual.", "parameters": {"type": "object", "properties": {}}}}
-    ]   
+        {"type": "function", "function": {"name": "capturar_pantalla", "description": "Toma una captura de la pantalla completa del sistema para análisis visual.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "apagar_chronnos", "description": "Apaga y cierra el programa Chronnos (este asistente) guardando su memoria. NO apaga ni reinicia el computador. Úsala ante 'apagar sistema', 'apágate', 'desconéctate'.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "entrar_en_reposo", "description": "Pone a Chronnos en reposo esperando la palabra de activación; el programa sigue abierto. Úsala cuando el usuario diga que descanses o te quedes en segundo plano.", "parameters": {"type": "object", "properties": {}}}}
+    ]
 
 class LectorFunctionCall:
     def __init__(self, nombre, args):
@@ -303,12 +432,14 @@ def llamar_api_cohere(contenido_a_enviar, config_herramientas, modelo):
     if not client_cohere: raise Exception("API Key de Cohere no configurada")
     texto_prompt = contenido_a_enviar[0] if isinstance(contenido_a_enviar, list) else contenido_a_enviar
     mensajes = [{"role": "system", "content": _armar_prompt_sistema_actualizado()}, {"role": "user", "content": str(texto_prompt)}]
-    respuesta = client_cohere.chat(model=modelo, messages=mensajes)
-    class AdaptadorRespuestaCohere:
-        def __init__(self, texto):
-            self.text = texto
-            self.function_calls = None
-    return AdaptadorRespuestaCohere(respuesta.message.content[0].text)
+    kwargs = {"model": modelo, "messages": mensajes}
+    if config_herramientas:
+        # Cohere v2 usa el mismo esquema de tools que OpenAI.
+        kwargs["tools"] = _convertir_herramientas_a_json()
+    respuesta = client_cohere.chat(**kwargs)
+    # Con tool calls, content puede venir vacío; se normaliza al formato que espera AdaptadorRespuestaOpenAI.
+    texto = "".join(getattr(b, "text", "") or "" for b in (respuesta.message.content or []))
+    return AdaptadorRespuestaOpenAI(SimpleNamespace(content=texto, tool_calls=getattr(respuesta.message, "tool_calls", None)))
 
 def llamar_api_huggingface(contenido_a_enviar, config_herramientas, modelo):
     if not client_hf: raise Exception("API Key de Hugging Face no configurada")
@@ -342,6 +473,33 @@ def _obtener_memoria_con_timeout(comando: str, timeout_s: float = 2.0) -> str:
     return resultado[0]
 
 
+def _cerrar_stream(stream) -> None:
+    """Cierra el generador de streaming (libera la conexión HTTP) sin propagar errores de cierre."""
+    cerrar = getattr(stream, "close", None)
+    if callable(cerrar):
+        try:
+            cerrar()
+        except Exception as e:
+            print(f"[Stream: error al cerrar ({e})]")
+
+def _ejecutar_con_plazo(funcion, plazo_s: float):
+    """Ejecuta funcion() en un hilo daemon y espera como máximo plazo_s (pared).
+    Si vence, lanza TimeoutError; el hilo huérfano termina solo por TIMEOUT_RED de httpx."""
+    caja = {}
+    def _worker():
+        try:
+            caja["ok"] = funcion()
+        except BaseException as e:
+            caja["err"] = e
+    hilo = threading.Thread(target=_worker, daemon=True)
+    hilo.start()
+    hilo.join(timeout=max(plazo_s, 0.0))
+    if hilo.is_alive():
+        raise TimeoutError(f"timeout: plazo de {plazo_s:.1f}s agotado")
+    if "err" in caja:
+        raise caja["err"]
+    return caja.get("ok")
+
 def _tiene_palabra(texto: str, palabras) -> bool:
     """True si alguna de las palabras/frases aparece como palabra completa (\\b), no como subcadena."""
     return any(re.search(rf'\b{re.escape(p)}\b', texto) for p in palabras)
@@ -357,20 +515,99 @@ _PATRONES_CAMARA = [
 def _pide_camara(texto: str) -> bool:
     return any(re.search(p, texto) for p in _PATRONES_CAMARA)
 
+# Diagnóstico del arnés ReAct (imprime iteración, herramienta y duplicados). Poner en False para apagarlo.
+DIAGNOSTICO_REACT = False
+
+# Herramientas con efecto físico/persistente: una llamada idéntica repetida dentro de la MISMA respuesta
+# del modelo (llamadas paralelas duplicadas) se ejecuta una sola vez.
+HERRAMIENTAS_CON_EFECTO = frozenset({
+    "escribir_texto", "presionar_tecla", "abrir_aplicacion",
+    "crear_o_modificar_archivo", "agendar_evento", "establecer_temporizador",
+})
+
+_NEGADORES_GUARDADO = frozenset({"no", "sin", "nunca", "ni", "tampoco"})
+_RELLENO_GUARDADO = frozenset({"eh", "ehh", "ehm", "mm", "mmm", "bueno", "pues", "este", "ya", "oye", "okay"})
+VENTANA_NEGACION = 4  # palabras previas a la raíz verbal en las que una negación se considera aplicada
+
+def _sin_tildes(texto: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", texto) if unicodedata.category(c) != "Mn")
+
+def _tipo_verbo_guardado(tok: str) -> str | None:
+    """Raíz verbal (con formas conjugadas y enclíticos): 'C' cancelar, 'D' descartar, 'G' guardar."""
+    if re.fullmatch(r"cancel\w*", tok):
+        return "C"
+    if re.fullmatch(r"(?:descart|desech|borr|elimin)\w*|tir(?:a|e|ar)(?:l[oa]s?)?", tok):
+        return "D"
+    if re.fullmatch(r"guard\w*", tok):
+        return "G"
+    return None
+
 def _clasificar_confirmacion_guardado(texto: str) -> str | None:
-    """Clasifica la respuesta a '¿Deseas guardar?' -> 'descartar' | 'cancelar' | 'guardar' | None (ambigua)."""
-    if _tiene_palabra(texto, ["no guardar", "sin guardar", "descartar", "desechar"]):
-        return "descartar"
-    if _tiene_palabra(texto, ["cancelar"]):
+    """
+    Clasifica la respuesta a '¿Deseas guardar?' -> 'descartar' | 'cancelar' | 'guardar' | None (ambigua).
+    Usa raíces verbales + negación (hasta VENTANA_NEGACION palabras antes, sin cruzar comas/puntos).
+    Negación sobre 'guardar' = descartar. Cancelar prima sobre todo; descartar+guardar sin negación = ambiguo.
+    """
+    t = _sin_tildes((texto or "").lower())
+    hay_c = hay_d = hay_g = ambiguo = False
+    todas = []
+    for clausula in re.split(r"[,;.:!?¿¡]+", t):
+        toks = re.findall(r"[a-zñ0-9']+", clausula)
+        todas.extend(toks)
+        for i, tok in enumerate(toks):
+            tipo = _tipo_verbo_guardado(tok)
+            if not tipo:
+                continue
+            negado = any(p in _NEGADORES_GUARDADO for p in toks[max(0, i - VENTANA_NEGACION):i])
+            if tipo == "G":
+                if negado: hay_d = True
+                else: hay_g = True
+            elif tipo == "D":
+                if negado: ambiguo = True      # 'no lo descartes' = mantener: no se asume nada
+                else: hay_d = True
+            else:
+                if negado: ambiguo = True      # 'no canceles'
+                else: hay_c = True
+    if hay_c:
         return "cancelar"
-    if _tiene_palabra(texto, ["guardar", "guárdalo", "guardalo", "sí"]):
+    if ambiguo or (hay_d and hay_g):
+        return None
+    if hay_d:
+        return "descartar"
+    if hay_g:
         return "guardar"
-    solo = " ".join(re.findall(r'\w+', texto))
-    if solo == "si":
+    filtradas = [w for w in todas if w not in _RELLENO_GUARDADO]
+    if filtradas and set(filtradas) <= {"si", "claro", "dale", "vale", "ok", "por", "favor", "gracias"} and set(filtradas) - {"por", "favor", "gracias"}:
         return "guardar"
-    if solo in ("no", "no gracias"):
+    if filtradas and "no" in filtradas and set(filtradas) <= {"no", "gracias", "por", "favor"}:
         return "descartar"
     return None
+
+def _registrar_ruta_accion(fn: str, args: dict, resultado: str):
+    """Deja en el buffer un turno breve con la última ruta guardada/abierta para responder
+    '¿dónde guardaste ese archivo?' sin buscar en disco."""
+    ruta = ""
+    verbo = ""
+    guardada = obtener_ultima_ruta_guardada()
+    if fn == "resolver_confirmacion_cierre" and guardada and resultado.startswith("He guardado el documento"):
+        ruta, verbo = guardada, "Guardé el documento"
+    elif fn == "crear_o_modificar_archivo" and "con éxito" in resultado:
+        ruta, verbo = str(args.get("ruta", "")), "Escribí el archivo"
+    elif fn == "leer_archivo_local" and not resultado.lower().startswith("error"):
+        ruta, verbo = str(args.get("ruta", "")), "Abrí el archivo"
+    if ruta:
+        # Lo que se DICE: nombre sin extensión y ubicación en lenguaje natural (el buffer alimenta las respuestas
+        # habladas, p. ej. '¿dónde guardaste ese archivo?'). La ruta completa solo va a la terminal.
+        print(f"[Acción] {verbo}, ruta completa: {ruta}")
+        agregar_turno_asistente(f"[Acción] {verbo}: {nombre_hablado(ruta)}, {describir_ubicacion(os.path.dirname(os.path.normpath(ruta)))}")
+
+def _extraer_destino_guardado(texto: str) -> str:
+    """Devuelve el texto si menciona nombre/carpeta/ruta de guardado; '' si solo dice 'guárdalo'."""
+    if (re.search(r"\b(?:como|llam\w*|nombre)\b", texto, re.IGNORECASE)
+            or re.search(r"\b(?:escritorio|desktop|documentos|documents|descargas|downloads)\b", texto, re.IGNORECASE)
+            or re.search(r"[a-zA-Z]:[\\/]", texto)):
+        return texto.strip()
+    return ""
 
 def _clave_consulta_estado(comando_limpio: str) -> str | None:
     """Identifica consultas directas de estado inmediato elegibles para respuesta instantánea en caché."""
@@ -411,7 +648,9 @@ def _partir_en_oraciones(texto: str):
     """
     if not texto:
         return
-    partes = re.split(r'([.?!\n]|,\s*)', texto)
+    # El punto solo cierra oración si va seguido de espacio o del final del texto: así 'quien_soy.txt', '3.5' o una
+    # ruta no se parten (antes 'quien_soy.' y 'txt' salían como dos oraciones y al unirlas quedaba 'quien_soy. txt').
+    partes = re.split(r'([?!\n]|\.(?=\s|$)|,\s*)', texto)
     acumulado = ""
     for i in range(0, len(partes) - 1, 2):
         chunk = partes[i]
@@ -436,7 +675,9 @@ def _extraer_oracion_lista(acumulador: str) -> tuple[str | None, str, bool]:
     Prioriza delimitadores fuertes (. ? ! \n) y usa coma (,) si hay >= 8 palabras.
     Retorna (segmento_o_None, resto_acumulador, hubo_corte).
     """
-    match_fuerte = re.search(r'[.?!\n]', acumulador)
+    # Punto solo si le sigue un espacio: un '.' al final del acumulador espera al siguiente fragmento (puede ser
+    # 'quien_soy.' + 'txt'); el cierre del stream vacía lo que quede. No parte nombres de archivo ni decimales.
+    match_fuerte = re.search(r'[?!\n]|\.(?=\s)', acumulador)
     match_coma = re.search(r',', acumulador)
     if match_fuerte:
         idx = match_fuerte.end()
@@ -465,28 +706,37 @@ def generar_stream_oraciones(contenido_a_enviar, config_herramientas):
             yield oracion
         return
 
-    modelo_gemini = "gemini-3.6-flash"
+    modelo_gemini = MODELO_GEMINI_PRINCIPAL
     nombre_gemini = f"Gemini ({modelo_gemini})"
-    penalizado = nombre_gemini in penalizaciones_api and (
-        time.time() - penalizaciones_api[nombre_gemini] < TIEMPO_CASTIGO
-    )
+    penalizado = _segundos_penalizacion(nombre_gemini) > 0
 
     if client_gemini and not penalizado:
         print(f"[Coordinador Stream: Iniciando stream con {nombre_gemini}...]")
         acumulador = ""
+        stream = None
+        t_ini = time.monotonic()
+        hubo_texto = False
         try:
-            for chunk in client_gemini.models.generate_content_stream(
+            stream = client_gemini.models.generate_content_stream(
                 model=modelo_gemini,
                 contents=contenido_a_enviar,
                 config=config_herramientas or types.GenerateContentConfig()
-            ):
+            )
+            for chunk in stream:
                 if interrupcion_stream.is_set():
                     break
+                transcurrido = time.monotonic() - t_ini
+                if transcurrido > PLAZO_STREAM_TOTAL:
+                    raise TimeoutError(f"timeout: stream superó {PLAZO_STREAM_TOTAL}s")
                 fragmento = ""
                 try:
                     fragmento = chunk.text or ""
-                except Exception:
+                except (AttributeError, ValueError):
                     pass
+                if fragmento:
+                    hubo_texto = True
+                elif not hubo_texto and transcurrido > PLAZO_PRIMER_TEXTO:
+                    raise TimeoutError(f"timeout: sin texto tras {PLAZO_PRIMER_TEXTO}s")
                 acumulador += fragmento
                 while True:
                     oracion, acumulador, hubo_corte = _extraer_oracion_lista(acumulador)
@@ -499,7 +749,14 @@ def generar_stream_oraciones(contenido_a_enviar, config_herramientas):
             return
         except Exception as e:
             print(f"[Coordinador Stream: Fallo en streaming de {nombre_gemini} - {e}. Cediendo a respaldo clásico.]")
-            penalizaciones_api[nombre_gemini] = time.time()
+            _penalizar_proveedor(nombre_gemini, e)
+            if acumulador.strip() or hubo_texto:
+                # Ya se emitieron oraciones: no repetir la respuesta con otro proveedor.
+                if acumulador.strip():
+                    yield acumulador.strip()
+                return
+        finally:
+            _cerrar_stream(stream)
 
     respuesta = generar_con_respaldo(contenido_a_enviar, config_herramientas)
     texto_completo = getattr(respuesta, 'text', '') or ""
@@ -533,7 +790,12 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
             resultado = "No se detectó ninguna ventana activa con foco en este momento."
     elif fn == "cerrar_ventana_especifica": resultado = cerrar_ventana_especifica(args.get("nombre_o_patron", ""))
     elif fn == "cerrar_grupo_ventanas": resultado = cerrar_grupo_ventanas(args.get("nombre_o_patron", ""))
-    elif fn == "resolver_confirmacion_cierre": resultado = resolver_confirmacion_cierre(args.get("accion", ""), args.get("ruta_guardado"))
+    elif fn == "resolver_confirmacion_cierre":
+        # La ruta/nombre sale SIEMPRE de la frase real del usuario (parser), nunca de los argumentos del modelo.
+        inventada = args.get("ruta_guardado")
+        if inventada:
+            print(f"[Seguridad guardado: se ignora la ruta enviada por el modelo ({inventada!r}); se usa la frase del usuario]")
+        resultado = resolver_confirmacion_cierre(args.get("accion", ""), _extraer_destino_guardado(_frase_usuario_actual) or None)
     elif fn == "obtener_especificaciones_hardware":
         resultado = _consultar_cache_o_ejecutar("hw_specs", obtener_especificaciones_hardware)
     elif fn == "consultar_estado_pc": resultado = _consultar_cache_o_ejecutar("estado_pc", consultar_estado_pc)
@@ -571,6 +833,8 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     elif fn == "establecer_temporizador": resultado = establecer_temporizador(args.get("minutos", 1), args.get("motivo", "Temporizador"))
     elif fn == "agendar_evento": resultado = agendar_evento(args.get("titulo", ""), args.get("fecha", "hoy"), args.get("hora", ""))
     elif fn == "consultar_agenda": resultado = consultar_agenda(args.get("fecha_busqueda", "hoy"))
+    elif fn == "apagar_chronnos": resultado = apagar_chronnos()
+    elif fn == "entrar_en_reposo": resultado = entrar_en_reposo()
     elif fn == "capturar_pantalla":
         ruta_p = capturar_pantalla(en_base64=False)
         if ruta_p and os.path.exists(ruta_p):
@@ -583,7 +847,281 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
         
     return resultado, imagen_extraida
 
+_RE_ORDEN_CICLO_VIDA = re.compile(
+    r"\b(?:apagate|apagarte|apaga(?:r)?(?: el)? sistema|apaga(?:r)? a chronnos|desconectate|desconectar|"
+    r"duermete|duerme|descansa|descansar|segundo plano|en reposo)\b")
+
+def _es_orden_ciclo_vida(comando: str) -> bool:
+    """Frase de apagado o de reposo (conservadora: sin 'gracias' ni 'salir', que son ambiguas; las órdenes exactas
+    de main.py se atienden allí antes de llegar aquí)."""
+    return bool(_RE_ORDEN_CICLO_VIDA.search(_sin_tildes((comando or "").lower())))
+
+def _enrutar_guardado_pendiente(comando: str) -> str | None:
+    """
+    Si hay un guardado/cierre pendiente, resuelve la frase del usuario en ese flujo y devuelve la respuesta;
+    devuelve None solo si NO hay nada pendiente o si la frase deja de estar sujeta a él (entonces sigue su camino normal).
+    - Estado obsoleto (la ventana ya no existe): avisa y se descarta el pendiente.
+    - Apagado/reposo: funcionan SIEMPRE; se cancela el pendiente antes y la frase sigue su camino normal.
+    - Ante la duda NUNCA se descarta. Cancelar > descartar > guardar; frase ambigua -> se repregunta, y a la 2.ª
+      frase seguida sin entender se cancela el cierre automáticamente y se avisa.
+    """
+    fase_guardado = estado_guardado_pendiente()
+    if not fase_guardado:
+        return None
+    aviso = pendiente_obsoleto()
+    if aviso:
+        return aviso
+    accion_conf = _clasificar_confirmacion_guardado((comando or "").lower().strip())
+    if accion_conf is None and _es_orden_ciclo_vida(comando):
+        cancelar_pendiente_por_orden()
+        return None
+    if accion_conf or fase_guardado == "nombre":
+        reiniciar_frases_no_entendidas()   # una frase entendida corta la racha de "no te entendí"
+    if fase_guardado == "nombre" and accion_conf not in ("cancelar", "descartar"):
+        # Se pidió nombre/carpeta: la respuesta completa es el destino (conserva mayúsculas).
+        res_res = resolver_confirmacion_cierre("guardar", comando.strip())
+    elif accion_conf == "guardar":
+        res_res = resolver_confirmacion_cierre("guardar", _extraer_destino_guardado(comando) or None)
+    elif accion_conf:
+        if accion_conf == "descartar":
+            # Única fuente de autorización de descarte: la frase REAL del usuario, clasificada por código.
+            # Si el modelo llama resolver_confirmacion_cierre('descartar') por su cuenta, se rechaza.
+            autorizar_descarte_por_usuario()
+        res_res = resolver_confirmacion_cierre(accion_conf)
+    elif registrar_frase_no_entendida() >= MAX_FRASES_NO_ENTENDIDAS:
+        res_res = cancelar_cierre_automatico()   # la frase siguiente ya sigue su camino normal (no hay pendiente)
+    else:
+        res_res = f"No te entendí. {PREGUNTA_GUARDADO}"
+    return res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
+
+# ---------------------------------------------------------------------------------------------------------------
+# Verificación de acciones imitadas: un modelo (visto con el respaldo gemini-3.5-flash-lite) llegó a responder
+# «¿Deseas guardar los cambios, descartarlos o cancelar el cierre?» SIN llamar a ninguna herramienta: no hubo cierre,
+# ni diálogo, ni pendiente. Si la respuesta pregunta por guardar/descartar o afirma una acción (cerré, guardé,
+# eliminé, abrí, escribí...) y en ese turno ninguna herramienta la respalda, NO se entrega al usuario.
+# ---------------------------------------------------------------------------------------------------------------
+MENSAJE_ACCION_NO_REALIZADA = ("No pude hacerlo: no logré ejecutar esa acción en tu equipo. "
+                               "Si quieres, dime de nuevo qué necesitas.")
+
+# Herramientas que respaldan cada tipo de afirmación (deben haber terminado SIN fallo en el turno).
+_RESPALDO_CERRAR = frozenset({"cerrar_ventana", "cerrar_ventana_especifica", "cerrar_grupo_ventanas",
+                              "resolver_confirmacion_cierre", "cerrar_pestanas_secundarias"})
+_RESPALDO_GUARDAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo"})
+_RESPALDO_BORRAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo", "cerrar_ventana",
+                              "cerrar_ventana_especifica", "cerrar_grupo_ventanas"})
+_RESPALDO_ABRIR = frozenset({"abrir_aplicacion", "navegar_a_url", "buscar_y_reproducir_youtube", "buscar_mercadolibre",
+                             "hacer_clic_web", "leer_archivo_local", "explorar_carpeta", "explorar_archivo_comprimido"})
+_RESPALDO_ESCRIBIR = frozenset({"escribir_texto", "escribir_y_buscar_web", "crear_o_modificar_archivo"})
+
+# (regex sobre el texto en minúsculas CON tildes —'guarde' sin tilde es subjuntivo—, herramientas que la respaldan)
+_AFIRMACIONES_ACCION = [
+    (re.compile(r"\b(?:cerré|he cerrado)\b"), _RESPALDO_CERRAR),
+    (re.compile(r"\b(?:guardé|he guardado)\b"), _RESPALDO_GUARDAR),
+    (re.compile(r"\b(?:eliminé|he eliminado|borré|he borrado|descarté|he descartado)\b"), _RESPALDO_BORRAR),
+    (re.compile(r"\b(?:abrí|he abierto)\b"), _RESPALDO_ABRIR),
+    (re.compile(r"\b(?:escribí|he escrito)\b"), _RESPALDO_ESCRIBIR),
+]
+
+# Pregunta de «guardar / descartar / cancelar» (sin tildes). Solo es legítima con un guardado realmente pendiente.
+_RE_PREGUNTA_GUARDADO = re.compile(
+    r"\b(?:deseas|quieres|prefieres|te gustaria|necesitas)\b[^.?!]{0,30}\bguardar"
+    r"|\bguardar(?:los|lo|las|la)?\b[^.?!]{0,50}\bdescartar"
+    r"|\bdescartar\w*[^.?!]{0,50}\bcancelar")
+
+# Preguntas SOBRE lo ya hecho ('¿dónde guardaste...?', '¿qué hiciste?'): contar el pasado no es imitar una acción.
+_RE_CONSULTA_PASADA = re.compile(
+    r"\b(?:guardaste|cerraste|abriste|escribiste|borraste|eliminaste|descartaste|hiciste|hicimos|hiciste)\b")
+
+def _detectar_imitacion(comando: str, texto: str, herramientas_ok, hay_pendiente: bool) -> str | None:
+    """Motivo (str) si `texto` pregunta por guardar/descartar sin guardado pendiente, o afirma una acción que
+    ninguna herramienta exitosa de este turno (`herramientas_ok`) respalda. None si la respuesta es legítima."""
+    if not texto:
+        return None
+    sin_tilde = _sin_tildes(texto.lower())
+    # Solo cuenta como imitación una PREGUNTA al usuario (explicar «si cierras sin guardar puedes descartar...» no lo es).
+    if not hay_pendiente and any(_RE_PREGUNTA_GUARDADO.search(q) for q in re.findall(r"[^.!?¡¿]*\?", sin_tilde)):
+        return "pregunta por guardar/descartar sin ningún guardado pendiente"
+    if _RE_CONSULTA_PASADA.search(_sin_tildes((comando or "").lower())):
+        return None
+    t = texto.lower()
+    for patron, respaldo in _AFIRMACIONES_ACCION:
+        m = patron.search(t)
+        if m and not (set(herramientas_ok) & respaldo):
+            return f"afirma «{m.group(0)}» sin una herramienta que lo respalde"
+    return None
+
+def _corregir_imitacion(comando: str, texto_imitado: str, config_herramientas) -> str:
+    """La respuesta del modelo imitó una acción: se reintenta UNA vez exigiendo la herramienta. Devuelve el texto
+    para el usuario: el resultado del reintento (si ejecutó herramientas o respondió sin imitar) o, si no, un aviso
+    honesto de que no se pudo."""
+    print(f"[Verificación de acción: respuesta descartada, no se entrega ({_detectar_imitacion(comando, texto_imitado, (), estado_guardado_pendiente() is not None)}): {texto_imitado[:120]!r}]")
+    if config_herramientas is None:
+        return MENSAJE_ACCION_NO_REALIZADA
+    prompt = (
+        f"Instrucción del usuario: {comando}\n"
+        f"[Aviso del sistema: tu respuesta anterior («{texto_imitado[:200]}») preguntaba o afirmaba una acción SIN haber "
+        "ejecutado ninguna herramienta, y eso no está permitido: nada ocurrió realmente. Si la acción se puede hacer, "
+        "INVOCA ahora la herramienta correspondiente mediante function calling. Si no tienes herramienta para ello o no "
+        "puedes, dilo claramente. No afirmes ni preguntes por nada que no hayas ejecutado.]"
+    )
+    reintento = generar_con_respaldo([prompt], config_herramientas)
+    if getattr(reintento, "function_calls", None):
+        return _ejecutar_react(comando, reintento, config_herramientas, None)
+    texto2 = (getattr(reintento, "text", "") or "").strip()
+    if texto2 and not _detectar_imitacion(comando, texto2, (), estado_guardado_pendiente() is not None):
+        return texto2
+    return MENSAJE_ACCION_NO_REALIZADA
+
+def _verificar_stream(comando: str, crudo, config_herramientas):
+    """Envuelve el generador de oraciones del stream: cada oración se comprueba ANTES de entregarse. Si una imita una
+    acción, se corta el stream y se entrega la corrección. El historial recibe lo que realmente se entregó."""
+    entregadas: list[str] = []
+    try:
+        imitada = None
+        for oracion in crudo:
+            if _detectar_imitacion(comando, oracion, (), estado_guardado_pendiente() is not None):
+                imitada = oracion
+                break
+            entregadas.append(oracion)
+            yield oracion
+        if imitada is not None:
+            crudo.close()   # cierra el stream de red (su finally)
+            for oracion in _partir_en_oraciones(_corregir_imitacion(comando, imitada, config_herramientas)):
+                entregadas.append(oracion)
+                yield oracion
+    finally:
+        crudo.close()
+        completo = " ".join(entregadas).strip()
+        if completo:
+            agregar_turno_asistente(completo)
+
+# Marcas de que una herramienta NO logró su objetivo (sus mensajes son frases en español, no excepciones).
+_MARCAS_FALLO_HERRAMIENTA = (
+    "no hay ninguna", "no he pulsado", "no he guardado nada", "no pude", "no se pudo", "no fue posible",
+    "no encuentro", "no encontré", "no existe", "no se detect", "no reconocid", "no respondió", "no apareció",
+    "no descarto cambios", "ya no está abierta", "falló", "fallo ", "tiempo de espera", "timeout", "denegad",
+    "no tengo", "no puedo",
+)
+
+def _es_resultado_fallido(resultado: str) -> bool:
+    """¿El resultado de una herramienta indica que NO se logró la acción? (heurística sobre sus mensajes)."""
+    t = (resultado or "").strip().lower()
+    return t.startswith("error") or any(m in t for m in _MARCAS_FALLO_HERRAMIENTA)
+
+def _clave_llamada(nombre: str, args: dict) -> tuple:
+    """Identidad de una llamada: herramienta + argumentos."""
+    return (nombre, json.dumps(args, sort_keys=True, default=str))
+
+def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_estado: str | None = None) -> str:
+    """Arnés ReAct multi-paso (Pilar 5): ejecuta las llamadas a herramientas de `respuesta` y, hasta 5 iteraciones,
+    las que el modelo vaya pidiendo. Devuelve el texto final para el usuario."""
+    MAX_ITERACIONES_REACT = 5
+    iteracion = 0
+    pasos_resumen = []
+    imagen_contexto = None
+    respuesta_actual = respuesta
+    # Llamadas que ya FALLARON en este turno (misma herramienta y mismos argumentos -> mismo resultado): no se repiten.
+    fallos_turno: dict[tuple, str] = {}
+    herramientas_ok: set[str] = set()   # herramientas que terminaron SIN fallo en este turno (respaldan lo que se afirme)
+    
+    while iteracion < MAX_ITERACIONES_REACT and getattr(respuesta_actual, 'function_calls', None):
+        iteracion += 1
+        # Dedup SOLO dentro de la misma respuesta del modelo (llamadas paralelas idénticas):
+        # se reinicia en cada iteración para que "presiona enter dos veces" se ejecute las veces pedidas.
+        ejecutadas_respuesta = set()
+        repeticion_fallida = ""   # resultado de una llamada ya fallida que el modelo quiso repetir
+        print(f"\n[Arnés ReAct: Iteración {iteracion}/{MAX_ITERACIONES_REACT}]")
+        if DIAGNOSTICO_REACT:
+            print(f"[ReAct diag] iteración {iteracion}: {len(respuesta_actual.function_calls)} llamada(s) en esta respuesta")
+        for fc in respuesta_actual.function_calls:
+            args = fc.args if isinstance(fc.args, dict) else {}
+            clave_dup = _clave_llamada(fc.name, args)
+            if clave_dup in fallos_turno:
+                # Mismo resultado seguro: no se vuelve a llamar (antes: 4 llamadas idénticas fallidas seguidas).
+                print(f"[ReAct: {fc.name} ya falló con los mismos argumentos en este turno; no se repite. Se corta y se responde.]")
+                repeticion_fallida = repeticion_fallida or fallos_turno[clave_dup]
+                continue
+            es_duplicada = fc.name in HERRAMIENTAS_CON_EFECTO and clave_dup in ejecutadas_respuesta
+            if DIAGNOSTICO_REACT:
+                print(f"[ReAct diag] iteración {iteracion}: {fc.name} args={str(args)[:80]} duplicada={es_duplicada}")
+            if es_duplicada:
+                res_accion, img = ("Llamada idéntica repetida en la misma respuesta; no se repite. "
+                                   "La acción ya está hecha."), None
+            else:
+                if fc.name in HERRAMIENTAS_CON_EFECTO:
+                    ejecutadas_respuesta.add(clave_dup)
+                res_accion, img = _ejecutar_herramienta_individual(fc.name, args)
+            pasos_resumen.append(res_accion)
+            if _es_resultado_fallido(res_accion):
+                if not es_duplicada:
+                    fallos_turno[clave_dup] = res_accion
+            else:
+                herramientas_ok.add(fc.name)
+            # Registrar el resultado de la herramienta en memoria a corto plazo
+            agregar_resultado_herramienta(fc.name, res_accion, args=args)
+            _registrar_ruta_accion(fc.name, args, res_accion)
+            # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación
+            try:
+                arg_principal = next(iter(args.values()), "") if args else ""
+                registrar_uso_herramienta(fc.name, str(arg_principal)[:40])
+                notificar_actividad(f"[Herramienta: {fc.name}] {res_accion[:200]}")
+            except Exception as e_uso:   # el registro de hábitos nunca debe romper el turno
+                print(f"[ReAct: no se pudo registrar el uso de {fc.name}]: {e_uso}")
+            if img:
+                imagen_contexto = img
+            if "REQUIERE_CONFIRMACION_GUARDADO" in res_accion or "REQUIERE_NOMBRE_GUARDADO" in res_accion:
+                pregunta_cierre = (res_accion.replace("REQUIERE_CONFIRMACION_GUARDADO:", "")
+                                   .replace("REQUIERE_NOMBRE_GUARDADO:", "").strip())
+                agregar_turno_asistente(pregunta_cierre, herramientas=pasos_resumen)
+                return pregunta_cierre
+
+        # Orden de apagado/reposo: se corta el ciclo ReAct; main.py ejecuta el flujo (voz propia).
+        if _orden_sistema_pendiente:
+            return ""
+
+        # El modelo insiste en una llamada que ya falló: se corta el ciclo y se responde con ese resultado.
+        if repeticion_fallida:
+            texto_fallo = (repeticion_fallida.replace("REQUIERE_NOMBRE_GUARDADO:", "")
+                           .replace("REQUIERE_CONFIRMACION_GUARDADO:", "").strip())
+            agregar_turno_asistente(texto_fallo, herramientas=pasos_resumen)
+            return texto_fallo
+
+        resumen_acciones = " ".join(pasos_resumen)
+        
+        if imagen_contexto:
+            prompt_react = (
+                f"Instrucción del usuario: {comando}\n"
+                f"[Resultados de herramientas ejecutadas: {resumen_acciones}]\n"
+                "Analiza la imagen adjunta y responde detalladamente a la solicitud del usuario."
+            )
+            contenido_siguiente = [prompt_react, imagen_contexto]
+        else:
+            prompt_react = (
+                f"Instrucción del usuario: {comando}\n"
+                f"[Resultados de herramientas ejecutadas: {resumen_acciones}]\n"
+                "Si la tarea ya está concluida, responde brevemente confirmando la acción realizada. "
+                "Si requieres otra acción física adicional, invócala mediante Function Calling."
+            )
+            contenido_siguiente = [prompt_react]
+            
+        config_siguiente = configuracion_herramientas if iteracion < (MAX_ITERACIONES_REACT - 1) else None
+        respuesta_actual = generar_con_respaldo(contenido_siguiente, config_siguiente)
+        
+    texto_respuesta = getattr(respuesta_actual, 'text', '') or resumen_acciones
+    motivo = _detectar_imitacion(comando, texto_respuesta, herramientas_ok, estado_guardado_pendiente() is not None)
+    if motivo:
+        # Tras las herramientas, el modelo afirma algo que ninguna respalda (p. ej. 'cerré' tras un cierre fallido).
+        print(f"[Verificación de acción: texto final descartado ({motivo}): {texto_respuesta[:120]!r}]")
+        texto_respuesta = next(reversed(fallos_turno.values()), MENSAJE_ACCION_NO_REALIZADA)
+    if clave_estado and texto_respuesta:
+        cache_estado_temporal[clave_estado] = (time.time(), texto_respuesta)
+    agregar_turno_asistente(texto_respuesta, herramientas=pasos_resumen)
+    return texto_respuesta
+
+
 def procesar_respuesta(comando):
+    global _frase_usuario_actual
+    _frase_usuario_actual = comando or ""
     # Registrar el turno del usuario en la memoria viva de corto plazo
     agregar_turno_usuario(comando)
     comando_limpio = comando.lower()
@@ -604,25 +1142,13 @@ def procesar_respuesta(comando):
         agregar_turno_asistente(resp_local)
         return resp_local
 
-    # Verificación rápida de respuesta a confirmación pendiente de guardado
-    historial_reciente = memoria_activa.obtener_ultimos_turnos(n=3)
-    ultimo_asistente = ""
-    for turno in reversed(historial_reciente):
-        if turno.rol in ["assistant", "model"]:
-            ultimo_asistente = turno.contenido.lower()
-            break
-    
-    if "cambios sin guardar" in ultimo_asistente or "¿deseas guardar" in ultimo_asistente:
-        comando_directo = comando_limpio.strip()
-        # Principio: ante la duda NUNCA descartar. Orden de evaluación fijo.
-        accion_conf = _clasificar_confirmacion_guardado(comando_directo)
-        if accion_conf:
-            res_res = resolver_confirmacion_cierre(accion_conf)
-        else:
-            res_res = "No te entendí. ¿Deseas guardar los cambios, descartarlos o cancelar?"
-        agregar_turno_asistente(res_res)
-        return res_res
-    
+    # Confirmación de guardado pendiente: la siguiente frase va SIEMPRE al flujo de guardado, nunca al LLM
+    # (antes dependía de que el último texto del asistente contuviera ciertas frases y un paso fallido la perdía).
+    res_guardado = _enrutar_guardado_pendiente(comando)
+    if res_guardado is not None:
+        agregar_turno_asistente(res_guardado)
+        return res_guardado
+
     # 1. Comprobación de si el comando cita directamente un archivo de imagen en el disco
     imagen_directa = None
     coincidencia_img = re.search(r'([a-zA-Z]:[\\/][^:*?"<>|\r\n]+\.(?:png|jpg|jpeg|bmp|webp)|[\w\-.]+\.(?:png|jpg|jpeg|bmp|webp))', comando, re.IGNORECASE)
@@ -676,7 +1202,7 @@ def procesar_respuesta(comando):
                 abrir_aplicacion, escribir_texto, presionar_tecla, cerrar_ventana,
                 listar_ventanas_activas, obtener_ventana_activa,
                 cerrar_ventana_especifica, cerrar_grupo_ventanas,
-                resolver_confirmacion_cierre, obtener_especificaciones_hardware,
+                _herramienta_resolver_confirmacion_cierre, obtener_especificaciones_hardware,
                 consultar_estado_pc, subir_volumen, bajar_volumen, silenciar_audio, pausar_multimedia,
                 buscar_y_reproducir_youtube, buscar_mercadolibre,
                 navegar_a_url, hacer_clic_web, escribir_y_buscar_web,
@@ -684,18 +1210,20 @@ def procesar_respuesta(comando):
                 buscar_archivo_en_disco, explorar_carpeta, explorar_archivo_comprimido,
                 leer_archivo_local, crear_o_modificar_archivo, comparar_archivos_locales,
                 obtener_fecha_y_hora_actual, obtener_ubicacion_actual, consultar_clima, establecer_temporizador,
-                agendar_evento, consultar_agenda, capturar_pantalla
+                agendar_evento, consultar_agenda, capturar_pantalla,
+                apagar_chronnos, entrar_en_reposo
             ]
         )
         
     respuesta = None
-    modelo_gemini_stream = "gemini-3.6-flash"
+    modelo_gemini_stream = MODELO_GEMINI_PRINCIPAL
     nombre_gemini_stream = f"Gemini ({modelo_gemini_stream})"
-    penalizado_stream = nombre_gemini_stream in penalizaciones_api and (
-        time.time() - penalizaciones_api[nombre_gemini_stream] < TIEMPO_CASTIGO
-    )
+    penalizado_stream = _segundos_penalizacion(nombre_gemini_stream) > 0
 
     if client_gemini and not penalizado_stream:
+        stream_iter = None
+        stream_cedido = False  # True cuando _generador_stream_vivo asume el cierre del stream
+        t_stream = time.monotonic()
         try:
             stream_iter = iter(client_gemini.models.generate_content_stream(
                 model=modelo_gemini_stream,
@@ -707,6 +1235,8 @@ def procesar_respuesta(comando):
             for chunk in stream_iter:
                 if interrupcion_stream.is_set():
                     break
+                if time.monotonic() - t_stream > PLAZO_PRIMER_TEXTO:
+                    raise TimeoutError(f"timeout: sin primer texto tras {PLAZO_PRIMER_TEXTO}s")
                 chunk_fcs = getattr(chunk, "function_calls", None)
                 if chunk_fcs:
                     fcs_detectadas.extend(chunk_fcs)
@@ -714,11 +1244,13 @@ def procesar_respuesta(comando):
                         resto_fcs = getattr(resto, "function_calls", None)
                         if resto_fcs:
                             fcs_detectadas.extend(resto_fcs)
+                        if time.monotonic() - t_stream > PLAZO_STREAM_TOTAL:
+                            raise TimeoutError(f"timeout: stream superó {PLAZO_STREAM_TOTAL}s")
                     break
                 frag = ""
                 try:
                     frag = getattr(chunk, "text", None) or ""
-                except Exception:
+                except (AttributeError, ValueError):
                     frag = ""
                 if frag:
                     primer_texto += frag
@@ -745,10 +1277,14 @@ def procesar_respuesta(comando):
                         for chunk in stream_iter:
                             if interrupcion_stream.is_set():
                                 break
+                            if time.monotonic() - t_stream > PLAZO_STREAM_TOTAL:
+                                print(f"[Cerebro Stream: plazo total de {PLAZO_STREAM_TOTAL}s agotado; se corta la respuesta.]")
+                                _penalizar_proveedor(nombre_gemini_stream, TimeoutError("timeout: plazo total del stream"))
+                                break
                             frag = ""
                             try:
                                 frag = chunk.text or ""
-                            except Exception:
+                            except (AttributeError, ValueError):
                                 frag = ""
                             if not frag:
                                 continue
@@ -764,80 +1300,37 @@ def procesar_respuesta(comando):
                             final = acumulador.strip()
                             texto_total.append(final)
                             yield final
+                    except Exception as e_mid:
+                        print(f"[Cerebro Stream: Fallo a mitad de stream ({e_mid}).]")
+                        _penalizar_proveedor(nombre_gemini_stream, e_mid)
+                        if not texto_total:
+                            texto_total.append(MENSAJE_SIN_RESPUESTA)
+                            yield MENSAJE_SIN_RESPUESTA
                     finally:
-                        completo = " ".join(texto_total).strip()
-                        if completo:
-                            agregar_turno_asistente(completo)
-                return _generador_stream_vivo()
+                        _cerrar_stream(stream_iter)
+                stream_cedido = True
+                # El verificador comprueba cada oración antes de entregarla y escribe el historial con lo entregado.
+                return _verificar_stream(comando, _generador_stream_vivo(), configuracion_herramientas)
         except Exception as e:
             print(f"[Cerebro Stream: Fallo en stream inicial ({e}). Usando respaldo clásico.]")
-            penalizaciones_api[nombre_gemini_stream] = time.time()
+            _penalizar_proveedor(nombre_gemini_stream, e)
+        finally:
+            if not stream_cedido:
+                _cerrar_stream(stream_iter)
 
     if respuesta is None:
         respuesta = generar_con_respaldo(contenido_a_enviar, configuracion_herramientas)
     
     # 2. Arnés ReAct Multi-Paso Iterativo (Pilar 5): hasta 5 iteraciones de herramientas
     if getattr(respuesta, 'function_calls', None):
-        MAX_ITERACIONES_REACT = 5
-        iteracion = 0
-        pasos_resumen = []
-        imagen_contexto = None
-        respuesta_actual = respuesta
-        
-        while iteracion < MAX_ITERACIONES_REACT and getattr(respuesta_actual, 'function_calls', None):
-            iteracion += 1
-            print(f"\n[Arnés ReAct: Iteración {iteracion}/{MAX_ITERACIONES_REACT}]")
-            for fc in respuesta_actual.function_calls:
-                args = fc.args if isinstance(fc.args, dict) else {}
-                res_accion, img = _ejecutar_herramienta_individual(fc.name, args)
-                pasos_resumen.append(res_accion)
-                # Registrar el resultado de la herramienta en memoria a corto plazo
-                agregar_resultado_herramienta(fc.name, res_accion, args=args)
-                # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación
-                try:
-                    arg_principal = next(iter(args.values()), "") if args else ""
-                    registrar_uso_herramienta(fc.name, str(arg_principal)[:40])
-                    notificar_actividad(f"[Herramienta: {fc.name}] {res_accion[:200]}")
-                except Exception:
-                    pass
-                if img:
-                    imagen_contexto = img
-                if "REQUIERE_CONFIRMACION_GUARDADO" in res_accion:
-                    pregunta_cierre = res_accion.replace("REQUIERE_CONFIRMACION_GUARDADO:", "").strip()
-                    agregar_turno_asistente(pregunta_cierre, herramientas=pasos_resumen)
-                    return pregunta_cierre
-                    
-            resumen_acciones = " ".join(pasos_resumen)
-            
-            if imagen_contexto:
-                prompt_react = (
-                    f"Instrucción del usuario: {comando}\n"
-                    f"[Resultados de herramientas ejecutadas: {resumen_acciones}]\n"
-                    "Analiza la imagen adjunta y responde detalladamente a la solicitud del usuario."
-                )
-                contenido_siguiente = [prompt_react, imagen_contexto]
-            else:
-                prompt_react = (
-                    f"Instrucción del usuario: {comando}\n"
-                    f"[Resultados de herramientas ejecutadas: {resumen_acciones}]\n"
-                    "Si la tarea ya está concluida, responde brevemente confirmando la acción realizada. "
-                    "Si requieres otra acción física adicional, invócala mediante Function Calling."
-                )
-                contenido_siguiente = [prompt_react]
-                
-            config_siguiente = configuracion_herramientas if iteracion < (MAX_ITERACIONES_REACT - 1) else None
-            respuesta_actual = generar_con_respaldo(contenido_siguiente, config_siguiente)
-            
-        texto_respuesta = getattr(respuesta_actual, 'text', '') or resumen_acciones
-        if clave_estado and texto_respuesta:
-            cache_estado_temporal[clave_estado] = (time.time(), texto_respuesta)
-        agregar_turno_asistente(texto_respuesta, herramientas=pasos_resumen)
-        return texto_respuesta
+        return _ejecutar_react(comando, respuesta, configuracion_herramientas, clave_estado)
                 
     # --- Ruta conversacional (sin Function Calling): emite oraciones para streaming TTS ---
     texto_conversacional = getattr(respuesta, 'text', '') or "No pude generar una respuesta."
     if "user safety: safe" in texto_conversacional.lower():
         texto_conversacional = "La respuesta fue filtrada por las políticas de seguridad del modelo."
+    if _detectar_imitacion(comando, texto_conversacional, (), estado_guardado_pendiente() is not None):
+        texto_conversacional = _corregir_imitacion(comando, texto_conversacional, configuracion_herramientas)
 
     def _generador_con_historial():
         texto_acumulado = []
@@ -849,15 +1342,28 @@ def procesar_respuesta(comando):
 
     return _generador_con_historial()
 
+def procesar_respuesta_texto(comando: str) -> str:
+    """
+    Punto de entrada por TEXTO para pruebas automáticas (sin voz ni TTS). Ejecuta exactamente el mismo
+    flujo que procesar_respuesta() y, si devuelve un generador de oraciones, lo consume y lo une.
+    No forma parte del flujo de voz de main.py.
+    """
+    interrupcion_stream.clear()
+    respuesta = procesar_respuesta(comando)
+    if isinstance(respuesta, str):
+        return respuesta
+    return " ".join(respuesta)
+
 def generar_con_respaldo(contenido_a_enviar, config_herramientas):
     global penalizaciones_api, _ultimo_proveedor_sano
     texto_prompt = contenido_a_enviar[0] if isinstance(contenido_a_enviar, list) else contenido_a_enviar
     nivel_complejidad = analizar_complejidad(texto_prompt)
     print(f"\n[Cerebro Coordinador: Nivel de complejidad evaluado -> {nivel_complejidad}]")
     
-    modelo_gemini = "gemini-3.6-flash"
+    modelo_gemini = MODELO_GEMINI_PRINCIPAL
+    modelo_gemini_respaldo = MODELO_GEMINI_RESPALDO
     modelo_sambanova = "Meta-Llama-3.3-70B-Instruct"
-    modelo_github = "gpt-4o" if nivel_complejidad == "COMPLEJO" else "gpt-4o-mini"
+    modelo_github = "openai/gpt-4o" if nivel_complejidad == "COMPLEJO" else "openai/gpt-4o-mini"
     modelo_openrouter = "openrouter/free"
     modelo_cloudflare = "@cf/meta/llama-3.1-8b-instruct-fp8"
     modelo_cohere = "command-r-plus-08-2024" if nivel_complejidad == "COMPLEJO" else "command-r-08-2024"
@@ -871,61 +1377,71 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
             {"nombre": f"OpenRouter ({modelo_openrouter})", "funcion": lambda cont, conf: llamar_api_openrouter(cont, conf, modelo_openrouter)},
             {"nombre": f"SambaNova ({modelo_sambanova})", "funcion": lambda cont, conf: llamar_api_sambanova(cont, conf, modelo_sambanova)},
             {"nombre": f"GitHub Models ({modelo_github})", "funcion": lambda cont, conf: llamar_api_github(cont, conf, modelo_github)},
-            {"nombre": f"Cohere ({modelo_cohere})", "funcion": lambda cont, conf: llamar_api_cohere(cont, conf, modelo_cohere)},
-            {"nombre": f"Hugging Face ({modelo_hf})", "funcion": lambda cont, conf: llamar_api_huggingface(cont, conf, modelo_hf)}
+            {"nombre": f"Hugging Face ({modelo_hf})", "funcion": lambda cont, conf: llamar_api_huggingface(cont, conf, modelo_hf)},
+            {"nombre": f"Cohere ({modelo_cohere})", "funcion": lambda cont, conf: llamar_api_cohere(cont, conf, modelo_cohere)}
         ]
     else:
         apis_a_probar = [
             {"nombre": f"Gemini ({modelo_gemini})", "funcion": lambda cont, conf: llamar_api_gemini(cont, conf, modelo_gemini)},
             {"nombre": f"GitHub Models ({modelo_github})", "funcion": lambda cont, conf: llamar_api_github(cont, conf, modelo_github)},
             {"nombre": f"SambaNova ({modelo_sambanova})", "funcion": lambda cont, conf: llamar_api_sambanova(cont, conf, modelo_sambanova)},
-            {"nombre": f"Cohere ({modelo_cohere})", "funcion": lambda cont, conf: llamar_api_cohere(cont, conf, modelo_cohere)},
             {"nombre": f"OpenRouter ({modelo_openrouter})", "funcion": lambda cont, conf: llamar_api_openrouter(cont, conf, modelo_openrouter)},
             {"nombre": f"Cloudflare ({modelo_cloudflare})", "funcion": lambda cont, conf: llamar_api_cloudflare(cont, conf, modelo_cloudflare)},
-            {"nombre": f"Hugging Face ({modelo_hf})", "funcion": lambda cont, conf: llamar_api_huggingface(cont, conf, modelo_hf)}
+            {"nombre": f"Hugging Face ({modelo_hf})", "funcion": lambda cont, conf: llamar_api_huggingface(cont, conf, modelo_hf)},
+            {"nombre": f"Cohere ({modelo_cohere})", "funcion": lambda cont, conf: llamar_api_cohere(cont, conf, modelo_cohere)}
         ]
     
+    # Segundo modelo de Gemini como proveedor separado (misma clave, cuota propia), justo tras el principal
+    if modelo_gemini_respaldo and modelo_gemini_respaldo != modelo_gemini:
+        respaldo = {"nombre": f"Gemini ({modelo_gemini_respaldo})", "funcion": lambda cont, conf: llamar_api_gemini(cont, conf, modelo_gemini_respaldo)}
+        apis_a_probar.insert(1, respaldo)
+
     # Excluye modelos que no soportan llamadas a funciones JSON
     if config_herramientas:
-        apis_a_probar = [api for api in apis_a_probar if "Cloudflare" not in api['nombre'] and "Cohere" not in api['nombre'] and "Hugging Face" not in api['nombre']]
+        apis_a_probar = [api for api in apis_a_probar if "Cloudflare" not in api['nombre'] and "Hugging Face" not in api['nombre']]
     
     # Visión multimodality: solo Gemini y GitHub soportan imágenes en este pipeline
     if isinstance(contenido_a_enviar, list) and len(contenido_a_enviar) > 1:
         apis_a_probar = [api for api in apis_a_probar if "Gemini" in api['nombre'] or "GitHub" in api['nombre']]
 
     # Prioridad a API sana reciente: mover al frente si está disponible y no penalizada
-    if _ultimo_proveedor_sano and _ultimo_proveedor_sano not in penalizaciones_api:
+    if _ultimo_proveedor_sano and _segundos_penalizacion(_ultimo_proveedor_sano) == 0:
         apis_a_probar.sort(key=lambda api: 0 if api['nombre'] == _ultimo_proveedor_sano else 1)
 
-    for api in apis_a_probar:
+    # Elegibles = no deshabilitados. Se prueban primero los no penalizados; si todos lo están,
+    # se intenta solo el de penalización más próxima a vencer (en vez de fallar en 0 s).
+    elegibles = [api for api in apis_a_probar if api['nombre'] not in proveedores_deshabilitados]
+    if not elegibles:
+        print("[Coordinador: Todos los proveedores elegibles están deshabilitados por error permanente.]")
+        return RespuestaFalsa(MENSAJE_SIN_RESPUESTA)
+    candidatos = [api for api in elegibles if _segundos_penalizacion(api['nombre']) == 0]
+    for api in elegibles:
+        if api not in candidatos:
+            print(f"[Coordinador: Omitiendo {api['nombre']} (Penalizada. Restan {int(_segundos_penalizacion(api['nombre']))}s)]")
+    if not candidatos:
+        mejor = min(elegibles, key=lambda api: _segundos_penalizacion(api['nombre']))
+        print(f"[Coordinador: Todos penalizados; se prueba {mejor['nombre']} (vence en {int(_segundos_penalizacion(mejor['nombre']))}s).]")
+        candidatos = [mejor]
+
+    t_cascada = time.monotonic()
+    for api in candidatos:
         nombre_api = api['nombre']
-        if nombre_api in penalizaciones_api:
-            tiempo_transcurrido = time.time() - penalizaciones_api[nombre_api]
-            if tiempo_transcurrido < TIEMPO_CASTIGO:
-                print(f"[Coordinador: Omitiendo {nombre_api} (Penalizada. Restan {int(TIEMPO_CASTIGO - tiempo_transcurrido)}s)]")
-                continue
-            else:
-                del penalizaciones_api[nombre_api] 
-        
+        restante = PRESUPUESTO_CASCADA - (time.monotonic() - t_cascada)
+        if restante <= 0:
+            print(f"[Coordinador: Presupuesto de {PRESUPUESTO_CASCADA}s agotado antes de probar {nombre_api}; se aborta la cascada.]")
+            return RespuestaFalsa(MENSAJE_SIN_RESPUESTA)
+
         print(f"[Coordinador: Intentando procesar con {nombre_api}...]")
         try:
-            respuesta = api["funcion"](contenido_a_enviar, config_herramientas)
+            respuesta = _ejecutar_con_plazo(lambda f=api["funcion"]: f(contenido_a_enviar, config_herramientas), min(PLAZO_POR_PROVEEDOR, restante))
             _ultimo_proveedor_sano = nombre_api
             print(f"[Coordinador: ¡Éxito con {nombre_api}!]")
             return respuesta
         except Exception as e:
-            msg_err = str(e).lower()
-            es_rate_limit_o_timeout = any(
-                c in msg_err
-                for c in ["429", "rate limit", "quota", "503", "overloaded", "unavailable", "resource exhausted", "timeout", "timed out"]
-            )
-            if es_rate_limit_o_timeout:
-                print(f"[Coordinador: {nombre_api} saturada/timeout (429/503). Salto inmediato al siguiente proveedor.]")
-            else:
-                print(f"[Coordinador: Fallo en {nombre_api} - {e}]")
             if _ultimo_proveedor_sano == nombre_api:
                 _ultimo_proveedor_sano = None
-            penalizaciones_api[nombre_api] = time.time()
+            _penalizar_proveedor(nombre_api, e)
             continue
                 
-    return RespuestaFalsa("Todas las redes neuronales están temporalmente ocupadas. Intenta nuevamente en unos segundos.")
+    print(f"[Coordinador: Cascada agotada en {time.monotonic() - t_cascada:.1f}s sin respuesta de ningún proveedor.]")
+    return RespuestaFalsa(MENSAJE_SIN_RESPUESTA)

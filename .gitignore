@@ -22,9 +22,13 @@ scratch_*.py
 *.tmp
 .vscode/
 
+# Resultados de las pruebas automáticas (se generan en cada corrida)
+pruebas/resultados/
+
 # Fase 5: logs, empaquetado y configuración local de agentes
 logs/
 *.log
 build/
 dist/
 .claude/settings.local.json
+.anchor/

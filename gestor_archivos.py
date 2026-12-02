@@ -3,6 +3,8 @@ import difflib
 import time
 from pathlib import Path
 
+from rutas_voz import describir_ubicacion, nombre_hablado
+
 # Tipos de archivos de texto y código compatibles
 EXTENSIONES_TEXTO = (
     '.txt', '.md', '.py', '.json', '.csv', '.log', '.html', '.css', '.js', 
@@ -388,7 +390,9 @@ def crear_o_modificar_archivo(ruta: str, contenido: str, modo: str = "sobreescri
         with open(ruta_p, modo_archivo, encoding='utf-8') as f:
             f.write(contenido + "\n")
         accion = "actualizado (anexado)" if modo.lower() == 'anexar' else "creado/sobreescrito"
-        return f"El archivo '{ruta_p.name}' fue {accion} con éxito en '{ruta_p.parent}'."
+        print(f"[Archivo] {accion}: {ruta_p}")   # la ruta completa va solo a la terminal; la voz recibe lo natural
+        return (f"El archivo {nombre_hablado(str(ruta_p))} fue {accion} con éxito "
+                f"{describir_ubicacion(str(ruta_p.parent))}.")
     except Exception as e:
         return f"Error al guardar el archivo en '{ruta}': {e}"
 
