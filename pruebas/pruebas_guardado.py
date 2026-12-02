@@ -22,6 +22,7 @@ import argparse
 import ast
 import ctypes
 import datetime
+import json
 import os
 import re
 import subprocess
@@ -138,9 +139,10 @@ def _cargar_funciones_cerebro() -> dict:
               "_extraer_destino_guardado", "_NEGADORES_GUARDADO", "_RELLENO_GUARDADO", "VENTANA_NEGACION",
               "_enrutar_guardado_pendiente", "_partir_en_oraciones", "_extraer_oracion_lista",
               "_RE_ORDEN_CICLO_VIDA", "_es_orden_ciclo_vida", "_registrar_ruta_accion",
-              "_ejecutar_herramienta_individual"}
+              "_ejecutar_herramienta_individual", "_ejecutar_react", "_es_resultado_fallido",
+              "_clave_llamada", "_MARCAS_FALLO_HERRAMIENTA", "HERRAMIENTAS_CON_EFECTO"}
     from PIL import Image   # solo para evaluar la anotación de _ejecutar_herramienta_individual
-    ns = {"re": re, "unicodedata": unicodedata, "Image": Image, "_frase_usuario_actual": ""}
+    ns = {"re": re, "unicodedata": unicodedata, "Image": Image, "_frase_usuario_actual": "", "json": json}
     for nodo in ast.parse(src).body:
         nombre = getattr(nodo, "name", None)
         if nombre is None and isinstance(nodo, ast.Assign) and isinstance(nodo.targets[0], ast.Name):
@@ -791,6 +793,95 @@ def _nivel1_ruta_inventada(filas: list[dict], cs, ns: dict, k: int) -> int:
     return k
 
 
+class _FC:
+    """Llamada a herramienta simulada (misma forma que las del modelo: .name y .args)."""
+    def __init__(self, name, args=None):
+        self.name, self.args = name, (args or {})
+
+
+class _Resp:
+    """Respuesta simulada del modelo: texto y/o llamadas a herramientas."""
+    def __init__(self, text="", fcs=None):
+        self.text, self.function_calls = text, (fcs or None)
+
+
+def _nivel1_react_reintentos(filas: list[dict], ns: dict, k: int) -> int:
+    """Punto 3: ante un fallo con los mismos argumentos el arnés ReAct NO vuelve a llamar la herramienta en el mismo
+    turno: corta y responde. Se ejecuta el _ejecutar_react real (extraído por AST) con herramientas y modelo simulados."""
+    import time as _time
+    fallo = "No hay ninguna confirmación de guardado pendiente. No he pulsado nada."
+    pruebas = []
+
+    def correr(inicial, resultados, siguientes):
+        """resultados: {nombre: función(args)->texto}. siguientes: lista de respuestas que da el modelo en cada vuelta."""
+        llamadas, modelo, turnos, cola = [], [], [], list(siguientes)
+        ns.update({
+            "_ejecutar_herramienta_individual": lambda fn, args: (llamadas.append((fn, dict(args))) or resultados[fn](args), None),
+            "generar_con_respaldo": lambda contenido, config: (modelo.append(contenido) or (cola.pop(0) if cola else _Resp("Listo."))),
+            "agregar_turno_asistente": lambda texto, **kw: turnos.append(texto),
+            "agregar_resultado_herramienta": lambda *a, **kw: None,
+            "_registrar_ruta_accion": lambda *a, **kw: None,
+            "registrar_uso_herramienta": lambda *a, **kw: None,
+            "notificar_actividad": lambda *a, **kw: None,
+            "DIAGNOSTICO_REACT": False, "_orden_sistema_pendiente": None, "cache_estado_temporal": {},
+            "time": _time, "json": json,
+        })
+        texto = ns["_ejecutar_react"]("guárdalo", inicial, "CONFIG", None)
+        return texto, llamadas, modelo, turnos
+
+    # A) el caso real: 4 llamadas idénticas fallidas seguidas -> 1 sola ejecución y respuesta inmediata
+    igual = lambda: _Resp(fcs=[_FC("resolver_confirmacion_cierre", {"accion": "guardar"})])
+    texto, llamadas, modelo, turnos = correr(igual(), {"resolver_confirmacion_cierre": lambda a: fallo},
+                                              [igual(), igual(), igual()])
+    pruebas.append(("fallo idéntico repetido por el modelo: la herramienta se ejecuta UNA vez", len(llamadas) == 1,
+                    f"llamadas={len(llamadas)}"))
+    pruebas.append(("fallo idéntico repetido: corta y responde con ese resultado (sin más llamadas al modelo)",
+                    texto == fallo and len(modelo) == 1 and turnos == [fallo], f"texto={texto[:50]} modelo={len(modelo)}"))
+
+    # B) mismos argumentos pero la 1.ª vez FUNCIONÓ: repetir es legítimo (p. ej. otra pulsación)
+    cuenta = {"n": 0}
+    def tecla(args):
+        cuenta["n"] += 1
+        return "Tecla 'enter' presionada."
+    una = lambda: _Resp(fcs=[_FC("presionar_tecla", {"tecla": "enter"})])
+    texto, llamadas, modelo, _ = correr(una(), {"presionar_tecla": tecla}, [una(), _Resp("Hecho.")])
+    pruebas.append(("misma llamada tras un ÉXITO: se permite repetirla", len(llamadas) == 2 and texto == "Hecho.",
+                    f"llamadas={len(llamadas)} texto={texto}"))
+
+    # C) mismos argumentos distintos -> no cuenta como repetición
+    a1 = _Resp(fcs=[_FC("buscar_archivo_en_disco", {"nombre_o_patron": "a"})])
+    a2 = _Resp(fcs=[_FC("buscar_archivo_en_disco", {"nombre_o_patron": "b"})])
+    texto, llamadas, _, _ = correr(a1, {"buscar_archivo_en_disco": lambda a: "No encontré nada."}, [a2, _Resp("No hay.")])
+    pruebas.append(("fallo con OTROS argumentos: se vuelve a intentar", len(llamadas) == 2 and texto == "No hay.",
+                    f"llamadas={len(llamadas)}"))
+
+    # D) fallo y luego el modelo responde con texto: flujo normal
+    texto, llamadas, _, _ = correr(igual(), {"resolver_confirmacion_cierre": lambda a: fallo}, [_Resp("No hay nada pendiente.")])
+    pruebas.append(("fallo y el modelo responde con texto: se devuelve ese texto",
+                    len(llamadas) == 1 and texto == "No hay nada pendiente.", f"texto={texto}"))
+
+    # E) el fallo repetido llega junto a otra llamada con éxito en la misma respuesta: la repetida no se ejecuta
+    mix = _Resp(fcs=[_FC("resolver_confirmacion_cierre", {"accion": "guardar"}), _FC("obtener_fecha_y_hora_actual")])
+    texto, llamadas, _, _ = correr(igual(), {"resolver_confirmacion_cierre": lambda a: fallo,
+                                             "obtener_fecha_y_hora_actual": lambda a: "Son las 10:00."}, [mix])
+    nombres = [n for n, _ in llamadas]
+    pruebas.append(("repetición fallida junto a otra llamada: solo se ejecuta la nueva y se corta",
+                    nombres == ["resolver_confirmacion_cierre", "obtener_fecha_y_hora_actual"] and texto == fallo, f"{nombres}"))
+
+    # F) clasificador de fallos
+    casos = {fallo: True, "Error al abrir la aplicación": True, "No encontré el botón 'Guardar'.": True,
+             "La carpeta no existe": True, "Acción 'x' no reconocida": True,
+             "He guardado el documento notas en el escritorio.": False, "Ventanas visibles activas (2):": False,
+             "Tecla 'enter' presionada.": False, "He cancelado el cierre de 'a'; sigue abierta.": False, "": False}
+    malos = {t: ns["_es_resultado_fallido"](t) for t, esp in casos.items() if ns["_es_resultado_fallido"](t) != esp}
+    pruebas.append(("clasificador de fallos de herramienta", not malos, f"errores={malos}"))
+
+    for nombre, ok, detalle in pruebas:
+        k += 1
+        filas.append(fila(f"L1-{k:02d}", nombre, "OK" if ok else "FALLA", detalle, 0.0))
+    return k
+
+
 def _nivel1_texto_confirmacion(filas: list[dict], cs, k: int) -> int:
     """Punto 6: el texto hablado de la confirmación no contiene '/' (el TTS lo lee «barra diagonal») y es el pedido."""
     src_cerebro = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
@@ -975,6 +1066,7 @@ def nivel1() -> list[dict]:
     k = _nivel1_rutas_en_voz(filas, ns, k)
     k = _nivel1_voz_sin_rutas(filas, cs, ns, k)
     k = _nivel1_ruta_inventada(filas, cs, ns, k)
+    k = _nivel1_react_reintentos(filas, ns, k)
     k = _nivel1_texto_confirmacion(filas, cs, k)
     k = _nivel1_extension_y_ruta_real(filas, cs, k)
 

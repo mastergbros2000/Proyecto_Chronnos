@@ -890,6 +890,121 @@ def _enrutar_guardado_pendiente(comando: str) -> str | None:
         res_res = f"No te entendí. {PREGUNTA_GUARDADO}"
     return res_res.replace("REQUIERE_NOMBRE_GUARDADO:", "").strip()
 
+# Marcas de que una herramienta NO logró su objetivo (sus mensajes son frases en español, no excepciones).
+_MARCAS_FALLO_HERRAMIENTA = (
+    "no hay ninguna", "no he pulsado", "no he guardado nada", "no pude", "no se pudo", "no fue posible",
+    "no encuentro", "no encontré", "no existe", "no se detect", "no reconocid", "no respondió", "no apareció",
+    "no descarto cambios", "ya no está abierta", "falló", "fallo ", "tiempo de espera", "timeout", "denegad",
+    "no tengo", "no puedo",
+)
+
+def _es_resultado_fallido(resultado: str) -> bool:
+    """¿El resultado de una herramienta indica que NO se logró la acción? (heurística sobre sus mensajes)."""
+    t = (resultado or "").strip().lower()
+    return t.startswith("error") or any(m in t for m in _MARCAS_FALLO_HERRAMIENTA)
+
+def _clave_llamada(nombre: str, args: dict) -> tuple:
+    """Identidad de una llamada: herramienta + argumentos."""
+    return (nombre, json.dumps(args, sort_keys=True, default=str))
+
+def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_estado: str | None = None) -> str:
+    """Arnés ReAct multi-paso (Pilar 5): ejecuta las llamadas a herramientas de `respuesta` y, hasta 5 iteraciones,
+    las que el modelo vaya pidiendo. Devuelve el texto final para el usuario."""
+    MAX_ITERACIONES_REACT = 5
+    iteracion = 0
+    pasos_resumen = []
+    imagen_contexto = None
+    respuesta_actual = respuesta
+    # Llamadas que ya FALLARON en este turno (misma herramienta y mismos argumentos -> mismo resultado): no se repiten.
+    fallos_turno: dict[tuple, str] = {}
+    
+    while iteracion < MAX_ITERACIONES_REACT and getattr(respuesta_actual, 'function_calls', None):
+        iteracion += 1
+        # Dedup SOLO dentro de la misma respuesta del modelo (llamadas paralelas idénticas):
+        # se reinicia en cada iteración para que "presiona enter dos veces" se ejecute las veces pedidas.
+        ejecutadas_respuesta = set()
+        repeticion_fallida = ""   # resultado de una llamada ya fallida que el modelo quiso repetir
+        print(f"\n[Arnés ReAct: Iteración {iteracion}/{MAX_ITERACIONES_REACT}]")
+        if DIAGNOSTICO_REACT:
+            print(f"[ReAct diag] iteración {iteracion}: {len(respuesta_actual.function_calls)} llamada(s) en esta respuesta")
+        for fc in respuesta_actual.function_calls:
+            args = fc.args if isinstance(fc.args, dict) else {}
+            clave_dup = _clave_llamada(fc.name, args)
+            if clave_dup in fallos_turno:
+                # Mismo resultado seguro: no se vuelve a llamar (antes: 4 llamadas idénticas fallidas seguidas).
+                print(f"[ReAct: {fc.name} ya falló con los mismos argumentos en este turno; no se repite. Se corta y se responde.]")
+                repeticion_fallida = repeticion_fallida or fallos_turno[clave_dup]
+                continue
+            es_duplicada = fc.name in HERRAMIENTAS_CON_EFECTO and clave_dup in ejecutadas_respuesta
+            if DIAGNOSTICO_REACT:
+                print(f"[ReAct diag] iteración {iteracion}: {fc.name} args={str(args)[:80]} duplicada={es_duplicada}")
+            if es_duplicada:
+                res_accion, img = ("Llamada idéntica repetida en la misma respuesta; no se repite. "
+                                   "La acción ya está hecha."), None
+            else:
+                if fc.name in HERRAMIENTAS_CON_EFECTO:
+                    ejecutadas_respuesta.add(clave_dup)
+                res_accion, img = _ejecutar_herramienta_individual(fc.name, args)
+            pasos_resumen.append(res_accion)
+            if not es_duplicada and _es_resultado_fallido(res_accion):
+                fallos_turno[clave_dup] = res_accion
+            # Registrar el resultado de la herramienta en memoria a corto plazo
+            agregar_resultado_herramienta(fc.name, res_accion, args=args)
+            _registrar_ruta_accion(fc.name, args, res_accion)
+            # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación
+            try:
+                arg_principal = next(iter(args.values()), "") if args else ""
+                registrar_uso_herramienta(fc.name, str(arg_principal)[:40])
+                notificar_actividad(f"[Herramienta: {fc.name}] {res_accion[:200]}")
+            except Exception as e_uso:   # el registro de hábitos nunca debe romper el turno
+                print(f"[ReAct: no se pudo registrar el uso de {fc.name}]: {e_uso}")
+            if img:
+                imagen_contexto = img
+            if "REQUIERE_CONFIRMACION_GUARDADO" in res_accion or "REQUIERE_NOMBRE_GUARDADO" in res_accion:
+                pregunta_cierre = (res_accion.replace("REQUIERE_CONFIRMACION_GUARDADO:", "")
+                                   .replace("REQUIERE_NOMBRE_GUARDADO:", "").strip())
+                agregar_turno_asistente(pregunta_cierre, herramientas=pasos_resumen)
+                return pregunta_cierre
+
+        # Orden de apagado/reposo: se corta el ciclo ReAct; main.py ejecuta el flujo (voz propia).
+        if _orden_sistema_pendiente:
+            return ""
+
+        # El modelo insiste en una llamada que ya falló: se corta el ciclo y se responde con ese resultado.
+        if repeticion_fallida:
+            texto_fallo = (repeticion_fallida.replace("REQUIERE_NOMBRE_GUARDADO:", "")
+                           .replace("REQUIERE_CONFIRMACION_GUARDADO:", "").strip())
+            agregar_turno_asistente(texto_fallo, herramientas=pasos_resumen)
+            return texto_fallo
+
+        resumen_acciones = " ".join(pasos_resumen)
+        
+        if imagen_contexto:
+            prompt_react = (
+                f"Instrucción del usuario: {comando}\n"
+                f"[Resultados de herramientas ejecutadas: {resumen_acciones}]\n"
+                "Analiza la imagen adjunta y responde detalladamente a la solicitud del usuario."
+            )
+            contenido_siguiente = [prompt_react, imagen_contexto]
+        else:
+            prompt_react = (
+                f"Instrucción del usuario: {comando}\n"
+                f"[Resultados de herramientas ejecutadas: {resumen_acciones}]\n"
+                "Si la tarea ya está concluida, responde brevemente confirmando la acción realizada. "
+                "Si requieres otra acción física adicional, invócala mediante Function Calling."
+            )
+            contenido_siguiente = [prompt_react]
+            
+        config_siguiente = configuracion_herramientas if iteracion < (MAX_ITERACIONES_REACT - 1) else None
+        respuesta_actual = generar_con_respaldo(contenido_siguiente, config_siguiente)
+        
+    texto_respuesta = getattr(respuesta_actual, 'text', '') or resumen_acciones
+    if clave_estado and texto_respuesta:
+        cache_estado_temporal[clave_estado] = (time.time(), texto_respuesta)
+    agregar_turno_asistente(texto_respuesta, herramientas=pasos_resumen)
+    return texto_respuesta
+
+
 def procesar_respuesta(comando):
     global _frase_usuario_actual
     _frase_usuario_actual = comando or ""
@@ -1096,82 +1211,7 @@ def procesar_respuesta(comando):
     
     # 2. Arnés ReAct Multi-Paso Iterativo (Pilar 5): hasta 5 iteraciones de herramientas
     if getattr(respuesta, 'function_calls', None):
-        MAX_ITERACIONES_REACT = 5
-        iteracion = 0
-        pasos_resumen = []
-        imagen_contexto = None
-        respuesta_actual = respuesta
-        
-        while iteracion < MAX_ITERACIONES_REACT and getattr(respuesta_actual, 'function_calls', None):
-            iteracion += 1
-            # Dedup SOLO dentro de la misma respuesta del modelo (llamadas paralelas idénticas):
-            # se reinicia en cada iteración para que "presiona enter dos veces" se ejecute las veces pedidas.
-            ejecutadas_respuesta = set()
-            print(f"\n[Arnés ReAct: Iteración {iteracion}/{MAX_ITERACIONES_REACT}]")
-            if DIAGNOSTICO_REACT:
-                print(f"[ReAct diag] iteración {iteracion}: {len(respuesta_actual.function_calls)} llamada(s) en esta respuesta")
-            for fc in respuesta_actual.function_calls:
-                args = fc.args if isinstance(fc.args, dict) else {}
-                clave_dup = (fc.name, json.dumps(args, sort_keys=True, default=str))
-                es_duplicada = fc.name in HERRAMIENTAS_CON_EFECTO and clave_dup in ejecutadas_respuesta
-                if DIAGNOSTICO_REACT:
-                    print(f"[ReAct diag] iteración {iteracion}: {fc.name} args={str(args)[:80]} duplicada={es_duplicada}")
-                if es_duplicada:
-                    res_accion, img = ("Llamada idéntica repetida en la misma respuesta; no se repite. "
-                                       "La acción ya está hecha."), None
-                else:
-                    if fc.name in HERRAMIENTAS_CON_EFECTO:
-                        ejecutadas_respuesta.add(clave_dup)
-                    res_accion, img = _ejecutar_herramienta_individual(fc.name, args)
-                pasos_resumen.append(res_accion)
-                # Registrar el resultado de la herramienta en memoria a corto plazo
-                agregar_resultado_herramienta(fc.name, res_accion, args=args)
-                _registrar_ruta_accion(fc.name, args, res_accion)
-                # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación
-                try:
-                    arg_principal = next(iter(args.values()), "") if args else ""
-                    registrar_uso_herramienta(fc.name, str(arg_principal)[:40])
-                    notificar_actividad(f"[Herramienta: {fc.name}] {res_accion[:200]}")
-                except Exception:
-                    pass
-                if img:
-                    imagen_contexto = img
-                if "REQUIERE_CONFIRMACION_GUARDADO" in res_accion or "REQUIERE_NOMBRE_GUARDADO" in res_accion:
-                    pregunta_cierre = (res_accion.replace("REQUIERE_CONFIRMACION_GUARDADO:", "")
-                                       .replace("REQUIERE_NOMBRE_GUARDADO:", "").strip())
-                    agregar_turno_asistente(pregunta_cierre, herramientas=pasos_resumen)
-                    return pregunta_cierre
-
-            # Orden de apagado/reposo: se corta el ciclo ReAct; main.py ejecuta el flujo (voz propia).
-            if _orden_sistema_pendiente:
-                return ""
-
-            resumen_acciones = " ".join(pasos_resumen)
-            
-            if imagen_contexto:
-                prompt_react = (
-                    f"Instrucción del usuario: {comando}\n"
-                    f"[Resultados de herramientas ejecutadas: {resumen_acciones}]\n"
-                    "Analiza la imagen adjunta y responde detalladamente a la solicitud del usuario."
-                )
-                contenido_siguiente = [prompt_react, imagen_contexto]
-            else:
-                prompt_react = (
-                    f"Instrucción del usuario: {comando}\n"
-                    f"[Resultados de herramientas ejecutadas: {resumen_acciones}]\n"
-                    "Si la tarea ya está concluida, responde brevemente confirmando la acción realizada. "
-                    "Si requieres otra acción física adicional, invócala mediante Function Calling."
-                )
-                contenido_siguiente = [prompt_react]
-                
-            config_siguiente = configuracion_herramientas if iteracion < (MAX_ITERACIONES_REACT - 1) else None
-            respuesta_actual = generar_con_respaldo(contenido_siguiente, config_siguiente)
-            
-        texto_respuesta = getattr(respuesta_actual, 'text', '') or resumen_acciones
-        if clave_estado and texto_respuesta:
-            cache_estado_temporal[clave_estado] = (time.time(), texto_respuesta)
-        agregar_turno_asistente(texto_respuesta, herramientas=pasos_resumen)
-        return texto_respuesta
+        return _ejecutar_react(comando, respuesta, configuracion_herramientas, clave_estado)
                 
     # --- Ruta conversacional (sin Function Calling): emite oraciones para streaming TTS ---
     texto_conversacional = getattr(respuesta, 'text', '') or "No pude generar una respuesta."
