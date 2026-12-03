@@ -36,10 +36,11 @@ from rag_memoria import (
     notificar_actividad,
     tomar_turnos_pendientes,
     persistir_turnos_pendientes,
-    retirar_turnos_consumidos
+    retirar_turnos_consumidos,
+    INSTRUCCION_SISTEMA_CONSOLIDACION
 )
 from cierre_sesion import CierreSesion
-from cerebro import generar_con_respaldo as _llm_ligera_wrapper
+from cerebro import generar_texto_ligero
 
 # Enlace proactivo de alarmas y agenda con el sintetizador de voz
 registrar_callback_voz(hablar)
@@ -65,12 +66,9 @@ id_sesion_activa = crear_sesion()
 inicializar_rag_en_segundo_plano()
 
 def _funcion_llm_consolidacion(prompt: str) -> str:
-    """Adaptador síncrono para consolidación cognitiva con la API principal."""
-    try:
-        resp = _llm_ligera_wrapper([prompt], None)
-        return getattr(resp, 'text', '') or ''
-    except Exception:
-        return ''
+    """Adaptador de la consolidación cognitiva: ruta RÁPIDA, prompt exacto (sin historial ni prompt de Chronnos) y
+    sin excepciones (generar_texto_ligero devuelve "" si nadie responde; la consolidación deja los turnos pendientes)."""
+    return generar_texto_ligero(prompt, INSTRUCCION_SISTEMA_CONSOLIDACION)
 
 iniciar_idle_worker(_funcion_llm_consolidacion)
 

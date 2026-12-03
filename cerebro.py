@@ -254,6 +254,7 @@ from rag_memoria import (
     listar_memoria as _rag_listar_memoria,
     olvidar_elemento,
     buscar_hechos_por_texto,
+    cobertura_en_texto,
     registrar_uso_herramienta,
     notificar_actividad,
     inicializar_rag
@@ -326,30 +327,16 @@ _RE_RELLENO_INICIAL = re.compile(
     + r")\b[\W_]*)+", re.IGNORECASE)
 UMBRAL_COBERTURA_FRASE = 0.6
 MIN_PALABRAS_FRASE_LITERAL = 3
-# Raíces de palabras de narrador que el modelo añade al parafrasear en tercera persona («El usuario tiene...»).
-_RAICES_NARRADOR = frozenset({"usua", "tien", "dic", "dij", "indi", "menc", "come", "sab"})
 
 def _limpiar_frase_usuario(frase: str) -> str:
     """Frase del usuario sin la palabra de activación ni el relleno inicial («Chronnos,», «oye», «por favor»)."""
     return _RE_RELLENO_INICIAL.sub("", frase or "", count=1).strip()
 
-def _raiz(palabra: str) -> str:
-    """Raíz tosca para comparar conjugaciones/plurales: 4 letras (palabras de 5+) o 3 (palabras de 4)."""
-    return palabra[:4] if len(palabra) >= 5 else palabra[:3]
-
 def _palabras_normalizadas(texto: str) -> list[str]:
     return re.findall(r"[a-z0-9ñ]+", _sin_tildes((texto or "").lower()))
 
-def _cobertura_en_frase(contenido: str, frase: str) -> float:
-    """Fracción de las raíces del contenido (palabras de 4+ letras, sin palabras de narrador) presentes en la frase.
-    Sin palabras largas (nombres como 'Ana'), exige que TODAS las palabras del contenido estén en la frase."""
-    palabras = _palabras_normalizadas(contenido)
-    raices = [_raiz(p) for p in palabras if len(p) >= 4 and _raiz(p) not in _RAICES_NARRADOR]
-    en_frase = _palabras_normalizadas(frase)
-    if not raices:
-        return 1.0 if palabras and all(p in en_frase for p in palabras) else 0.0
-    raices_frase = {_raiz(p) for p in en_frase if len(p) >= 4}
-    return sum(r in raices_frase for r in raices) / len(raices)
+# Fracción de las raíces del contenido presentes en la frase real (misma función que valida la consolidación).
+_cobertura_en_frase = cobertura_en_texto
 
 def recordar_dato_usuario(tipo: str, contenido: str) -> str:
     """Guarda AL INSTANTE algo que el usuario quiere que recuerdes siempre. 'tipo': 'nombre' (cómo se llama el usuario), 'trato' (cómo quiere que lo llames), 'preferencia' (un gusto o preferencia personal), 'regla' (regla permanente como «cada vez que te pida X, haz Y» o «de ahora en adelante...») o 'dato' (otro dato personal duradero). 'contenido': el nombre, el trato o el dato en una frase corta; para 'regla' y 'preferencia' el sistema guarda la frase exacta que dijo el usuario."""
@@ -514,7 +501,10 @@ def listar_memoria() -> str:
                                            ("Tus preferencias", "preferencias", "texto", "preferencia"),
                                            ("Otros datos que recuerdo", "hechos", "contenido", "dato")):
         if datos[clave]:
-            elementos = ". ".join(f"{etiqueta} {i}: {x[campo].rstrip('.')}" for i, x in enumerate(datos[clave], 1))
+            # Hechos de confianza baja (posibles errores del reconocimiento de voz): se dicen, marcados.
+            elementos = ". ".join(f"{etiqueta} {i}: {x[campo].rstrip('.')}"
+                                  + (", no confirmado" if x.get("confianza") == "baja" else "")
+                                  for i, x in enumerate(datos[clave], 1))
             partes.append(f"{titulo}. {elementos[0].upper()}{elementos[1:]}.")
     if datos["total_hechos"] > len(datos["hechos"]):
         partes.append(f"Y tengo {datos['total_hechos'] - len(datos['hechos'])} datos más guardados.")
@@ -1820,3 +1810,71 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
                 
     print(f"[Coordinador: Cascada agotada en {time.monotonic() - t_cascada:.1f}s sin respuesta de ningún proveedor.]")
     return RespuestaFalsa(MENSAJE_SIN_RESPUESTA)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Llamada LIGERA para tareas internas (consolidación de memoria): siempre por la ruta RÁPIDA de Gemini y después por
+# el resto de proveedores, con EXACTAMENTE un mensaje de sistema y uno de usuario.
+# Por qué no generar_con_respaldo: (1) clasifica la complejidad por palabras del prompt y el de consolidación caía en
+# COMPLEJO (3.6/3.8/hydrogen, 20 peticiones/día); (2) con una lista de un elemento, llamar_api_gemini envía el
+# HISTORIAL de la conversación en lugar del prompt, con el prompt de sistema de Chronnos (el JSON salía vacío).
+# ---------------------------------------------------------------------------------------------------------------
+PLAZO_TEXTO_LIGERO = 12.0   # < 15 s del cierre de sesión: debe poder terminar dentro de ese plazo
+
+def _texto_openai_compatible(cliente, modelo: str, sistema: str, prompt: str) -> str:
+    r = cliente.chat.completions.create(model=modelo, stream=False,
+                                        messages=[{"role": "system", "content": sistema}, {"role": "user", "content": prompt}])
+    return r.choices[0].message.content or ""
+
+def _proveedores_ligeros(sistema: str, prompt: str, como_json: bool) -> list[tuple[str, str | None, object]]:
+    """(nombre, modelo_gemini|None, función sin argumentos) en orden: Gemini RÁPIDO y luego el orden RÁPIDO de la cascada."""
+    lista: list[tuple[str, str | None, object]] = []
+    if client_gemini:
+        config = types.GenerateContentConfig(system_instruction=sistema,
+                                             response_mime_type="application/json" if como_json else None)
+        for m in cuota.ruta(False, False, False):   # ruta RÁPIDA: nunca la rotación COMPLEJA
+            lista.append((f"Gemini ({m})", m, lambda m=m: getattr(client_gemini.models.generate_content(
+                model=m, contents=prompt, config=config), "text", "") or ""))
+    if client_cloudflare:
+        lista.append(("Cloudflare (@cf/meta/llama-3.1-8b-instruct-fp8)", None,
+                      lambda: _texto_openai_compatible(client_cloudflare, "@cf/meta/llama-3.1-8b-instruct-fp8", sistema, prompt)))
+    if client_openrouter:
+        lista.append(("OpenRouter (openrouter/free)", None,
+                      lambda: _texto_openai_compatible(client_openrouter, "openrouter/free", sistema, prompt)))
+    if client_sambanova:
+        lista.append(("SambaNova (Meta-Llama-3.3-70B-Instruct)", None,
+                      lambda: _texto_openai_compatible(client_sambanova, "Meta-Llama-3.3-70B-Instruct", sistema, prompt)))
+    if client_github:
+        lista.append(("GitHub Models (openai/gpt-4o-mini)", None,
+                      lambda: _texto_openai_compatible(client_github, "openai/gpt-4o-mini", sistema, prompt)))
+    if client_cohere:
+        def _cohere():
+            r = client_cohere.chat(model="command-r-08-2024", messages=[{"role": "system", "content": sistema},
+                                                                         {"role": "user", "content": prompt}])
+            return "".join(getattr(b, "text", "") or "" for b in (r.message.content or []))
+        lista.append(("Cohere (command-r-08-2024)", None, _cohere))
+    return lista
+
+def generar_texto_ligero(prompt: str, sistema: str, plazo_s: float = PLAZO_TEXTO_LIGERO, como_json: bool = True) -> str:
+    """Texto de la primera respuesta válida, o "" si ningún proveedor respondió a tiempo (nunca lanza). Respeta la
+    cuota local de Gemini (reserva sin esperar), las penalizaciones y los proveedores deshabilitados."""
+    t0 = time.monotonic()
+    for nombre, modelo_gemini, funcion in _proveedores_ligeros(sistema, prompt, como_json):
+        restante = plazo_s - (time.monotonic() - t0)
+        if restante <= 0:
+            print(f"[Llamada ligera: plazo de {plazo_s:.0f}s agotado antes de probar {nombre}]")
+            break
+        if nombre in proveedores_deshabilitados or _segundos_penalizacion(nombre) > 0:
+            continue
+        if modelo_gemini and not cuota.reservar(modelo_gemini, 0.0):
+            continue
+        try:
+            texto = _ejecutar_con_plazo(funcion, min(PLAZO_POR_PROVEEDOR, restante))
+        except Exception as e:   # error de red/cuota del proveedor: se penaliza y se prueba el siguiente
+            _penalizar_proveedor(nombre, e)
+            continue
+        if texto and texto.strip():
+            print(f"[Llamada ligera: respuesta de {nombre}]")
+            return texto
+    print("[Llamada ligera: ningún proveedor respondió]")
+    return ""

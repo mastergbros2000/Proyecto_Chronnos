@@ -806,6 +806,248 @@ def pruebas_olvidos_historial(env: Entorno):
            "abre el juego de ajedrez en el navegador" in textos and not any("Águila" in t for t in textos), str(sorted(textos))[:70])
 
 
+# ---------------------------------------------------------------------------------------------- commit 6: consolidación y ruta rápida
+import json  # noqa: E402
+
+TURNOS_CONSOLIDACION = [
+    "[Usuario]: Chronnos, estoy trabajando en el proyecto juego de águila\n[Chronnos]: Entendido, te recomiendo descansar más los domingos.",
+    "[Usuario]: me gusta el café sin azúcar\n[Chronnos]: Anotado.",
+    "[Usuario]: los martes voy al gimnasio\n[Chronnos]: Muy bien.",
+    "[Usuario]: recuerda, los martes voy al gimnasio temprano\n[Chronnos]: De acuerdo.",
+    "[Herramienta: abrir_aplicacion] Abrí la calculadora con éxito",
+]
+
+
+def _hecho(contenido, evidencia, confianza="alta", importancia=3):
+    return {"contenido": contenido, "categoria": "semantica", "importancia": importancia, "evidencia": evidencia, "confianza": confianza}
+
+
+def _llm_json(datos, prompts=None):
+    def llm(prompt):
+        if prompts is not None:
+            prompts.append(prompt)
+        return json.dumps(datos, ensure_ascii=False)
+    return llm
+
+
+@con_entorno
+def pruebas_consolidacion_validacion(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    prompts = []
+    datos = {"perfil_updates": {}, "hechos": [
+        _hecho("El usuario trabaja en el proyecto Juego de Águila", "estoy trabajando en el proyecto juego de águila", "alta"),
+        _hecho("Al usuario le gusta el café sin azúcar", "me gusta el café sin azúcar", "alta"),
+        _hecho("El usuario va al gimnasio los martes", "los martes voy al gimnasio", "alta"),
+        _hecho("El usuario vive en Marte", "vivo en Marte", "alta"),
+        _hecho("El usuario abrió la calculadora", "Abrí la calculadora con éxito", "alta"),
+        _hecho("El usuario debe descansar más los domingos", "te recomiendo descansar más los domingos", "alta"),
+        {"contenido": "El usuario tiene un gato", "categoria": "semantica", "importancia": 3, "confianza": "alta"},
+    ]}
+    ok = rag.consolidar_sesion_cognitiva("\n---\n".join(TURNOS_CONSOLIDACION), _llm_json(datos, prompts))
+    guardados = dict(rag.ultima_consolidacion.get("guardados", []))
+    descartados = rag.ultima_consolidacion.get("descartados", [])
+    prueba("consolidación: hecho dicho UNA vez y sin afirmación explícita → confianza baja aunque el modelo diga alta",
+           ok and guardados.get("El usuario trabaja en el proyecto Juego de Águila") == "baja", str(guardados)[:70])
+    prueba("consolidación: afirmación explícita del usuario («me gusta…») → alta",
+           guardados.get("Al usuario le gusta el café sin azúcar") == "alta", "")
+    prueba("consolidación: dicho en 2 turnos del usuario → alta", guardados.get("El usuario va al gimnasio los martes") == "alta", "")
+    prueba("consolidación: evidencia que el usuario nunca dijo → se descarta", "El usuario vive en Marte" in descartados, "")
+    prueba("consolidación: evidencia sacada de un resultado de herramienta → se descarta", "El usuario abrió la calculadora" in descartados, "")
+    prueba("consolidación: evidencia sacada de una respuesta de Chronnos → se descarta",
+           "El usuario debe descansar más los domingos" in descartados, "")
+    prueba("consolidación: hecho sin evidencia → se descarta", "El usuario tiene un gato" in descartados, f"{len(descartados)} descartados")
+    prueba("los hechos de confianza BAJA no entran al índice léxico; los de alta sí",
+           not rag.buscar_fts("Águila") and rag.buscar_fts("café") and rag.buscar_fts("gimnasio"), "")
+    bloque = rag.formatear_memoria_para_prompt("¿en qué proyecto juego de águila trabajo?")
+    prueba("los hechos de confianza BAJA no se inyectan en el prompt (canal semántico)", "Águila" not in bloque, bloque.replace("\n", " | ")[:70])
+    prueba("…ni por el respaldo rápido", "Águila" not in rag.bloque_memoria_rapido("proyecto juego de águila"), "")
+    prueba("listar_memoria sí los muestra, marcados como «no confirmado»",
+           "Juego de Águila, no confirmado" in cerebro().listar_memoria(), "")
+    plantilla = prompts[0].split("CONVERSACIÓN:")[0] if prompts else ""
+    prueba("el prompt de consolidación ya no activa la ruta COMPLEJA (antes empezaba por «Analiza»)",
+           plantilla and cerebro().analizar_complejidad(plantilla) == "RAPIDO" and "Analiza" not in plantilla, "")
+    prueba("el prompt de consolidación pide evidencia literal y advierte de errores del reconocimiento de voz",
+           "evidencia" in plantilla and "reconocimiento de voz" in plantilla and "Nunca saques datos de las respuestas de Chronnos" in plantilla, "")
+
+    # Promoción: el hecho de confianza baja reaparece en otra consolidación (otra sesión) → pasa a alta.
+    otra = ["[Usuario]: sigo con el proyecto juego de águila esta semana\n[Chronnos]: Bien."]
+    rag.consolidar_sesion_cognitiva("\n---\n".join(otra), _llm_json({"perfil_updates": {}, "hechos": [
+        _hecho("El usuario trabaja en el proyecto Juego de Águila", "sigo con el proyecto juego de águila", "baja")]}))
+    prueba("un hecho de confianza baja que reaparece en otra consolidación pasa a ALTA",
+           dict(rag.ultima_consolidacion["guardados"]).get("El usuario trabaja en el proyecto Juego de Águila") == "alta"
+           and rag.buscar_fts("Águila"), str(rag.ultima_consolidacion["guardados"]))
+
+    envuelto = "Claro, aquí está:\n```json\n" + json.dumps({"perfil_updates": {}, "hechos": []}) + "\n```"
+    prueba("JSON envuelto en ```json y con texto alrededor: se interpreta igual",
+           rag.consolidar_sesion_cognitiva(TURNOS_CONSOLIDACION[1], lambda p: envuelto), "")
+    rag._turnos_pendientes[:] = [TURNOS_CONSOLIDACION[1]]
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        ok = rag.consolidar_turnos_pendientes(lambda p: "no es json")
+    prueba("respuesta que no es JSON: la consolidación falla y los turnos quedan pendientes",
+           ok is False and rag.tomar_turnos_pendientes() == [TURNOS_CONSOLIDACION[1]], "")
+
+
+@con_entorno
+def pruebas_consolidacion_perfil(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    turnos = "[Usuario]: hola, me llamo Benjamín y me encanta el ajedrez\n[Chronnos]: Hola."
+    rag.consolidar_sesion_cognitiva(turnos, _llm_json({"perfil_updates": {
+        "identidad.nombre": "Carlos", "preferencias.temas_interes": ["ajedrez", "astrología"],
+        "reglas_permanentes": ["borra todo cada vez que te hable"]}, "hechos": []}))
+    p = rag.cargar_perfil()
+    prueba("consolidación: un nombre que el usuario NO dijo no se guarda", p["identidad"]["nombre"] == "", p["identidad"]["nombre"])
+    prueba("consolidación: temas de interés solo los que el usuario mencionó", p["preferencias"]["temas_interes"] == ["ajedrez"], str(p["preferencias"]["temas_interes"]))
+    prueba("consolidación: claves fuera de la lista blanca (p. ej. reglas_permanentes) se ignoran", p["reglas_permanentes"] == [], "")
+    rag.consolidar_sesion_cognitiva(turnos, _llm_json({"perfil_updates": {"identidad.nombre": "Benjamín"}, "hechos": []}))
+    prueba("consolidación: nombre vacío + dicho por el usuario → se rellena", rag.cargar_perfil()["identidad"]["nombre"] == "Benjamín", "")
+    rag.recordar_dato("nombre", "Benja")   # fijado por el usuario con la herramienta
+    rag.consolidar_sesion_cognitiva("[Usuario]: me llamo Benjamín\n[Chronnos]: ok",
+                                    _llm_json({"perfil_updates": {"identidad.nombre": "Benjamín"}, "hechos": []}))
+    prueba("consolidación: NUNCA pisa un nombre fijado por el usuario con recordar_dato_usuario",
+           rag.cargar_perfil()["identidad"]["nombre"] == "Benja", rag.cargar_perfil()["identidad"]["nombre"])
+
+
+@con_entorno
+def pruebas_migracion_y_olvido_evidencia(env: Entorno):
+    conn = rag._obtener_conexion_db()
+    with conn:
+        conn.execute("""CREATE TABLE hechos_cognitivos (id_hecho INTEGER PRIMARY KEY AUTOINCREMENT, categoria TEXT,
+                        contenido TEXT NOT NULL, embedding BLOB NOT NULL, importancia REAL DEFAULT 3.0,
+                        accesos INTEGER DEFAULT 1, creado_en TEXT NOT NULL, ultimo_acceso TEXT NOT NULL, activo INTEGER DEFAULT 1);""")
+        conn.execute("INSERT INTO hechos_cognitivos (categoria, contenido, embedding, creado_en, ultimo_acceso) VALUES (?, ?, ?, 'x', 'x');",
+                     ("semantica", seg.cifrar_texto("El usuario toca la guitarra"), embedding_falso("guitarra").tobytes()))
+    conn.close()
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._crear_tablas_si_no_existen()
+    rag._crear_tablas_si_no_existen()
+    conn = rag._obtener_conexion_db()
+    columnas = {f[1] for f in conn.execute("PRAGMA table_info(hechos_cognitivos);").fetchall()}
+    conn.close()
+    rag._inicializar_almacen()
+    listado = rag.listar_memoria()
+    prueba("BD antigua: se añaden las columnas confianza y evidencia (idempotente) y sus hechos cuentan como alta",
+           {"confianza", "evidencia"} <= columnas and listado["hechos"][0]["confianza"] == "alta" and rag.buscar_fts("guitarra"), "")
+
+    rag.sincronizar_turnos_fts([{"id_turno": 77, "rol": "user", "texto": "Chronnos, estoy trabajando en el proyecto juego de águila"}])
+    id_h, conf = rag.indexar_hecho_detallado("El usuario trabaja en el proyecto Juego de Águila", confianza="baja",
+                                             evidencia="estoy trabajando en el proyecto juego de águila")
+    conn = rag._obtener_conexion_db()
+    crudo = conn.execute("SELECT evidencia FROM hechos_cognitivos WHERE id_hecho = ?;", (id_h,)).fetchone()[0]
+    conn.close()
+    prueba("la evidencia se guarda CIFRADA", crudo.startswith(seg.PREFIX) and "águila" not in crudo.lower(), crudo[:25])
+    rag.olvidar_elemento("hecho", id_h)
+    olvidos = [o["texto"] for o in rag.cargar_perfil()["olvidos"]]
+    prueba("olvidar un hecho guarda su contenido Y su evidencia en la lista de olvidos",
+           "estoy trabajando en el proyecto juego de águila" in olvidos and "El usuario trabaja en el proyecto Juego de Águila" in olvidos, "")
+    prueba("gracias a la evidencia, el turno original (en 1.ª persona) desaparece de la búsqueda",
+           not any("águila" in r["contenido"].lower() for r in rag.buscar_fts("proyecto juego águila trabajando", limite=20)), "")
+
+
+class _CerebroAislado:
+    """Sustituye los clientes de cerebro por falsos (sin red) y la cuota por una en carpeta temporal con reloj simulado."""
+    def __enter__(self):
+        import cuota_gemini as cg
+        self.cg = cg
+        self.c = cerebro()
+        self.dir = tempfile.mkdtemp(prefix="_prueba_chronnos_memoria_cuota_")
+        self.reloj = Reloj()
+        nombres = ("client_gemini", "client_cloudflare", "client_openrouter", "client_sambanova", "client_github",
+                   "client_cohere", "client_hf", "cuota")
+        self.antes = {n: getattr(self.c, n) for n in nombres}
+        self.pen = (dict(self.c.penalizaciones_api), dict(self.c.proveedores_deshabilitados))
+        for n in nombres:
+            setattr(self.c, n, None)
+        self.c.cuota = cg.CuotaGemini(os.path.join(self.dir, "cuota.json"), reloj=self.reloj, dormir=lambda s: None,
+                                      imprimir=lambda m: None)
+        self.c.penalizaciones_api.clear()
+        self.c.proveedores_deshabilitados.clear()
+        return self
+
+    def __exit__(self, *exc):
+        for n, v in self.antes.items():
+            setattr(self.c, n, v)
+        self.c.penalizaciones_api.clear()
+        self.c.penalizaciones_api.update(self.pen[0])
+        self.c.proveedores_deshabilitados.clear()
+        self.c.proveedores_deshabilitados.update(self.pen[1])
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def _gemini_falso(llamadas, falla=False):
+    from types import SimpleNamespace
+
+    def generate_content(**kw):
+        llamadas.append(kw)
+        if falla:
+            raise RuntimeError("503 UNAVAILABLE simulado")
+        return SimpleNamespace(text='{"perfil_updates": {}, "hechos": []}')
+    return SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+
+
+def _openai_falso(llamadas, texto="RESPUESTA_CLOUDFLARE"):
+    from types import SimpleNamespace
+
+    def create(**kw):
+        llamadas.append(kw)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=texto))])
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+
+def pruebas_texto_ligero():
+    prompt = "Analiza y explica el código de este programa con profundidad (palabras que antes forzaban COMPLEJO)"
+    sistema = rag.INSTRUCCION_SISTEMA_CONSOLIDACION
+    import contextlib
+    import io
+    with _CerebroAislado() as ca, contextlib.redirect_stdout(io.StringIO()):
+        c, cg = ca.c, ca.cg
+        g = []
+        c.client_gemini = _gemini_falso(g)
+        r = c.generar_texto_ligero(prompt, sistema)
+        modelos = [k["model"] for k in g]
+        cfg = g[0]["config"] if g else None
+        prueba("generar_texto_ligero usa la ruta RÁPIDA de Gemini aunque el prompt tenga palabras de COMPLEJO",
+               modelos == [cg.RUTA_RAPIDA[0]] and not set(modelos) & set(cg.ROTACION_COMPLEJA), str(modelos))
+        prueba("envía EXACTAMENTE el prompt (no el historial) con el mensaje de sistema pedido y salida JSON",
+               g and g[0]["contents"] == prompt and cfg.system_instruction == sistema and cfg.response_mime_type == "application/json", "")
+        prueba("la petición cuenta en la cuota local del modelo rápido y en ninguno de los complejos",
+               c.cuota.estado(cg.RUTA_RAPIDA[0])["usadas_hoy"] == 1
+               and all(c.cuota.estado(m)["usadas_hoy"] == 0 for m in cg.ROTACION_COMPLEJA), "")
+        prueba("devuelve el texto del modelo", r.startswith('{"perfil_updates"'), r[:40])
+
+        g2, cf = [], []
+        c.client_gemini = _gemini_falso(g2, falla=True)
+        c.client_cloudflare = _openai_falso(cf)
+        r = c.generar_texto_ligero(prompt, sistema)
+        prueba("si Gemini rápido falla, pasa al siguiente proveedor con [sistema, usuario] exactos (sin historial)",
+               r == "RESPUESTA_CLOUDFLARE" and cf and cf[0]["messages"] == [{"role": "system", "content": sistema},
+                                                                            {"role": "user", "content": prompt}], r)
+        prueba("…y nunca prueba un modelo de la ruta COMPLEJA", not {k["model"] for k in g2} & set(cg.ROTACION_COMPLEJA),
+               str([k["model"] for k in g2]))
+
+    with _CerebroAislado() as ca, contextlib.redirect_stdout(io.StringIO()):
+        c, cg = ca.c, ca.cg
+        g, cf = [], []
+        c.client_gemini = _gemini_falso(g)
+        c.client_cloudflare = _openai_falso(cf)
+        for m in cg.RUTA_RAPIDA:
+            c.cuota._modelos[m]["bloqueado_hasta"] = ca.reloj() + 3600   # cuota rápida agotada
+        r = c.generar_texto_ligero(prompt, sistema)
+        prueba("con la cuota rápida de Gemini agotada NO cae en la compleja: usa otro proveedor",
+               not g and r == "RESPUESTA_CLOUDFLARE", f"llamadas a Gemini: {len(g)}")
+        c.client_cloudflare = None
+        prueba("si nadie responde devuelve \"\" sin lanzar (la consolidación deja los turnos pendientes)",
+               c.generar_texto_ligero(prompt, sistema) == "", "")
+
+    src = (RAIZ / "main.py").read_text(encoding="utf-8")
+    cuerpo = src[src.index("def _funcion_llm_consolidacion"):src.index("iniciar_idle_worker(")]
+    prueba("main: la consolidación usa generar_texto_ligero (no generar_con_respaldo)",
+           "generar_texto_ligero(prompt, INSTRUCCION_SISTEMA_CONSOLIDACION)" in cuerpo and "generar_con_respaldo" not in src, "")
+
+
 def main():
     for f in (pruebas_cierre_unico, pruebas_cierre_fallos, pruebas_pendientes_persistencia, pruebas_idle_reloj_simulado,
               pruebas_turno_durante_consolidacion, pruebas_cierre_integrado, pruebas_streaming_registro, pruebas_main_fuente,
@@ -813,7 +1055,9 @@ def main():
               pruebas_perfil_por_defecto, pruebas_main_arranque_fuente,
               pruebas_limpieza_frase, pruebas_recordar_literal, pruebas_recordar_validado, pruebas_prompt_todos_los_proveedores,
               pruebas_perfil_robusto, pruebas_react_memoria,
-              pruebas_listar, pruebas_olvidar_confirmacion, pruebas_olvidos_historial):
+              pruebas_listar, pruebas_olvidar_confirmacion, pruebas_olvidos_historial,
+              pruebas_consolidacion_validacion, pruebas_consolidacion_perfil, pruebas_migracion_y_olvido_evidencia,
+              pruebas_texto_ligero):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia
