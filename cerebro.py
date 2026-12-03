@@ -7,6 +7,7 @@ import base64
 import io
 import re
 import queue
+import sqlite3
 import unicodedata
 from types import SimpleNamespace
 from pathlib import Path
@@ -201,6 +202,10 @@ PROMPT_SISTEMA_BASE = (
     "'en Documentos', 'en la carpeta X') y el nombre del archivo sin extensión.\n"
     "8. Si preguntan dónde guardaste o abriste algo, responde SIEMPRE con el nombre y la ubicación que figuran en la última "
     "línea '[Acción]' del historial (ej.: 'Lo guardé como quien soy, en el escritorio'); nunca solo la ubicación.\n"
+    "9. Si el usuario te da un dato personal (su nombre, cómo quiere que lo trates, un gusto) o una regla permanente "
+    "(«cada vez que te pida X, haz Y», «de ahora en adelante...», «recuerda que...»), guárdalo AL INSTANTE con "
+    "'recordar_dato_usuario'. Nunca afirmes que recordaste o guardaste algo si la herramienta no lo confirmó. "
+    "El usuario es otra persona distinta de ti: tú eres Chronnos.\n"
 )
 
 # Órdenes de ciclo de vida solicitadas por el LLM; main.py las consume tras procesar_respuesta().
@@ -241,6 +246,8 @@ historial_conversacion = memoria_activa
 from rag_memoria import (
     formatear_memoria_para_prompt,
     bloque_memoria_rapido,
+    bloque_perfil_y_reglas,
+    recordar_dato,
     registrar_uso_herramienta,
     notificar_actividad,
     inicializar_rag
@@ -257,8 +264,33 @@ def _obtener_resumen_ventanas() -> str:
     except Exception:
         return "Información de ventanas no disponible."
 
+# Bloque [MEMORIA RELEVANTE (RAG)] del turno en curso (lo fija procesar_respuesta y lo borra al empezar cada turno).
+_bloque_memoria_turno: str = ""
+
+def _bloque_usuario_seguro() -> str:
+    """Perfil + reglas permanentes para el prompt. Un fallo del perfil nunca debe romper la construcción del prompt."""
+    try:
+        return bloque_perfil_y_reglas()
+    except Exception as e:   # E/S, cifrado, perfil corrupto: se informa y el prompt sale sin este bloque
+        print(f"[Memoria: no se pudo leer el perfil para el prompt ({type(e).__name__}: {e})]")
+        return ""
+
 def _armar_prompt_sistema_actualizado() -> str:
-    """Construye el prompt de sistema inyectando dinámicamente la conciencia situacional del escritorio."""
+    """Construye el prompt de sistema inyectando la conciencia situacional del escritorio, el perfil y las reglas
+    permanentes del usuario (SIEMPRE, sin depender del RAG) y los recuerdos relevantes del turno. Todos los proveedores
+    lo usan: antes la memoria solo llegaba a Gemini."""
+    return _armar_prompt_sistema_base() + _bloque_usuario_y_memoria()
+
+def _bloque_usuario_y_memoria() -> str:
+    partes = []
+    usuario = _bloque_usuario_seguro()
+    if usuario:
+        partes.append(usuario)
+    if _bloque_memoria_turno:
+        partes.append(_bloque_memoria_turno)
+    return ("\n" + "\n\n".join(partes) + "\n") if partes else ""
+
+def _armar_prompt_sistema_base() -> str:
     ventanas_str = _obtener_resumen_ventanas()
     return (
         f"{PROMPT_SISTEMA_BASE}\n"
@@ -272,6 +304,69 @@ def _armar_prompt_sistema_actualizado() -> str:
         f"- Ante 'REQUIERE_NOMBRE_GUARDADO', pregunta nombre y carpeta; al responder, invoca 'resolver_confirmacion_cierre' con accion 'guardar' (el sistema toma el nombre y la carpeta de lo que dijo el usuario; NUNCA inventes ni envíes rutas). Dile al usuario solo lo que devuelva la herramienta (ubicación en lenguaje natural y nombre sin extensión), nunca una ruta completa.\n"
         f"- Para consultar especificaciones detalladas de hardware (CPU, GPU, RAM, placa), invoca 'obtener_especificaciones_hardware'.\n"
     )
+
+# ---------------------------------------------------------------------------------------------------------------
+# Memoria explícita: lo que el usuario pide recordar se guarda AL INSTANTE (sin esperar a la consolidación).
+# Igual que con el guardado de archivos, la fuente de verdad es la FRASE REAL del usuario (_frase_usuario_actual):
+#  - regla / preferencia: se guarda la frase literal (sin la palabra de activación), nunca la paráfrasis del modelo;
+#  - nombre / trato / dato: el texto del modelo solo se acepta si ≥60 % de sus raíces aparecen en la frase.
+# ---------------------------------------------------------------------------------------------------------------
+# Espejo de main.VARIANTES_CRONOS (no se importa main.py: ejecuta todo al cargarse).
+_VARIANTES_ACTIVACION = ("chronnos", "chronos", "cronos", "crono", "chrono", "kronos", "krono", "clonos", "clono",
+                         "coronos", "trono", "tronos", "cronus", "kronus", "prono", "pronos", "conos", "cono", "colonos")
+_RE_RELLENO_INICIAL = re.compile(
+    r"^[\W_]*(?:(?:" + "|".join(sorted(_VARIANTES_ACTIVACION + ("oye", "ey", "eh", "hola", "vale", "ok", "okey", "bueno",
+                                                                 r"por\s+favor"), key=len, reverse=True))
+    + r")\b[\W_]*)+", re.IGNORECASE)
+UMBRAL_COBERTURA_FRASE = 0.6
+MIN_PALABRAS_FRASE_LITERAL = 3
+# Raíces de palabras de narrador que el modelo añade al parafrasear en tercera persona («El usuario tiene...»).
+_RAICES_NARRADOR = frozenset({"usua", "tien", "dic", "dij", "indi", "menc", "come", "sab"})
+
+def _limpiar_frase_usuario(frase: str) -> str:
+    """Frase del usuario sin la palabra de activación ni el relleno inicial («Chronnos,», «oye», «por favor»)."""
+    return _RE_RELLENO_INICIAL.sub("", frase or "", count=1).strip()
+
+def _raiz(palabra: str) -> str:
+    """Raíz tosca para comparar conjugaciones/plurales: 4 letras (palabras de 5+) o 3 (palabras de 4)."""
+    return palabra[:4] if len(palabra) >= 5 else palabra[:3]
+
+def _palabras_normalizadas(texto: str) -> list[str]:
+    return re.findall(r"[a-z0-9ñ]+", _sin_tildes((texto or "").lower()))
+
+def _cobertura_en_frase(contenido: str, frase: str) -> float:
+    """Fracción de las raíces del contenido (palabras de 4+ letras, sin palabras de narrador) presentes en la frase.
+    Sin palabras largas (nombres como 'Ana'), exige que TODAS las palabras del contenido estén en la frase."""
+    palabras = _palabras_normalizadas(contenido)
+    raices = [_raiz(p) for p in palabras if len(p) >= 4 and _raiz(p) not in _RAICES_NARRADOR]
+    en_frase = _palabras_normalizadas(frase)
+    if not raices:
+        return 1.0 if palabras and all(p in en_frase for p in palabras) else 0.0
+    raices_frase = {_raiz(p) for p in en_frase if len(p) >= 4}
+    return sum(r in raices_frase for r in raices) / len(raices)
+
+def recordar_dato_usuario(tipo: str, contenido: str) -> str:
+    """Guarda AL INSTANTE algo que el usuario quiere que recuerdes siempre. 'tipo': 'nombre' (cómo se llama el usuario), 'trato' (cómo quiere que lo llames), 'preferencia' (un gusto o preferencia personal), 'regla' (regla permanente como «cada vez que te pida X, haz Y» o «de ahora en adelante...») o 'dato' (otro dato personal duradero). 'contenido': el nombre, el trato o el dato en una frase corta; para 'regla' y 'preferencia' el sistema guarda la frase exacta que dijo el usuario."""
+    tipo_l = (tipo or "").strip().lower()
+    frase = _frase_usuario_actual or ""
+    if tipo_l in ("regla", "preferencia"):
+        texto = _limpiar_frase_usuario(frase)
+        if len(re.findall(r"\w+", texto)) < MIN_PALABRAS_FRASE_LITERAL:
+            print(f"[Memoria: no se guarda la {tipo_l}: la frase del usuario no la contiene ({frase!r})]")
+            return f"No lo guardé: no escuché la {tipo_l} completa en lo que dijiste. Dímela en una sola frase."
+    elif tipo_l in ("nombre", "trato", "dato"):
+        texto = (contenido or "").strip()
+        cobertura = _cobertura_en_frase(texto, frase)
+        if cobertura < UMBRAL_COBERTURA_FRASE:
+            print(f"[Memoria: se rechaza {tipo_l}={texto!r}: solo {cobertura:.0%} coincide con la frase {frase!r}]")
+            return "No lo guardé: no coincide con lo que dijiste. Repítemelo con tus palabras."
+    else:
+        texto = (contenido or "").strip()
+    try:
+        return recordar_dato(tipo_l, texto)["mensaje"]
+    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as e:
+        print(f"[Memoria: error al guardar {tipo_l}: {type(e).__name__}: {e}]")
+        return "No lo guardé: hubo un error al escribir en la memoria."
 
 class RespuestaFalsa:
     def __init__(self, mensaje):
@@ -317,7 +412,8 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "leer_pagina_actual", "description": "Lee y extrae el texto principal del contenido de la página web activa.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "capturar_pantalla", "description": "Toma una captura de la pantalla completa del sistema para análisis visual.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "apagar_chronnos", "description": "Apaga y cierra el programa Chronnos (este asistente) guardando su memoria. NO apaga ni reinicia el computador. Úsala ante 'apagar sistema', 'apágate', 'desconéctate'.", "parameters": {"type": "object", "properties": {}}}},
-        {"type": "function", "function": {"name": "entrar_en_reposo", "description": "Pone a Chronnos en reposo esperando la palabra de activación; el programa sigue abierto. Úsala cuando el usuario diga que descanses o te quedes en segundo plano.", "parameters": {"type": "object", "properties": {}}}}
+        {"type": "function", "function": {"name": "entrar_en_reposo", "description": "Pone a Chronnos en reposo esperando la palabra de activación; el programa sigue abierto. Úsala cuando el usuario diga que descanses o te quedes en segundo plano.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "recordar_dato_usuario", "description": "Guarda AL INSTANTE algo que el usuario quiere que recuerdes siempre: su nombre, cómo quiere que lo trates, una preferencia, una regla permanente («cada vez que te pida X, haz Y», «de ahora en adelante...») u otro dato personal duradero. Para 'regla' y 'preferencia' el sistema guarda la frase exacta del usuario.", "parameters": {"type": "object", "properties": {"tipo": {"type": "string", "enum": ["nombre", "trato", "preferencia", "regla", "dato"], "description": "Qué se guarda."}, "contenido": {"type": "string", "description": "El nombre, el trato o el dato, en una frase corta."}}, "required": ["tipo", "contenido"]}}}
     ]
 
 class LectorFunctionCall:
@@ -533,7 +629,13 @@ DIAGNOSTICO_REACT = False
 HERRAMIENTAS_CON_EFECTO = frozenset({
     "escribir_texto", "presionar_tecla", "abrir_aplicacion",
     "crear_o_modificar_archivo", "agendar_evento", "establecer_temporizador",
+    "recordar_dato_usuario",
 })
+
+# Herramientas de memoria: su resultado ya es la respuesta para el usuario. Si TODAS las llamadas de una respuesta del
+# modelo son de memoria, se entrega tal cual, sin una segunda petición al LLM (cuota). No cuentan como hábito ni se
+# mandan a la consolidación (la consolidación no debe re-extraer de sus resultados).
+HERRAMIENTAS_MEMORIA = frozenset({"recordar_dato_usuario"})
 
 _NEGADORES_GUARDADO = frozenset({"no", "sin", "nunca", "ni", "tampoco"})
 _RELLENO_GUARDADO = frozenset({"eh", "ehh", "ehm", "mm", "mmm", "bueno", "pues", "este", "ya", "oye", "okay"})
@@ -878,6 +980,7 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     elif fn == "establecer_temporizador": resultado = establecer_temporizador(args.get("minutos", 1), args.get("motivo", "Temporizador"))
     elif fn == "agendar_evento": resultado = agendar_evento(args.get("titulo", ""), args.get("fecha", "hoy"), args.get("hora", ""))
     elif fn == "consultar_agenda": resultado = consultar_agenda(args.get("fecha_busqueda", "hoy"))
+    elif fn == "recordar_dato_usuario": resultado = recordar_dato_usuario(args.get("tipo", ""), args.get("contenido", ""))
     elif fn == "apagar_chronnos": resultado = apagar_chronnos()
     elif fn == "entrar_en_reposo": resultado = entrar_en_reposo()
     elif fn == "capturar_pantalla":
@@ -953,7 +1056,8 @@ MENSAJE_ACCION_NO_REALIZADA = ("No pude hacerlo: no logré ejecutar esa acción 
 # Herramientas que respaldan cada tipo de afirmación (deben haber terminado SIN fallo en el turno).
 _RESPALDO_CERRAR = frozenset({"cerrar_ventana", "cerrar_ventana_especifica", "cerrar_grupo_ventanas",
                               "resolver_confirmacion_cierre", "cerrar_pestanas_secundarias"})
-_RESPALDO_GUARDAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo"})
+_RESPALDO_GUARDAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo", "recordar_dato_usuario"})
+_RESPALDO_RECORDAR = frozenset({"recordar_dato_usuario"})
 _RESPALDO_BORRAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo", "cerrar_ventana",
                               "cerrar_ventana_especifica", "cerrar_grupo_ventanas"})
 _RESPALDO_ABRIR = frozenset({"abrir_aplicacion", "navegar_a_url", "buscar_y_reproducir_youtube", "buscar_mercadolibre",
@@ -967,6 +1071,9 @@ _AFIRMACIONES_ACCION = [
     (re.compile(r"\b(?:eliminé|he eliminado|borré|he borrado|descarté|he descartado)\b"), _RESPALDO_BORRAR),
     (re.compile(r"\b(?:abrí|he abierto)\b"), _RESPALDO_ABRIR),
     (re.compile(r"\b(?:escribí|he escrito)\b"), _RESPALDO_ESCRIBIR),
+    # Memoria: prometer recordar sin haberlo guardado era la mentira de fondo (no había herramienta para hacerlo).
+    (re.compile(r"\b(?:lo recordaré|lo voy a recordar|anoté|lo he anotado|lo tengo anotado|lo guardaré en mi memoria)\b"),
+     _RESPALDO_RECORDAR),
 ]
 
 # Pregunta de «guardar / descartar / cancelar» (sin tildes). Solo es legítima con un guardado realmente pendiente.
@@ -1053,7 +1160,7 @@ _MARCAS_FALLO_HERRAMIENTA = (
     "no hay ninguna", "no he pulsado", "no he guardado nada", "no pude", "no se pudo", "no fue posible",
     "no encuentro", "no encontré", "no existe", "no se detect", "no reconocid", "no respondió", "no apareció",
     "no descarto cambios", "ya no está abierta", "falló", "fallo ", "tiempo de espera", "timeout", "denegad",
-    "no tengo", "no puedo",
+    "no tengo", "no puedo", "no lo guardé",
 )
 
 def _es_resultado_fallido(resultado: str) -> bool:
@@ -1083,6 +1190,7 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
         # se reinicia en cada iteración para que "presiona enter dos veces" se ejecute las veces pedidas.
         ejecutadas_respuesta = set()
         repeticion_fallida = ""   # resultado de una llamada ya fallida que el modelo quiso repetir
+        resultados_iteracion: list[str] = []   # resultados de ESTA respuesta del modelo (respuesta directa de memoria)
         print(f"\n[Arnés ReAct: Iteración {iteracion}/{MAX_ITERACIONES_REACT}]")
         if DIAGNOSTICO_REACT:
             print(f"[ReAct diag] iteración {iteracion}: {len(respuesta_actual.function_calls)} llamada(s) en esta respuesta")
@@ -1105,6 +1213,8 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
                     ejecutadas_respuesta.add(clave_dup)
                 res_accion, img = _ejecutar_herramienta_individual(fc.name, args)
             pasos_resumen.append(res_accion)
+            if not es_duplicada:
+                resultados_iteracion.append(res_accion)
             if _es_resultado_fallido(res_accion):
                 if not es_duplicada:
                     fallos_turno[clave_dup] = res_accion
@@ -1113,13 +1223,15 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
             # Registrar el resultado de la herramienta en memoria a corto plazo
             agregar_resultado_herramienta(fc.name, res_accion, args=args)
             _registrar_ruta_accion(fc.name, args, res_accion)
-            # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación
-            try:
-                arg_principal = next(iter(args.values()), "") if args else ""
-                registrar_uso_herramienta(fc.name, str(arg_principal)[:40])
-                notificar_actividad(f"[Herramienta: {fc.name}] {res_accion[:200]}")
-            except Exception as e_uso:   # el registro de hábitos nunca debe romper el turno
-                print(f"[ReAct: no se pudo registrar el uso de {fc.name}]: {e_uso}")
+            # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación.
+            # Las de memoria no: no son un hábito y la consolidación no debe re-extraer de sus resultados.
+            if fc.name not in HERRAMIENTAS_MEMORIA:
+                try:
+                    arg_principal = next(iter(args.values()), "") if args else ""
+                    registrar_uso_herramienta(fc.name, str(arg_principal)[:40])
+                    notificar_actividad(f"[Herramienta: {fc.name}] {res_accion[:200]}")
+                except Exception as e_uso:   # el registro de hábitos nunca debe romper el turno
+                    print(f"[ReAct: no se pudo registrar el uso de {fc.name}]: {e_uso}")
             if img:
                 imagen_contexto = img
             if "REQUIERE_CONFIRMACION_GUARDADO" in res_accion or "REQUIERE_NOMBRE_GUARDADO" in res_accion:
@@ -1131,6 +1243,13 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
         # Orden de apagado/reposo: se corta el ciclo ReAct; main.py ejecuta el flujo (voz propia).
         if _orden_sistema_pendiente:
             return ""
+
+        # Solo herramientas de memoria: su resultado ya es la respuesta (ahorra una petición al LLM).
+        if (resultados_iteracion and not repeticion_fallida
+                and all(fc.name in HERRAMIENTAS_MEMORIA for fc in respuesta_actual.function_calls)):
+            texto_directo = " ".join(r.strip() for r in resultados_iteracion if r.strip())
+            agregar_turno_asistente(texto_directo, herramientas=pasos_resumen)
+            return texto_directo
 
         # El modelo insiste en una llamada que ya falló: se corta el ciclo y se responde con ese resultado.
         if repeticion_fallida:
@@ -1173,8 +1292,9 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
 
 
 def procesar_respuesta(comando):
-    global _frase_usuario_actual
+    global _frase_usuario_actual, _bloque_memoria_turno
     _frase_usuario_actual = comando or ""
+    _bloque_memoria_turno = ""   # los recuerdos del turno anterior no deben colarse en este (p. ej. ruta de visión)
     # Registrar el turno del usuario en la memoria viva de corto plazo
     agregar_turno_usuario(comando)
     comando_limpio = comando.lower()
@@ -1250,11 +1370,10 @@ def procesar_respuesta(comando):
     if requiere_vision and len(contenido_a_enviar) > 1:
         configuracion_herramientas = None
     else:
-        # Inyección de memoria cognitiva (RAG) en el system prompt con timeout estricto de 2s
-        bloque_memoria = _obtener_memoria_con_timeout(comando, timeout_s=2.0)
+        # Inyección de memoria cognitiva (RAG) con timeout estricto de 2s. Va por _armar_prompt_sistema_actualizado
+        # (junto al perfil y las reglas), así le llega a TODOS los proveedores y no solo a Gemini.
+        _bloque_memoria_turno = _obtener_memoria_con_timeout(comando, timeout_s=2.0) or ""
         prompt_sistema_completo = _armar_prompt_sistema_actualizado()
-        if bloque_memoria:
-            prompt_sistema_completo = f"{prompt_sistema_completo}\n\n{bloque_memoria}"
         configuracion_herramientas = types.GenerateContentConfig(
             system_instruction=prompt_sistema_completo,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
@@ -1271,7 +1390,7 @@ def procesar_respuesta(comando):
                 leer_archivo_local, crear_o_modificar_archivo, comparar_archivos_locales,
                 obtener_fecha_y_hora_actual, obtener_ubicacion_actual, consultar_clima, establecer_temporizador,
                 agendar_evento, consultar_agenda, capturar_pantalla,
-                apagar_chronnos, entrar_en_reposo
+                apagar_chronnos, entrar_en_reposo, recordar_dato_usuario
             ]
         )
         

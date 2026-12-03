@@ -63,7 +63,8 @@ class Entorno:
                               ("_funcion_llm_registrada", None), ("_reloj", self.reloj),
                               ("_ultimo_timestamp_actividad", self.reloj()), ("_fts5_conn", None),
                               ("_fts5_poblado", False), ("_idle_worker_iniciado", True),
-                              ("_almacen_listo", False), ("_modelo_embeddings", None)):
+                              ("_almacen_listo", False), ("_modelo_embeddings", None),
+                              ("_perfil_cache", None), ("_bloque_usuario_cache", None)):
             self._poner(rag, nombre, valor)
         rag._modelo_calentado.clear()
         self._orig.append((rag._turnos_pendientes, "__contenido__", list(rag._turnos_pendientes)))
@@ -423,32 +424,33 @@ def pruebas_respaldo_rapido(env: Entorno):
     rag.indexar_hecho("El usuario tiene un perro llamado Rocky", "semantica", 4.0)
 
     bloque = rag.bloque_memoria_rapido("¿cómo se llama mi perro Rocky?")
-    prueba("respaldo rápido: incluye el perfil Y el hecho hallado por búsqueda léxica (sin embeddings)",
-           "Usuario: Benjamin" in bloque and "Rocky" in bloque, bloque.replace("\n", " | ")[:70])
-    bloque = rag.bloque_memoria_rapido("zzzz qqqq")
-    prueba("respaldo rápido: sin coincidencias léxicas igual entrega el perfil", "Usuario: Benjamin" in bloque and "Rocky" not in bloque, "")
-    bloque = rag.bloque_memoria_rapido("¿y el de mi?")
-    prueba("respaldo rápido: una consulta de solo palabras cortas no devuelve ruido ni falla", "Usuario: Benjamin" in bloque and "Rocky" not in bloque, "")
+    prueba("respaldo rápido: entrega el hecho hallado por búsqueda léxica (sin embeddings)",
+           "Rocky" in bloque and "[MEMORIA RELEVANTE" in bloque, bloque.replace("\n", " | ")[:70])
+    prueba("respaldo rápido: sin coincidencias léxicas no inventa nada", rag.bloque_memoria_rapido("zzzz qqqq") == "", "")
+    prueba("respaldo rápido: una consulta de solo palabras cortas no devuelve ruido ni falla",
+           rag.bloque_memoria_rapido("¿y el de mi?") == "", "")
 
     c = cerebro()
-    original = c.formatear_memoria_para_prompt
+    original = (c.formatear_memoria_para_prompt, c._bloque_memoria_turno)
     try:
         c.formatear_memoria_para_prompt = lambda q: time.sleep(3)
         t0 = time.monotonic()
         res = c._obtener_memoria_con_timeout("¿cómo se llama mi perro Rocky?", timeout_s=0.3)
         dt = time.monotonic() - t0
+        c._bloque_memoria_turno = res
+        prompt = c._bloque_usuario_y_memoria()
         prueba("RAG lento (supera el plazo): el prompt conserva perfil + hecho FTS en vez de quedar vacío (antes se descartaba TODO)",
-               dt < 1.5 and "Benjamin" in res and "Rocky" in res, f"{dt:.2f} s")
+               dt < 1.5 and "Rocky" in res and "Nombre: Benjamin" in prompt and "Rocky" in prompt, f"{dt:.2f} s")
 
         def lanza(q):
             raise RuntimeError("modelo no disponible")
         c.formatear_memoria_para_prompt = lanza
         res = c._obtener_memoria_con_timeout("¿cómo se llama mi perro Rocky?", timeout_s=2.0)
-        prueba("RAG que falla: también usa el respaldo rápido", "Benjamin" in res and "Rocky" in res, "")
+        prueba("RAG que falla: también usa el respaldo rápido", "Rocky" in res, "")
         c.formatear_memoria_para_prompt = lambda q: "BLOQUE_NORMAL"
         prueba("RAG rápido: se usa su resultado tal cual", c._obtener_memoria_con_timeout("hola", timeout_s=2.0) == "BLOQUE_NORMAL", "")
     finally:
-        c.formatear_memoria_para_prompt = original
+        c.formatear_memoria_para_prompt, c._bloque_memoria_turno = original
 
     import contextlib
     import io
@@ -476,11 +478,192 @@ def pruebas_main_arranque_fuente():
            "inicializar_rag_en_segundo_plano()" in src and "\ninicializar_rag()" not in src, "")
 
 
+# ---------------------------------------------------------------------------------------------- commit 4: perfil y reglas
+class _Frase:
+    """Fija cerebro._frase_usuario_actual (la frase REAL del usuario en el turno) y la restaura al salir."""
+    def __init__(self, frase: str):
+        self.frase = frase
+
+    def __enter__(self):
+        self.c = cerebro()
+        self.antes = self.c._frase_usuario_actual
+        self.c._frase_usuario_actual = self.frase
+        return self.c
+
+    def __exit__(self, *exc):
+        self.c._frase_usuario_actual = self.antes
+
+
+def pruebas_limpieza_frase():
+    c = cerebro()
+    casos = {
+        "Chronnos, cada vez que te pida música, ábrela en YouTube": "cada vez que te pida música, ábrela en YouTube",
+        "Oye Cronos, de ahora en adelante háblame de tú": "de ahora en adelante háblame de tú",
+        "por favor chronnos recuerda que no me gusta el ruido": "recuerda que no me gusta el ruido",
+        "Cada vez que diga cronos responde rápido": "Cada vez que diga cronos responde rápido",
+    }
+    malos = {f: c._limpiar_frase_usuario(f) for f, esperado in casos.items() if c._limpiar_frase_usuario(f) != esperado}
+    prueba("la frase literal se limpia de la palabra de activación y del relleno inicial (solo al principio)", not malos, str(malos)[:70])
+
+
+@con_entorno
+def pruebas_recordar_literal(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    with _Frase("Chronnos, cada vez que te pida música, ábrela en YouTube") as c:
+        r = c.recordar_dato_usuario("regla", "Cuando el usuario pida música, abrir YouTube")
+    reglas = rag.cargar_perfil()["reglas_permanentes"]
+    prueba("regla: se guarda la FRASE LITERAL del usuario (sin «Chronnos»), no la paráfrasis del modelo",
+           len(reglas) == 1 and reglas[0]["texto"] == "cada vez que te pida música, ábrela en YouTube" and r.startswith("Listo"), r)
+    with _Frase("me gusta que me respondas corto y sin rodeos") as c:
+        r = c.recordar_dato_usuario("preferencia", "Prefiere respuestas breves")
+    prefs = rag.cargar_perfil()["preferencias"]["personales"]
+    prueba("preferencia: también se guarda la frase literal", len(prefs) == 1 and prefs[0]["texto"] == "me gusta que me respondas corto y sin rodeos", r)
+    with _Frase("sí, guárdala") as c:
+        r = c.recordar_dato_usuario("regla", "cada vez que te pida música, ábrela en YouTube")
+    prueba("regla: si la frase del turno no la contiene («sí, guárdala») NO se guarda la del modelo",
+           r.startswith("No lo guardé") and len(rag.cargar_perfil()["reglas_permanentes"]) == 1, r)
+    with _Frase("Chronnos, cada vez que te pida música, ábrela en YouTube") as c:
+        r = c.recordar_dato_usuario("regla", "x")
+    prueba("regla repetida: no se duplica", r.startswith("Ya tenía") and len(rag.cargar_perfil()["reglas_permanentes"]) == 1, r)
+    with _Frase("cada vez que " + "te pida algo muy largo " * 12) as c:
+        r = c.recordar_dato_usuario("regla", "x")
+    prueba(f"regla de más de {rag.MAX_CARACTERES_FRASE} caracteres: no se guarda y se pide más corta",
+           r.startswith("No lo guardé") and "corta" in r, r[:60])
+    for i in range(2, rag.MAX_REGLAS + 1):
+        rag.recordar_dato("regla", f"regla de prueba número {i} con texto distinto")
+    r = rag.recordar_dato("regla", "una regla más allá del máximo permitido")
+    prueba(f"tope de {rag.MAX_REGLAS} reglas: la siguiente no se guarda y se pide olvidar una",
+           not r["ok"] and "máximo" in r["mensaje"] and len(rag.cargar_perfil()["reglas_permanentes"]) == rag.MAX_REGLAS, r["mensaje"][:60])
+
+
+@con_entorno
+def pruebas_recordar_validado(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    with _Frase("Chronnos, me llamo Benjamín") as c:
+        r = c.recordar_dato_usuario("nombre", "Benjamín")
+    p = rag.cargar_perfil()
+    prueba("nombre presente en la frase: se guarda y queda marcado como fijado por el usuario",
+           p["identidad"]["nombre"] == "Benjamín" and p["_origen"].get("identidad.nombre") == "usuario", r)
+    with _Frase("me llamo Benjamín") as c:
+        r = c.recordar_dato_usuario("nombre", "Pedro")
+    prueba("nombre que NO está en la frase (inventado por el modelo): se rechaza y no se cambia",
+           r.startswith("No lo guardé") and rag.cargar_perfil()["identidad"]["nombre"] == "Benjamín", r)
+    with _Frase("mi perro se llama Rocky") as c:
+        r = c.recordar_dato_usuario("dato", "El usuario tiene un perro llamado Rocky")
+    prueba("dato parafraseado en tercera persona pero respaldado por la frase: se guarda como hecho",
+           r.startswith("Listo") and any("Rocky" in x["contenido"] for x in rag.buscar_fts("Rocky")), r)
+    with _Frase("qué hora es") as c:
+        r = c.recordar_dato_usuario("dato", "El usuario es ingeniero civil")
+    prueba("dato sin respaldo en la frase: se rechaza", r.startswith("No lo guardé") and not rag.buscar_fts("ingeniero"), r)
+    with _Frase("me llamo Ana") as c:
+        r = c.recordar_dato_usuario("nombre", "Ana")
+    prueba("nombre corto (3 letras) presente en la frase: se acepta", rag.cargar_perfil()["identidad"]["nombre"] == "Ana", r)
+
+
+@con_entorno
+def pruebas_prompt_todos_los_proveedores(env: Entorno):
+    c = cerebro()
+    prueba("perfil vacío: el prompt dice que aún no sabe el nombre (y que el usuario NO es Chronnos)",
+           "aún no lo sabes" in c._bloque_usuario_y_memoria() and "el usuario es otra persona" in c._bloque_usuario_y_memoria(), "")
+    rag.recordar_dato("nombre", "Benjamín")
+    rag.recordar_dato("regla", "cada vez que te pida música, ábrela en YouTube")
+    rag.recordar_dato("preferencia", "me gusta que me respondas corto")
+    bloque = c._bloque_usuario_y_memoria()
+    prueba("el bloque del prompt trae nombre, preferencias y reglas permanentes (caché invalidada al guardar)",
+           "Nombre: Benjamín" in bloque and "[REGLAS PERMANENTES DEL USUARIO]" in bloque and "ábrela en YouTube" in bloque
+           and "Preferencias: me gusta que me respondas corto" in bloque, bloque.replace("\n", " | ")[:70])
+    mensajes = c._armar_mensajes_openai("hola")
+    prueba("proveedores con formato OpenAI (SambaNova, OpenRouter, GitHub, Cloudflare): el mensaje de sistema trae las reglas",
+           mensajes[0]["role"] == "system" and "ábrela en YouTube" in mensajes[0]["content"] and "Nombre: Benjamín" in mensajes[0]["content"], "")
+    capturado = {}
+    from types import SimpleNamespace
+    falso = SimpleNamespace(models=SimpleNamespace(generate_content=lambda **kw: capturado.update(kw) or "ok"))
+    original = c.client_gemini
+    c.client_gemini = falso
+    try:
+        c.llamar_api_gemini(["hola"], None, "gemini-3.5-flash-lite")
+    finally:
+        c.client_gemini = original
+    instruccion = getattr(capturado.get("config"), "system_instruction", "") or ""
+    prueba("Gemini sin configuración previa (p. ej. visión): su system_instruction también trae las reglas",
+           "ábrela en YouTube" in instruccion and "Nombre: Benjamín" in instruccion, "")
+    src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
+    prueba("Cohere y Hugging Face arman su sistema con _armar_prompt_sistema_actualizado (que incluye perfil y reglas)",
+           src.count('{"role": "system", "content": _armar_prompt_sistema_actualizado()}') >= 3, "")
+    largo = len(rag.bloque_perfil_y_reglas())
+    for i in range(rag.MAX_REGLAS - 1):
+        rag.recordar_dato("regla", f"regla de relleno {i} " + "x" * 170)
+    for i in range(rag.MAX_PREFERENCIAS):
+        rag.recordar_dato("preferencia", f"preferencia {i} " + "y" * 150)
+    largo = len(rag.bloque_perfil_y_reglas())
+    prueba(f"con todo lleno el bloque respeta el tope de {rag.TOPE_BLOQUE_USUARIO} caracteres y conserva TODAS las reglas",
+           largo <= rag.TOPE_BLOQUE_USUARIO and rag.bloque_perfil_y_reglas().count("regla de relleno") == rag.MAX_REGLAS - 1, f"{largo} caracteres")
+
+
+@con_entorno
+def pruebas_perfil_robusto(env: Entorno):
+    antiguo = {"identidad": {"nombre": "Benjamín", "trato": "", "tono_preferido": "natural"},
+               "preferencias": {"navegador": "Opera GX"}, "proyectos_activos": ["Chronnos"], "rutinas_detectadas": {}}
+    seg.guardar_json_cifrado(rag.PERFIL_PATH, antiguo)
+    p = rag.cargar_perfil()
+    prueba("perfil antiguo (sin reglas ni preferencias personales): recibe las claves nuevas sin perder datos",
+           p["identidad"]["nombre"] == "Benjamín" and p["reglas_permanentes"] == [] and p["preferencias"]["personales"] == []
+           and p["proyectos_activos"] == ["Chronnos"], "")
+    Path(rag.PERFIL_PATH).write_text(seg.PREFIX + "basura-no-descifrable", encoding="utf-8")
+    rag._perfil_cache = None
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        rag.actualizar_perfil("identidad.trato", "Benja")
+    apartados = list(Path(env.dir).glob("perfil_usuario.corrupto_*.json"))
+    prueba("perfil ilegible: se APARTA el archivo original (no se sobrescribe a ciegas, que borraba nombre y reglas)",
+           len(apartados) == 1 and apartados[0].read_text(encoding="utf-8").endswith("basura-no-descifrable")
+           and rag.cargar_perfil()["identidad"]["trato"] == "Benja", str([a.name for a in apartados]))
+
+
+def pruebas_react_memoria():
+    c = cerebro()
+    llamadas_llm, habitos = [], []
+    orig = (c.generar_con_respaldo, c.registrar_uso_herramienta, c.recordar_dato)
+    c.generar_con_respaldo = lambda cont, conf: (llamadas_llm.append(cont), c.RespuestaFalsa("Hecho."))[1]
+    c.registrar_uso_herramienta = lambda *a: habitos.append(a)
+    c.recordar_dato = lambda tipo, texto: {"ok": True, "mensaje": f"Listo, guardé la regla: {texto}."}
+    try:
+        with _Frase("Chronnos, cada vez que te pida música, ábrela en YouTube"):
+            resp = c.RespuestaFalsa("")
+            resp.function_calls = [c.LectorFunctionCall("recordar_dato_usuario", {"tipo": "regla", "contenido": "x"})]
+            texto = c._ejecutar_react("cada vez que te pida música, ábrela en YouTube", resp, None)
+        prueba("ReAct: si solo se llamaron herramientas de memoria, su resultado se entrega SIN otra petición al LLM",
+               texto == "Listo, guardé la regla: cada vez que te pida música, ábrela en YouTube." and not llamadas_llm, texto)
+        prueba("ReAct: las herramientas de memoria no se registran como hábito", not habitos, str(habitos))
+        with _Frase("recuerda que me llamo Benjamín y dime la hora"):
+            resp = c.RespuestaFalsa("")
+            resp.function_calls = [c.LectorFunctionCall("recordar_dato_usuario", {"tipo": "regla", "contenido": "x"}),
+                                   c.LectorFunctionCall("obtener_fecha_y_hora_actual", {})]
+            c._ejecutar_react("recuerda que me llamo Benjamín y dime la hora", resp, None)
+        prueba("ReAct: con otra herramienta además de la de memoria sigue el flujo normal (una petición más)", len(llamadas_llm) == 1, "")
+    finally:
+        c.generar_con_respaldo, c.registrar_uso_herramienta, c.recordar_dato = orig
+    prueba("afirmar «lo recordaré» sin haber llamado a recordar_dato_usuario se detecta como imitación",
+           c._detectar_imitacion("recuerda esto", "Claro, lo recordaré.", (), False) is not None, "")
+    prueba("…y con la herramienta ejecutada en el turno, la afirmación es legítima",
+           c._detectar_imitacion("recuerda esto", "Claro, lo recordaré.", {"recordar_dato_usuario"}, False) is None, "")
+    nombres = {h["function"]["name"] for h in c._convertir_herramientas_a_json()}
+    src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
+    prueba("recordar_dato_usuario registrada en los 3 puntos (esquema OpenAI, lista de Gemini, despacho)",
+           "recordar_dato_usuario" in nombres and "entrar_en_reposo, recordar_dato_usuario" in src
+           and 'elif fn == "recordar_dato_usuario"' in src, "")
+
+
 def main():
     for f in (pruebas_cierre_unico, pruebas_cierre_fallos, pruebas_pendientes_persistencia, pruebas_idle_reloj_simulado,
               pruebas_turno_durante_consolidacion, pruebas_cierre_integrado, pruebas_streaming_registro, pruebas_main_fuente,
               pruebas_seguridad_idempotente, pruebas_almacen_una_vez, pruebas_precalentamiento, pruebas_respaldo_rapido,
-              pruebas_perfil_por_defecto, pruebas_main_arranque_fuente):
+              pruebas_perfil_por_defecto, pruebas_main_arranque_fuente,
+              pruebas_limpieza_frase, pruebas_recordar_literal, pruebas_recordar_validado, pruebas_prompt_todos_los_proveedores,
+              pruebas_perfil_robusto, pruebas_react_memoria):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia

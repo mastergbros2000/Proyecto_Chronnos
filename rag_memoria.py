@@ -3,7 +3,9 @@ import os
 import json
 import sqlite3
 import threading
+import re as _re
 import time
+import unicodedata
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 import numpy as np
@@ -87,11 +89,21 @@ PERFIL_DEFAULT: Dict[str, Any] = {
     "preferencias": {
         "navegador": "Opera GX",
         "carpetas_frecuentes": [],
-        "temas_interes": []
+        "temas_interes": [],
+        "personales": []          # [{id, texto, creado_en}] frases literales del usuario (recordar_dato_usuario)
     },
     "proyectos_activos": [],
-    "rutinas_detectadas": {}
+    "rutinas_detectadas": {},
+    "reglas_permanentes": [],     # [{id, texto, creada_en}] frases literales; SIEMPRE van en el prompt
+    "olvidos": [],                # [{texto, creado_en}] textos completos olvidados (filtran el historial; commit de olvidos)
+    "_origen": {}                 # {"identidad.nombre": "usuario"}: lo fijado por el usuario no lo pisa la consolidación
 }
+
+MAX_REGLAS = 10
+MAX_PREFERENCIAS = 20
+MAX_CARACTERES_FRASE = 200
+MAX_CARACTERES_NOMBRE = 60
+TOPE_BLOQUE_USUARIO = 2300   # caracteres máximos del bloque [USUARIO]+[REGLAS] del prompt
 
 
 def _perfil_por_defecto() -> Dict[str, Any]:
@@ -158,18 +170,84 @@ def _crear_tablas_si_no_existen() -> None:
             conn.close()
 
 
-def cargar_perfil() -> Dict[str, Any]:
-    """Carga el perfil estructurado del usuario de forma thread-safe y cifrada."""
+_perfil_cache: Optional[tuple] = None   # (ruta, perfil): evita releer y descifrar el archivo en cada consulta
+_bloque_usuario_cache: Optional[tuple] = None   # (ruta, texto) de bloque_perfil_y_reglas; se invalida al guardar el perfil
+
+
+def _completar_con_defecto(perfil: Dict[str, Any], defecto: Dict[str, Any]) -> Dict[str, Any]:
+    """Añade al perfil (in situ) las claves del perfil por defecto que le falten, a cualquier profundidad. Los perfiles
+    guardados antes de existir reglas/preferencias/olvidos reciben las claves nuevas sin perder nada."""
+    for clave, valor in defecto.items():
+        if clave not in perfil:
+            perfil[clave] = copy.deepcopy(valor)
+        elif isinstance(valor, dict) and isinstance(perfil[clave], dict):
+            _completar_con_defecto(perfil[clave], valor)
+    return perfil
+
+
+def _leer_perfil_de_disco() -> Dict[str, Any]:
+    """Perfil del disco con los valores por defecto completados. Si el archivo no se puede leer NO se sobrescribe a
+    ciegas (eso borraba nombre y reglas): se aparta como perfil_usuario.corrupto_<fecha>.json y se parte del defecto."""
+    if not os.path.exists(PERFIL_PATH):
+        perfil = _perfil_por_defecto()
+        guardar_json_cifrado(PERFIL_PATH, perfil)
+        return perfil
+    try:
+        perfil = cargar_json_cifrado(PERFIL_PATH, defecto=_perfil_por_defecto())
+        if not isinstance(perfil, dict):
+            raise ValueError("el perfil no es un objeto JSON")
+    except Exception as e:   # Fernet (InvalidToken), DPAPI, JSON, E/S: se conserva el original aparte
+        destino = PERFIL_PATH.replace(".json", f".corrupto_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+        print(f"[RAG_MEMORIA] No se pudo leer {os.path.basename(PERFIL_PATH)} ({type(e).__name__}: {e}).")
+        try:
+            os.replace(PERFIL_PATH, destino)
+            print(f"[RAG_MEMORIA] El archivo original se conservó como {os.path.basename(destino)}; se parte del perfil por defecto.")
+        except OSError as e2:
+            print(f"[RAG_MEMORIA] Tampoco se pudo apartar el archivo ({e2}).")
+        return _perfil_por_defecto()
+    return _completar_con_defecto(perfil, PERFIL_DEFAULT)
+
+
+def _perfil_actual() -> Dict[str, Any]:
+    """Perfil en RAM (cargado una vez; _guardar_perfil lo mantiene al día). Llamar con _perfil_lock tomado y NO mutar
+    el resultado salvo dentro de _modificar_perfil."""
+    global _perfil_cache
+    if _perfil_cache is not None and _perfil_cache[0] == PERFIL_PATH:
+        return _perfil_cache[1]
+    perfil = _leer_perfil_de_disco()
+    _perfil_cache = (PERFIL_PATH, perfil)
+    return perfil
+
+
+def _guardar_perfil(perfil: Dict[str, Any]) -> bool:
+    """Guarda cifrado y actualiza las cachés. Con _perfil_lock tomado."""
+    global _perfil_cache, _bloque_usuario_cache
+    guardar_json_cifrado(PERFIL_PATH, perfil)
+    _perfil_cache = (PERFIL_PATH, perfil)
+    _bloque_usuario_cache = None
+    return True
+
+
+def _modificar_perfil(funcion: Callable[[Dict[str, Any]], Any]) -> Any:
+    """Aplica funcion(perfil) y guarda el resultado de forma atómica respecto a otros hilos. Si funcion lanza o el
+    guardado falla, el perfil en RAM y en disco quedan como estaban."""
     _asegurar_entorno_perfil()
     inicializar_seguridad()
     with _perfil_lock:
-        if not os.path.exists(PERFIL_PATH):
-            guardar_json_cifrado(PERFIL_PATH, _perfil_por_defecto())
-            return _perfil_por_defecto()
-        
+        trabajo = copy.deepcopy(_perfil_actual())
+        resultado = funcion(trabajo)
+        _guardar_perfil(trabajo)
+        return resultado
+
+
+def cargar_perfil() -> Dict[str, Any]:
+    """Carga el perfil estructurado del usuario de forma thread-safe y cifrada (copia: el llamador puede mutarla)."""
+    _asegurar_entorno_perfil()
+    inicializar_seguridad()
+    with _perfil_lock:
         try:
-            return cargar_json_cifrado(PERFIL_PATH, defecto=_perfil_por_defecto())
-        except Exception as e:
+            return copy.deepcopy(_perfil_actual())
+        except Exception as e:   # error de E/S al crear/leer el perfil: se informa y se devuelve el defecto
             print(f"[RAG_MEMORIA] Error al leer {PERFIL_PATH}: {e}. Retornando perfil por defecto.")
             return _perfil_por_defecto()
 
@@ -179,33 +257,21 @@ def actualizar_perfil(clave: str, valor: Any) -> bool:
     Actualiza una clave de primer nivel o anidada en el perfil de forma thread-safe y cifrada.
     Soporta notación por puntos: ej. 'identidad.nombre' o 'preferencias.navegador'.
     """
-    _asegurar_entorno_perfil()
-    inicializar_seguridad()
-    with _perfil_lock:
-        perfil = {}
-        if os.path.exists(PERFIL_PATH):
-            try:
-                perfil = cargar_json_cifrado(PERFIL_PATH, defecto=_perfil_por_defecto())
-            except Exception:
-                perfil = _perfil_por_defecto()
-        else:
-            perfil = _perfil_por_defecto()
-
+    def _aplicar(perfil: Dict[str, Any]) -> None:
         partes = clave.split(".")
         actual = perfil
         for parte in partes[:-1]:
             if parte not in actual or not isinstance(actual[parte], dict):
                 actual[parte] = {}
             actual = actual[parte]
-        
         actual[partes[-1]] = valor
 
-        try:
-            guardar_json_cifrado(PERFIL_PATH, perfil)
-            return True
-        except Exception as e:
-            print(f"[RAG_MEMORIA] Error al guardar perfil: {e}")
-            return False
+    try:
+        _modificar_perfil(_aplicar)
+        return True
+    except (OSError, RuntimeError, ValueError, TypeError) as e:
+        print(f"[RAG_MEMORIA] Error al guardar perfil: {e}")
+        return False
 
 
 def migrar_hechos_planos_a_cifrado() -> int:
@@ -520,8 +586,6 @@ def buscar_fts(consulta: str, limite: int = 8) -> List[Dict[str, Any]]:
     return resultados
 
 
-import re as _re
-
 def recuperar_contexto_hibrido(consulta_usuario: str, top_k: int = 3) -> List[Dict[str, Any]]:
     """
     Motor híbrido semántico + léxico con fusión RRF y re-ranking contextual.
@@ -692,24 +756,121 @@ def recuperar_contexto_relevante(consulta_usuario: str, top_k: int = 3, umbral: 
     return recuperar_contexto_hibrido(consulta_usuario, top_k=top_k)
 
 
-def _bloque_perfil(perfil: Dict[str, Any]) -> str:
-    """Líneas del perfil que no dependen de embeddings (nombre, trato, navegador, proyectos). '' si no hay nada."""
-    identidad = perfil.get("identidad", {})
-    preferencias = perfil.get("preferencias", {})
-    proyectos = perfil.get("proyectos_activos", [])
-
-    detalles_perfil = []
-    if identidad.get("nombre"):
-        detalles_perfil.append(f"Usuario: {identidad['nombre']}")
+def _formatear_bloque_usuario(perfil: Dict[str, Any]) -> str:
+    """Bloque [USUARIO] + [REGLAS PERMANENTES]: SIEMPRE va en el prompt de todos los proveedores y no depende del RAG ni
+    de embeddings. Las reglas nunca se recortan (máx. 10 de 200 caracteres); las preferencias entran de la más
+    reciente a la más antigua mientras quepan en TOPE_BLOQUE_USUARIO."""
+    identidad = perfil.get("identidad", {}) or {}
+    preferencias = perfil.get("preferencias", {}) or {}
+    nombre = str(identidad.get("nombre") or "").strip()
+    lineas = ["[USUARIO] Tú eres Chronnos; el usuario es otra persona."]
+    if nombre:
+        lineas.append(f"- Nombre: {nombre}")
+    else:
+        lineas.append("- Nombre: aún no lo sabes; no lo inventes. Si te lo dice, guárdalo con recordar_dato_usuario.")
     if identidad.get("trato"):
-        detalles_perfil.append(f"Trato: {identidad['trato']}")
+        lineas.append(f"- Trato: {identidad['trato']}")
     if preferencias.get("navegador"):
-        detalles_perfil.append(f"Navegador preferido: {preferencias['navegador']}")
+        lineas.append(f"- Navegador preferido: {preferencias['navegador']}")
+    proyectos = perfil.get("proyectos_activos") or []
     if proyectos:
-        detalles_perfil.append(f"Proyectos activos: {', '.join(proyectos)}")
-    if not detalles_perfil:
-        return ""
-    return "[PERFIL DE USUARIO]:\n" + "\n".join(f"- {d}" for d in detalles_perfil)
+        lineas.append(f"- Proyectos activos: {', '.join(str(p) for p in proyectos)}")
+
+    reglas = [str(r.get("texto", "")).strip() for r in (perfil.get("reglas_permanentes") or []) if isinstance(r, dict)]
+    reglas = [r for r in reglas if r]
+    bloque_reglas = ""
+    if reglas:
+        bloque_reglas = ("[REGLAS PERMANENTES DEL USUARIO] (cúmplelas siempre, salvo que contradigan las reglas 1-10)\n"
+                         + "\n".join(f"- {r}" for r in reglas))
+
+    base = "\n".join(lineas)
+    margen = TOPE_BLOQUE_USUARIO - len(base) - len(bloque_reglas) - 20   # 20: separadores y el prefijo de preferencias
+    prefs = [str(p.get("texto", "")).strip() for p in (preferencias.get("personales") or []) if isinstance(p, dict)]
+    elegidas: List[str] = []
+    for p in reversed([p for p in prefs if p]):
+        if len(p) + 2 > margen:
+            break
+        elegidas.insert(0, p)
+        margen -= len(p) + 2
+    if elegidas:
+        base += "\n- Preferencias: " + "; ".join(elegidas)
+    return base + ("\n\n" + bloque_reglas if bloque_reglas else "")
+
+
+def bloque_perfil_y_reglas() -> str:
+    """Texto del perfil y las reglas permanentes para el prompt (cacheado en RAM; se invalida al guardar el perfil)."""
+    global _bloque_usuario_cache
+    _asegurar_entorno_perfil()
+    inicializar_seguridad()
+    with _perfil_lock:
+        if _bloque_usuario_cache is not None and _bloque_usuario_cache[0] == PERFIL_PATH:
+            return _bloque_usuario_cache[1]
+        texto = _formatear_bloque_usuario(_perfil_actual())
+        _bloque_usuario_cache = (PERFIL_PATH, texto)
+        return texto
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Datos que el usuario pide recordar (herramienta recordar_dato_usuario): se guardan AL INSTANTE, sin esperar a la
+# consolidación. Identidad/preferencias/reglas -> perfil cifrado; hechos -> hechos_cognitivos.
+# ----------------------------------------------------------------------------------------------------------------
+def _normalizar_texto(texto: str) -> str:
+    """Minúsculas, sin tildes ni signos, espacios colapsados: para comparar frases."""
+    sin_tildes = "".join(c for c in unicodedata.normalize("NFD", (texto or "").lower()) if unicodedata.category(c) != "Mn")
+    return " ".join(_re.findall(r"[a-z0-9ñ]+", sin_tildes))
+
+
+def _agregar_frase(lista: List[Dict[str, Any]], texto: str, campo_fecha: str) -> Dict[str, Any]:
+    nuevo_id = max([int(x.get("id", 0)) for x in lista if isinstance(x, dict)] or [0]) + 1
+    item = {"id": nuevo_id, "texto": texto, campo_fecha: datetime.now().isoformat()}
+    lista.append(item)
+    return item
+
+
+def recordar_dato(tipo: str, texto: str) -> Dict[str, Any]:
+    """Guarda un dato del usuario. `tipo`: nombre | trato | preferencia | regla | dato. El TEXTO ya viene decidido por
+    quien llama (cerebro): la frase literal del usuario para regla/preferencia; contenido validado para nombre/trato/
+    dato. Aquí solo se valida tamaño y duplicados y se guarda. Devuelve {'ok': bool, 'mensaje': str}."""
+    tipo = (tipo or "").strip().lower()
+    texto = " ".join((texto or "").split())
+    if not texto:
+        return {"ok": False, "mensaje": "No lo guardé: no recibí qué debía recordar."}
+    if tipo in ("nombre", "trato"):
+        if len(texto) > MAX_CARACTERES_NOMBRE:
+            return {"ok": False, "mensaje": f"No lo guardé: el {tipo} es demasiado largo."}
+
+        def _poner(perfil: Dict[str, Any]) -> None:
+            perfil["identidad"][tipo] = texto
+            perfil["_origen"][f"identidad.{tipo}"] = "usuario"
+        _modificar_perfil(_poner)
+        return {"ok": True, "mensaje": (f"Listo, a partir de ahora sé que te llamas {texto}." if tipo == "nombre"
+                                        else f"Listo, te trataré de {texto}.")}
+    if tipo in ("regla", "preferencia"):
+        if len(texto) > MAX_CARACTERES_FRASE:
+            return {"ok": False, "mensaje": f"No lo guardé: la frase es muy larga (máximo {MAX_CARACTERES_FRASE} caracteres). Dímela más corta."}
+        es_regla = tipo == "regla"
+
+        def _agregar(perfil: Dict[str, Any]) -> str:
+            lista = perfil["reglas_permanentes"] if es_regla else perfil["preferencias"]["personales"]
+            if any(_normalizar_texto(x.get("texto", "")) == _normalizar_texto(texto) for x in lista if isinstance(x, dict)):
+                return "duplicada"
+            if len(lista) >= (MAX_REGLAS if es_regla else MAX_PREFERENCIAS):
+                return "tope"
+            _agregar_frase(lista, texto, "creada_en" if es_regla else "creado_en")
+            return "ok"
+        estado = _modificar_perfil(_agregar)
+        if estado == "duplicada":
+            return {"ok": True, "mensaje": f"Ya tenía guardada {'esa regla' if es_regla else 'esa preferencia'}."}
+        if estado == "tope":
+            return {"ok": False, "mensaje": (f"No lo guardé: ya tienes {MAX_REGLAS} reglas permanentes, que es el máximo. Pídeme olvidar alguna antes de añadir otra."
+                                             if es_regla else f"No lo guardé: ya tienes {MAX_PREFERENCIAS} preferencias guardadas. Pídeme olvidar alguna antes.")}
+        return {"ok": True, "mensaje": f"Listo, guardé {'la regla' if es_regla else 'tu preferencia'}: {texto}."}
+    if tipo == "dato":
+        if len(texto) > 400:
+            return {"ok": False, "mensaje": "No lo guardé: el dato es demasiado largo."}
+        indexar_hecho(texto, categoria="semantica", importancia=4.5)
+        return {"ok": True, "mensaje": f"Listo, lo recordaré: {texto}."}
+    return {"ok": False, "mensaje": "No lo guardé: el tipo debe ser nombre, trato, preferencia, regla o dato."}
 
 
 def _bloque_recuerdos(recuerdos: List[Dict[str, Any]]) -> str:
@@ -734,29 +895,22 @@ def _unir_bloques(partes: List[str]) -> str:
 
 def formatear_memoria_para_prompt(consulta_usuario: str) -> str:
     """
-    Devuelve un bloque de texto compacto con datos relevantes de perfil_usuario.json
-    + los top_k recuerdos recuperados etiquetados ([Hecho] / [Historial]),
-    con presupuesto estricto de 900 caracteres máximo.
+    Devuelve los top_k recuerdos recuperados (RAG híbrido) etiquetados ([Hecho] / [Historial]), con presupuesto
+    estricto de 900 caracteres. El perfil y las reglas ya NO van aquí: bloque_perfil_y_reglas() los entrega siempre,
+    sin depender de embeddings (antes un timeout del RAG los descartaba junto con los recuerdos).
     """
-    perfil = cargar_perfil()
     recuerdos = recuperar_contexto_relevante(consulta_usuario, top_k=3)
-    return _unir_bloques([_bloque_perfil(perfil), _bloque_recuerdos(recuerdos)])
+    return _unir_bloques([_bloque_recuerdos(recuerdos)])
 
 
 def bloque_memoria_rapido(consulta_usuario: str, limite: int = 3) -> str:
-    """Respaldo cuando la búsqueda semántica no responde a tiempo (embeddings en CPU, modelo cargándose): el perfil
-    + los resultados de la búsqueda LÉXICA FTS5 (milisegundos, sin modelo). Mismo formato y tope que
-    formatear_memoria_para_prompt. Antes, un timeout descartaba TODA la memoria, perfil incluido."""
-    try:
-        perfil = cargar_perfil()
-    except Exception as e:   # perfil ilegible: sigue la parte léxica
-        print(f"[RAG_MEMORIA] bloque rápido: no se pudo leer el perfil: {e}")
-        perfil = {}
+    """Respaldo cuando la búsqueda semántica no responde a tiempo (embeddings en CPU, modelo cargándose): solo la
+    búsqueda LÉXICA FTS5 (milisegundos, sin modelo). Mismo formato y tope que formatear_memoria_para_prompt."""
     _inicializar_almacen()
     # Solo palabras de 4+ letras: con 'el', 'de', 'mi'... la consulta OR del FTS devolvería casi todo.
     consulta = " ".join(t for t in _re.findall(r"\w+", consulta_usuario or "") if len(t) >= 4)
     recuerdos = [{"fuente": r["fuente"], "contenido": r["contenido"]} for r in buscar_fts(consulta, limite=limite)]
-    return _unir_bloques([_bloque_perfil(perfil), _bloque_recuerdos(recuerdos)])
+    return _unir_bloques([_bloque_recuerdos(recuerdos)])
 
 
 # =========================================================================
@@ -995,17 +1149,15 @@ def registrar_uso_herramienta(nombre_herramienta: str, argumento: str = "") -> N
     arg_limpio = str(argumento).strip()[:40] if argumento else ""
     clave_rutina = f"{dia}_{bloque}:{nombre_herramienta}:{arg_limpio}"
 
-    _asegurar_entorno_perfil()
-    with _perfil_lock:
-        perfil = cargar_perfil()
+    def _aplicar(perfil: Dict[str, Any]) -> None:
         rutinas = perfil.get("rutinas_detectadas", {})
         rutinas[clave_rutina] = rutinas.get(clave_rutina, 0) + 1
         perfil["rutinas_detectadas"] = rutinas
 
-        try:
-            guardar_json_cifrado(PERFIL_PATH, perfil)
-        except Exception as e:
-            print(f"[RAG_MEMORIA] Error al registrar rutina: {e}")
+    try:
+        _modificar_perfil(_aplicar)
+    except (OSError, RuntimeError, ValueError, TypeError) as e:
+        print(f"[RAG_MEMORIA] Error al registrar rutina: {e}")
 
 
 def evaluar_sugerencia_proactiva() -> Optional[str]:
