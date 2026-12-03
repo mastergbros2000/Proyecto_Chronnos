@@ -29,7 +29,7 @@ from persistencia_sqlite import (
 )
 # Fase 4 (Parte 3): Módulo RAG de Memoria Cognitiva
 from rag_memoria import (
-    inicializar_rag,
+    inicializar_rag_en_segundo_plano,
     evaluar_sugerencia_proactiva,
     consolidar_sesion_cognitiva,
     iniciar_idle_worker,
@@ -59,8 +59,10 @@ inicializar_db()
 generar_respaldo_rotativo()
 id_sesion_activa = crear_sesion()
 
-# Fase 4 (Parte 3): Inicialización del RAG cognitivo + Idle Worker
-inicializar_rag()
+# Fase 4 (Parte 3): Inicialización del RAG cognitivo + Idle Worker.
+# Tablas y FTS en el acto; el modelo de embeddings (lo lento) se carga y precalienta en segundo plano, sin bloquear
+# «Sistemas en línea». Mientras no esté listo, las consultas usan el respaldo léxico (cerebro._obtener_memoria_con_timeout).
+inicializar_rag_en_segundo_plano()
 
 def _funcion_llm_consolidacion(prompt: str) -> str:
     """Adaptador síncrono para consolidación cognitiva con la API principal."""

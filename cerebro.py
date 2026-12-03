@@ -240,6 +240,7 @@ historial_conversacion = memoria_activa
 # Fase 4 (Parte 3): Módulo RAG de Memoria Cognitiva
 from rag_memoria import (
     formatear_memoria_para_prompt,
+    bloque_memoria_rapido,
     registrar_uso_herramienta,
     notificar_actividad,
     inicializar_rag
@@ -460,8 +461,9 @@ cache_estado_temporal = {}
 CACHE_TTL_SEGUNDOS = 12.0
 
 def _obtener_memoria_con_timeout(comando: str, timeout_s: float = 2.0) -> str:
-    """Consulta formatear_memoria_para_prompt en un hilo daemon con timeout estricto de 2s."""
-    resultado = [""]
+    """Consulta formatear_memoria_para_prompt en un hilo daemon con timeout estricto de 2s. Si vence (o falla), NO se
+    descarta toda la memoria: se usa el respaldo rápido (perfil + búsqueda léxica FTS5, sin embeddings)."""
+    resultado = [None]
     def _worker():
         try:
             resultado[0] = formatear_memoria_para_prompt(comando)
@@ -470,9 +472,14 @@ def _obtener_memoria_con_timeout(comando: str, timeout_s: float = 2.0) -> str:
     hilo = threading.Thread(target=_worker, daemon=True)
     hilo.start()
     hilo.join(timeout=timeout_s)
-    if hilo.is_alive():
-        print(f"[RAG: Consulta de memoria excedió {timeout_s}s; continuando sin bloqueo.]")
-        return ""
+    if hilo.is_alive() or resultado[0] is None:
+        motivo = f"excedió {timeout_s}s" if hilo.is_alive() else "falló"
+        print(f"[RAG: Consulta de memoria {motivo}; se usa el respaldo rápido (perfil + búsqueda léxica).]")
+        try:
+            return bloque_memoria_rapido(comando)
+        except Exception as e:   # el respaldo tampoco puede bloquear ni romper el turno
+            print(f"[RAG: el respaldo rápido también falló: {e}]")
+            return ""
     return resultado[0]
 
 

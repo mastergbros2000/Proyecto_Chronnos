@@ -116,9 +116,15 @@ def inicializar_seguridad() -> None:
     - Si no existe la clave maestra, la crea, la protege con DPAPI y la guarda.
     - Si ya existe, la lee y la descifra.
     La instancia global ``_FERNET`` queda preparada para su uso.
+    Idempotente y barata: si la clave ya está cargada sale de inmediato. Antes cada llamada (cargar_perfil,
+    actualizar_perfil, indexar_hecho, el RAG de CADA turno...) volvía a descifrar la clave con DPAPI y a tocar el disco.
     """
     global _FERNET
+    if _FERNET is not None:
+        return
     with _LOCK:
+        if _FERNET is not None:   # otro hilo la cargó mientras esperábamos el cerrojo
+            return
         _asegurar_entorno()
         if not os.path.isfile(MASTER_KEY_PATH):
             # Generar nueva clave Fernet y protegerla

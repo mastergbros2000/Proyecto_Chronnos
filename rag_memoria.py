@@ -1,3 +1,4 @@
+import copy
 import os
 import json
 import sqlite3
@@ -56,6 +57,10 @@ _consolidacion_lock = threading.Lock()
 
 # Variable global para lazy loading del modelo RAG
 _modelo_embeddings = None
+_almacen_listo = False          # tablas, migración e índice FTS ya preparados (se hace UNA vez por ejecución)
+_gitignore_verificado = False
+_almacen_lock = threading.Lock()
+_modelo_calentado = threading.Event()   # el modelo está cargado Y ya hizo un encode de prueba
 
 # Variables de control para Idle Worker y Sesión
 # _turnos_pendientes: turnos aún sin consolidar. Se accede SIEMPRE bajo _turnos_lock (los escriben el hilo principal
@@ -89,11 +94,22 @@ PERFIL_DEFAULT: Dict[str, Any] = {
 }
 
 
+def _perfil_por_defecto() -> Dict[str, Any]:
+    """Copia PROFUNDA del perfil por defecto. Antes se usaba PERFIL_DEFAULT.copy() (superficial): actualizar_perfil
+    escribía dentro de los dicts anidados compartidos y modificaba el valor por defecto global."""
+    return copy.deepcopy(PERFIL_DEFAULT)
+
+
 def _asegurar_entorno_perfil() -> None:
-    """Asegura la existencia de la carpeta .chronnos y su inclusión en .gitignore."""
+    """Asegura la existencia de la carpeta .chronnos y su inclusión en .gitignore (esto último, una sola vez por
+    ejecución: se llama en cada consulta y antes releía el .gitignore cada vez)."""
+    global _gitignore_verificado
     if not os.path.exists(CHRONNOS_DIR):
         os.makedirs(CHRONNOS_DIR, exist_ok=True)
-    
+    if _gitignore_verificado:
+        return
+    _gitignore_verificado = True
+
     gitignore_path = os.path.join(BASE_DIR, ".gitignore")
     try:
         entrada_presente = False
@@ -148,14 +164,14 @@ def cargar_perfil() -> Dict[str, Any]:
     inicializar_seguridad()
     with _perfil_lock:
         if not os.path.exists(PERFIL_PATH):
-            guardar_json_cifrado(PERFIL_PATH, PERFIL_DEFAULT)
-            return PERFIL_DEFAULT.copy()
+            guardar_json_cifrado(PERFIL_PATH, _perfil_por_defecto())
+            return _perfil_por_defecto()
         
         try:
-            return cargar_json_cifrado(PERFIL_PATH, defecto=PERFIL_DEFAULT.copy())
+            return cargar_json_cifrado(PERFIL_PATH, defecto=_perfil_por_defecto())
         except Exception as e:
             print(f"[RAG_MEMORIA] Error al leer {PERFIL_PATH}: {e}. Retornando perfil por defecto.")
-            return PERFIL_DEFAULT.copy()
+            return _perfil_por_defecto()
 
 
 def actualizar_perfil(clave: str, valor: Any) -> bool:
@@ -169,11 +185,11 @@ def actualizar_perfil(clave: str, valor: Any) -> bool:
         perfil = {}
         if os.path.exists(PERFIL_PATH):
             try:
-                perfil = cargar_json_cifrado(PERFIL_PATH, defecto=PERFIL_DEFAULT.copy())
+                perfil = cargar_json_cifrado(PERFIL_PATH, defecto=_perfil_por_defecto())
             except Exception:
-                perfil = PERFIL_DEFAULT.copy()
+                perfil = _perfil_por_defecto()
         else:
-            perfil = PERFIL_DEFAULT.copy()
+            perfil = _perfil_por_defecto()
 
         partes = clave.split(".")
         actual = perfil
@@ -227,14 +243,22 @@ def migrar_hechos_planos_a_cifrado() -> int:
     return migrados
 
 
-def inicializar_rag():
-    """
-    Carga diferida (lazy loading) del modelo de embeddings en CPU a costo $0 USD,
-    inicializa seguridad, asegura creación y migración de tablas a formato cifrado en SQLite.
-    Además, crea un índice FTS5 en RAM y lo pobla con hechos y turnos descifrados.
-    Retorna la instancia de SentenceTransformer.
-    """
-    global _modelo_embeddings, _fts5_poblado
+def _inicializar_almacen() -> None:
+    """Parte rápida y SIN modelo: seguridad, tablas, migración a cifrado e índice FTS5 en RAM poblado con hechos y
+    turnos descifrados. Se ejecuta UNA vez por ejecución (antes cada _calcular_embedding, o sea cada consulta de
+    cada turno, repetía CREATE TABLE y recorría todos los hechos para la migración antes de calcular nada)."""
+    global _almacen_listo
+    if _almacen_listo:
+        return
+    with _almacen_lock:
+        if _almacen_listo:
+            return
+        _inicializar_almacen_sin_candado()
+        _almacen_listo = True
+
+
+def _inicializar_almacen_sin_candado() -> None:
+    global _fts5_poblado
     inicializar_seguridad()
     _crear_tablas_si_no_existen()
     migrar_hechos_planos_a_cifrado()
@@ -279,22 +303,68 @@ def inicializar_rag():
                         _fts5_poblado = True
             finally:
                 conn.close()
+
+
+def _cargar_modelo():
+    """Carga diferida (lazy loading) del modelo de embeddings en CPU a costo $0 USD. Devuelve None si falla."""
+    global _modelo_embeddings
     if _modelo_embeddings is None:
         with _modelo_lock:
             if _modelo_embeddings is None:
                 try:
                     from sentence_transformers import SentenceTransformer
                     _modelo_embeddings = SentenceTransformer('all-MiniLM-L6-v2', device='cpu')
-                except Exception as e:
+                except Exception as e:   # ImportError, OSError (sin modelo en caché ni red), etc.: se informa y se sigue sin RAG
                     print(f"[RAG_MEMORIA] Error al inicializar modelo de embeddings: {e}")
                     return None
     return _modelo_embeddings
 
 
+def inicializar_rag():
+    """
+    Carga diferida (lazy loading) del modelo de embeddings en CPU a costo $0 USD,
+    inicializa seguridad, asegura creación y migración de tablas a formato cifrado en SQLite.
+    Además, crea un índice FTS5 en RAM y lo pobla con hechos y turnos descifrados.
+    Retorna la instancia de SentenceTransformer. (Bloquea hasta cargar el modelo; para no bloquear el arranque
+    usar inicializar_rag_en_segundo_plano.)
+    """
+    _inicializar_almacen()
+    return _cargar_modelo()
+
+
+def inicializar_rag_en_segundo_plano() -> threading.Thread:
+    """Arranque sin bloqueo: el almacén (tablas + FTS, rápido) se prepara en el acto y el modelo de embeddings se
+    carga y se CALIENTA (un encode de prueba: el primero es lento) en un hilo daemon. Mientras tanto las consultas
+    usan el respaldo léxico (bloque_memoria_rapido) en vez de esperar al modelo."""
+    _inicializar_almacen()
+
+    def _precalentar():
+        t0 = time.monotonic()
+        modelo = _cargar_modelo()
+        if modelo is None:
+            return
+        try:
+            modelo.encode("calentamiento del modelo", convert_to_numpy=True, normalize_embeddings=True)
+        except Exception as e:   # un fallo del encode de prueba no debe matar el hilo: se informa
+            print(f"[RAG_MEMORIA] El encode de calentamiento falló: {e}")
+            return
+        _modelo_calentado.set()
+        print(f"[RAG_MEMORIA] Modelo de embeddings listo en {time.monotonic() - t0:.1f} s (precalentado en segundo plano)")
+
+    hilo = threading.Thread(target=_precalentar, daemon=True, name="Chronnos_PrecalentarRAG")
+    hilo.start()
+    return hilo
+
+
+def modelo_listo() -> bool:
+    """True si el modelo de embeddings ya está cargado y calentado (la búsqueda semántica responde rápido)."""
+    return _modelo_calentado.is_set()
+
 
 def _calcular_embedding(texto: str) -> np.ndarray:
     """Calcula el vector float32 normalizado para el texto."""
-    modelo = inicializar_rag()
+    _inicializar_almacen()   # barato tras la primera vez (antes recorría todos los hechos en cada llamada)
+    modelo = _modelo_embeddings or _cargar_modelo()
     if modelo is None:
         raise RuntimeError("No se pudo cargar el modelo de embeddings.")
     vec = modelo.encode(texto, convert_to_numpy=True, normalize_embeddings=True)
@@ -510,8 +580,8 @@ def recuperar_contexto_hibrido(consulta_usuario: str, top_k: int = 3) -> List[Di
                 })
             candidatos_sem.sort(key=lambda x: x["score_sem"], reverse=True)
             sem_resultados = candidatos_sem
-    except Exception:
-        pass
+    except Exception as e:   # sin modelo, BD bloqueada...: el canal léxico (FTS5) sigue funcionando; se informa
+        print(f"[RAG_MEMORIA] Canal semántico no disponible, se usa solo el léxico: {type(e).__name__}: {e}")
 
     # ── Canal Léxico ───────────────────────────────────────────────────────────
     lex_resultados = buscar_fts(consulta_usuario, limite=8)
@@ -622,17 +692,8 @@ def recuperar_contexto_relevante(consulta_usuario: str, top_k: int = 3, umbral: 
     return recuperar_contexto_hibrido(consulta_usuario, top_k=top_k)
 
 
-def formatear_memoria_para_prompt(consulta_usuario: str) -> str:
-    """
-    Devuelve un bloque de texto compacto con datos relevantes de perfil_usuario.json
-    + los top_k recuerdos recuperados etiquetados ([Hecho] / [Historial]),
-    con presupuesto estricto de 900 caracteres máximo.
-    """
-    perfil = cargar_perfil()
-    recuerdos = recuperar_contexto_relevante(consulta_usuario, top_k=3)
-
-    partes = []
-
+def _bloque_perfil(perfil: Dict[str, Any]) -> str:
+    """Líneas del perfil que no dependen de embeddings (nombre, trato, navegador, proyectos). '' si no hay nada."""
     identidad = perfil.get("identidad", {})
     preferencias = perfil.get("preferencias", {})
     proyectos = perfil.get("proyectos_activos", [])
@@ -646,24 +707,56 @@ def formatear_memoria_para_prompt(consulta_usuario: str) -> str:
         detalles_perfil.append(f"Navegador preferido: {preferencias['navegador']}")
     if proyectos:
         detalles_perfil.append(f"Proyectos activos: {', '.join(proyectos)}")
+    if not detalles_perfil:
+        return ""
+    return "[PERFIL DE USUARIO]:\n" + "\n".join(f"- {d}" for d in detalles_perfil)
 
-    if detalles_perfil:
-        partes.append("[PERFIL DE USUARIO]:\n" + "\n".join(f"- {d}" for d in detalles_perfil))
 
-    if recuerdos:
-        lineas = []
-        for r in recuerdos:
-            etiqueta = "[Hecho]" if r.get("fuente", "hecho") == "hecho" else "[Historial]"
-            lineas.append(f"- {etiqueta} {r['contenido']}")
-        partes.append("[MEMORIA RELEVANTE (RAG)]:\n" + "\n".join(lineas))
+def _bloque_recuerdos(recuerdos: List[Dict[str, Any]]) -> str:
+    if not recuerdos:
+        return ""
+    lineas = []
+    for r in recuerdos:
+        etiqueta = "[Hecho]" if r.get("fuente", "hecho") == "hecho" else "[Historial]"
+        lineas.append(f"- {etiqueta} {r['contenido']}")
+    return "[MEMORIA RELEVANTE (RAG)]:\n" + "\n".join(lineas)
 
+
+def _unir_bloques(partes: List[str]) -> str:
+    partes = [p for p in partes if p]
     if not partes:
         return ""
-
     bloque = "\n\n".join(partes)
     if len(bloque) > 900:
         bloque = bloque[:897].rstrip() + "..."
     return bloque
+
+
+def formatear_memoria_para_prompt(consulta_usuario: str) -> str:
+    """
+    Devuelve un bloque de texto compacto con datos relevantes de perfil_usuario.json
+    + los top_k recuerdos recuperados etiquetados ([Hecho] / [Historial]),
+    con presupuesto estricto de 900 caracteres máximo.
+    """
+    perfil = cargar_perfil()
+    recuerdos = recuperar_contexto_relevante(consulta_usuario, top_k=3)
+    return _unir_bloques([_bloque_perfil(perfil), _bloque_recuerdos(recuerdos)])
+
+
+def bloque_memoria_rapido(consulta_usuario: str, limite: int = 3) -> str:
+    """Respaldo cuando la búsqueda semántica no responde a tiempo (embeddings en CPU, modelo cargándose): el perfil
+    + los resultados de la búsqueda LÉXICA FTS5 (milisegundos, sin modelo). Mismo formato y tope que
+    formatear_memoria_para_prompt. Antes, un timeout descartaba TODA la memoria, perfil incluido."""
+    try:
+        perfil = cargar_perfil()
+    except Exception as e:   # perfil ilegible: sigue la parte léxica
+        print(f"[RAG_MEMORIA] bloque rápido: no se pudo leer el perfil: {e}")
+        perfil = {}
+    _inicializar_almacen()
+    # Solo palabras de 4+ letras: con 'el', 'de', 'mi'... la consulta OR del FTS devolvería casi todo.
+    consulta = " ".join(t for t in _re.findall(r"\w+", consulta_usuario or "") if len(t) >= 4)
+    recuerdos = [{"fuente": r["fuente"], "contenido": r["contenido"]} for r in buscar_fts(consulta, limite=limite)]
+    return _unir_bloques([_bloque_perfil(perfil), _bloque_recuerdos(recuerdos)])
 
 
 # =========================================================================

@@ -62,8 +62,10 @@ class Entorno:
         for nombre, valor in (("_pendientes_de_sesion_previa", False), ("_no_consolidar_antes_de", 0.0),
                               ("_funcion_llm_registrada", None), ("_reloj", self.reloj),
                               ("_ultimo_timestamp_actividad", self.reloj()), ("_fts5_conn", None),
-                              ("_fts5_poblado", False), ("_idle_worker_iniciado", True)):
+                              ("_fts5_poblado", False), ("_idle_worker_iniciado", True),
+                              ("_almacen_listo", False), ("_modelo_embeddings", None)):
             self._poner(rag, nombre, valor)
+        rag._modelo_calentado.clear()
         self._orig.append((rag._turnos_pendientes, "__contenido__", list(rag._turnos_pendientes)))
         rag._turnos_pendientes[:] = []
         seg.inicializar_seguridad()
@@ -78,6 +80,7 @@ class Entorno:
                 obj[:] = valor
             else:
                 setattr(obj, nombre, valor)
+        rag._modelo_calentado.clear()
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
@@ -341,9 +344,143 @@ def pruebas_main_fuente():
     prueba("main no deja `except Exception: pass` en los caminos de cierre", "except Exception:\n        pass" not in cuerpo, "")
 
 
+# ---------------------------------------------------------------------------------------------- commit 3: rendimiento y respaldo
+class ModeloFalso:
+    """Sustituye a SentenceTransformer: anota cada encode y devuelve el embedding determinista."""
+    def __init__(self):
+        self.llamadas: list[str] = []
+
+    def encode(self, texto, convert_to_numpy=True, normalize_embeddings=True):
+        self.llamadas.append(texto)
+        return embedding_falso(texto)
+
+
+@con_entorno
+def pruebas_seguridad_idempotente(env: Entorno):
+    llamadas = []
+    original = seg._unprotect
+    seg._unprotect = lambda datos: (llamadas.append(1), original(datos))[1]
+    try:
+        for _ in range(5):
+            seg.inicializar_seguridad()
+        con_clave_cargada = len(llamadas)
+        seg._FERNET = None
+        seg.inicializar_seguridad()
+    finally:
+        seg._unprotect = original
+    prueba("inicializar_seguridad con la clave ya cargada NO vuelve a llamar a DPAPI (antes: en cada consulta)",
+           con_clave_cargada == 0, f"{con_clave_cargada} llamadas a DPAPI en 5 invocaciones")
+    prueba("sin clave cargada sí la lee una vez (el cifrado sigue funcionando)", len(llamadas) == 1
+           and seg.descifrar_texto(seg.cifrar_texto("hola mundo")) == "hola mundo", f"{len(llamadas)} lectura(s)")
+
+
+@con_entorno
+def pruebas_almacen_una_vez(env: Entorno):
+    cuentas = {"migrar": 0}
+    original = rag.migrar_hechos_planos_a_cifrado
+    rag.migrar_hechos_planos_a_cifrado = lambda: (cuentas.__setitem__("migrar", cuentas["migrar"] + 1), original())[1]
+    try:
+        rag._modelo_embeddings = ModeloFalso()
+        vectores = [rag._calcular_embedding(f"texto número {i}") for i in range(5)]
+    finally:
+        rag.migrar_hechos_planos_a_cifrado = original
+    prueba("_calcular_embedding prepara tablas/migración/FTS UNA sola vez (antes recorría todos los hechos en cada llamada)",
+           cuentas["migrar"] == 1 and all(v.shape == (64,) and v.dtype == np.float32 for v in vectores),
+           f"migración ejecutada {cuentas['migrar']} vez/veces en 5 embeddings")
+    ps_antes = rag._almacen_listo
+    rag._almacen_listo = False
+    rag._inicializar_almacen()
+    prueba("el almacén se puede reinicializar sin error (idempotente)", ps_antes and rag._almacen_listo, "")
+
+
+@con_entorno
+def pruebas_precalentamiento(env: Entorno):
+    modelo = ModeloFalso()
+
+    def cargar_lento():
+        time.sleep(1.2)
+        rag._modelo_embeddings = modelo
+        return modelo
+    env._poner(rag, "_cargar_modelo", cargar_lento)
+    # Crear una BD NUEVA cuesta 1-2 s en este disco (fsync por sentencia); con la BD ya existente no escribe nada.
+    # Se prepara antes para cronometrar solo lo que importa: que el MODELO no bloquee el arranque.
+    rag._inicializar_almacen()
+    t0 = time.monotonic()
+    hilo = rag.inicializar_rag_en_segundo_plano()
+    dt = time.monotonic() - t0
+    prueba("el arranque NO espera al modelo: inicializar_rag_en_segundo_plano vuelve de inmediato (modelo de 1,2 s simulado)",
+           dt < 0.8 and not rag.modelo_listo(), f"{dt:.2f} s")
+    hilo.join(5)
+    prueba("el modelo se carga y se calienta (un encode de prueba) en segundo plano",
+           rag.modelo_listo() and modelo.llamadas == ["calentamiento del modelo"], str(modelo.llamadas))
+
+
+@con_entorno
+def pruebas_respaldo_rapido(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    rag.actualizar_perfil("identidad.nombre", "Benjamin")
+    rag.indexar_hecho("El usuario tiene un perro llamado Rocky", "semantica", 4.0)
+
+    bloque = rag.bloque_memoria_rapido("¿cómo se llama mi perro Rocky?")
+    prueba("respaldo rápido: incluye el perfil Y el hecho hallado por búsqueda léxica (sin embeddings)",
+           "Usuario: Benjamin" in bloque and "Rocky" in bloque, bloque.replace("\n", " | ")[:70])
+    bloque = rag.bloque_memoria_rapido("zzzz qqqq")
+    prueba("respaldo rápido: sin coincidencias léxicas igual entrega el perfil", "Usuario: Benjamin" in bloque and "Rocky" not in bloque, "")
+    bloque = rag.bloque_memoria_rapido("¿y el de mi?")
+    prueba("respaldo rápido: una consulta de solo palabras cortas no devuelve ruido ni falla", "Usuario: Benjamin" in bloque and "Rocky" not in bloque, "")
+
+    c = cerebro()
+    original = c.formatear_memoria_para_prompt
+    try:
+        c.formatear_memoria_para_prompt = lambda q: time.sleep(3)
+        t0 = time.monotonic()
+        res = c._obtener_memoria_con_timeout("¿cómo se llama mi perro Rocky?", timeout_s=0.3)
+        dt = time.monotonic() - t0
+        prueba("RAG lento (supera el plazo): el prompt conserva perfil + hecho FTS en vez de quedar vacío (antes se descartaba TODO)",
+               dt < 1.5 and "Benjamin" in res and "Rocky" in res, f"{dt:.2f} s")
+
+        def lanza(q):
+            raise RuntimeError("modelo no disponible")
+        c.formatear_memoria_para_prompt = lanza
+        res = c._obtener_memoria_con_timeout("¿cómo se llama mi perro Rocky?", timeout_s=2.0)
+        prueba("RAG que falla: también usa el respaldo rápido", "Benjamin" in res and "Rocky" in res, "")
+        c.formatear_memoria_para_prompt = lambda q: "BLOQUE_NORMAL"
+        prueba("RAG rápido: se usa su resultado tal cual", c._obtener_memoria_con_timeout("hola", timeout_s=2.0) == "BLOQUE_NORMAL", "")
+    finally:
+        c.formatear_memoria_para_prompt = original
+
+    import contextlib
+    import io
+    salida = io.StringIO()
+    env._poner(rag, "_calcular_embedding", lambda t: (_ for _ in ()).throw(RuntimeError("sin modelo")))
+    with contextlib.redirect_stdout(salida):
+        resultados = rag.recuperar_contexto_hibrido("perro Rocky")
+    prueba("canal semántico caído: la búsqueda híbrida sigue con el léxico y lo informa (antes `except: pass`)",
+           any("Rocky" in r["contenido"] for r in resultados) and "Canal semántico no disponible" in salida.getvalue(), salida.getvalue().strip()[:60])
+
+
+@con_entorno
+def pruebas_perfil_por_defecto(env: Entorno):
+    antes = rag.PERFIL_DEFAULT["identidad"]["nombre"]
+    rag.actualizar_perfil("identidad.nombre", "Benjamin")
+    rag.actualizar_perfil("preferencias.temas_interes", ["música"])
+    prueba("actualizar_perfil NO modifica PERFIL_DEFAULT (antes la copia superficial lo contaminaba)",
+           rag.PERFIL_DEFAULT["identidad"]["nombre"] == antes == "" and rag.PERFIL_DEFAULT["preferencias"]["temas_interes"] == [], "")
+    prueba("el perfil guardado sí tiene el cambio", rag.cargar_perfil()["identidad"]["nombre"] == "Benjamin", "")
+
+
+def pruebas_main_arranque_fuente():
+    src = (RAIZ / "main.py").read_text(encoding="utf-8")
+    prueba("main arranca el RAG en segundo plano (no bloquea «Sistemas en línea»)",
+           "inicializar_rag_en_segundo_plano()" in src and "\ninicializar_rag()" not in src, "")
+
+
 def main():
     for f in (pruebas_cierre_unico, pruebas_cierre_fallos, pruebas_pendientes_persistencia, pruebas_idle_reloj_simulado,
-              pruebas_turno_durante_consolidacion, pruebas_cierre_integrado, pruebas_streaming_registro, pruebas_main_fuente):
+              pruebas_turno_durante_consolidacion, pruebas_cierre_integrado, pruebas_streaming_registro, pruebas_main_fuente,
+              pruebas_seguridad_idempotente, pruebas_almacen_una_vez, pruebas_precalentamiento, pruebas_respaldo_rapido,
+              pruebas_perfil_por_defecto, pruebas_main_arranque_fuente):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia
