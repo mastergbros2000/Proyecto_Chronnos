@@ -58,8 +58,17 @@ _consolidacion_lock = threading.Lock()
 _modelo_embeddings = None
 
 # Variables de control para Idle Worker y Sesión
+# _turnos_pendientes: turnos aún sin consolidar. Se accede SIEMPRE bajo _turnos_lock (los escriben el hilo principal
+# y el streaming; los consume el idle worker o el cierre de sesión).
 _turnos_pendientes: List[str] = []
+_turnos_lock = threading.Lock()
+PENDIENTE_PATH = os.path.join(CHRONNOS_DIR, "consolidacion_pendiente.json")   # turnos sin consolidar (cifrado)
+_pendientes_de_sesion_previa = False     # True: hay turnos heredados de un cierre sin consolidar (se consolidan al arrancar)
+_reloj: Callable[[], float] = time.time  # inyectable en pruebas (reloj simulado)
 _ultimo_timestamp_actividad = time.time()
+UMBRAL_INACTIVIDAD_S = 300.0             # inactividad que dispara la consolidación
+REINTENTO_CONSOLIDACION_S = 300.0        # espera tras una consolidación fallida (no gastar cuota reintentando cada 30 s)
+_no_consolidar_antes_de = 0.0
 _idle_worker_iniciado = False
 _funcion_llm_registrada: Optional[Callable[[str], str]] = None
 _sugerencias_dadas_sesion: set = set()
@@ -744,25 +753,113 @@ def notificar_actividad(turno_texto: str = "") -> None:
     Notifica actividad del usuario para restablecer el temporizador de inactividad
     y añade el turno a la lista pendiente de consolidación.
     """
-    global _ultimo_timestamp_actividad, _turnos_pendientes
-    _ultimo_timestamp_actividad = time.time()
+    global _ultimo_timestamp_actividad
+    _ultimo_timestamp_actividad = _reloj()
     if turno_texto and turno_texto.strip():
-        _turnos_pendientes.append(turno_texto.strip())
+        with _turnos_lock:
+            _turnos_pendientes.append(turno_texto.strip())
+
+
+def tomar_turnos_pendientes() -> List[str]:
+    """Copia de los turnos sin consolidar. NO los retira: solo se retiran (retirar_turnos_consumidos) cuando la
+    consolidación salió bien, para no perder nada si el LLM falla ni los que lleguen mientras se consolida."""
+    with _turnos_lock:
+        return list(_turnos_pendientes)
+
+
+def retirar_turnos_consumidos(cantidad: int) -> None:
+    """Retira los `cantidad` turnos más antiguos (los que se acaban de consolidar). Los llegados después se conservan.
+    Si hay copia en disco, se actualiza (o se borra si no queda nada)."""
+    global _pendientes_de_sesion_previa
+    with _turnos_lock:
+        del _turnos_pendientes[:max(0, cantidad)]
+        restantes = list(_turnos_pendientes)
+        if not restantes:
+            _pendientes_de_sesion_previa = False
+    if os.path.exists(PENDIENTE_PATH):
+        _escribir_pendientes_en_disco(restantes)
+
+
+def _escribir_pendientes_en_disco(turnos: List[str]) -> bool:
+    """Guarda (cifrado) la lista de turnos; con la lista vacía borra el archivo. True si quedó en el estado pedido."""
+    try:
+        if not turnos:
+            if os.path.exists(PENDIENTE_PATH):
+                os.remove(PENDIENTE_PATH)
+            return True
+        inicializar_seguridad()
+        guardar_json_cifrado(PENDIENTE_PATH, {"turnos": turnos, "guardado_en": datetime.now().isoformat()})
+        return True
+    except (OSError, RuntimeError, ValueError) as e:
+        print(f"[RAG_MEMORIA] No se pudo actualizar {os.path.basename(PENDIENTE_PATH)}: {e}")
+        return False
+
+
+def persistir_turnos_pendientes() -> bool:
+    """Guarda en disco, cifrados, los turnos sin consolidar (se hace ANTES de llamar al LLM al cerrar)."""
+    return _escribir_pendientes_en_disco(tomar_turnos_pendientes())
+
+
+def cargar_turnos_pendientes_persistidos() -> int:
+    """Recupera los turnos que un cierre anterior dejó sin consolidar (quedan delante de los nuevos) y los marca para
+    consolidarse en cuanto arranque el idle worker. Devuelve cuántos recuperó."""
+    global _pendientes_de_sesion_previa
+    if not os.path.exists(PENDIENTE_PATH):
+        return 0
+    try:
+        inicializar_seguridad()
+        datos = cargar_json_cifrado(PENDIENTE_PATH, defecto={})
+    except (OSError, RuntimeError, ValueError) as e:
+        print(f"[RAG_MEMORIA] No se pudo leer {os.path.basename(PENDIENTE_PATH)}: {e}")
+        return 0
+    previos = [t for t in (datos.get("turnos") or []) if isinstance(t, str) and t.strip()]
+    if not previos:
+        return 0
+    with _turnos_lock:
+        _turnos_pendientes[:0] = previos
+        _pendientes_de_sesion_previa = True
+    print(f"[RAG_MEMORIA] {len(previos)} turnos de una sesión anterior pendientes de consolidar.")
+    return len(previos)
+
+
+def consolidar_turnos_pendientes(funcion_llm_ligera: Callable[[str], str]) -> bool:
+    """Consolida los turnos pendientes y retira SOLO los consumidos. Usada por el idle worker y por el cierre."""
+    turnos = tomar_turnos_pendientes()
+    if not turnos:
+        return False
+    exito = consolidar_sesion_cognitiva("\n---\n".join(turnos), funcion_llm_ligera)
+    if exito:
+        retirar_turnos_consumidos(len(turnos))
+    return exito
+
+
+def _ciclo_idle(ahora: float) -> bool:
+    """Una vuelta del idle worker (extraída para probarla con reloj simulado). Consolida si hay turnos y toca:
+    turnos heredados de un cierre anterior (de inmediato) o 5 min de inactividad. Tras un fallo espera
+    REINTENTO_CONSOLIDACION_S antes de reintentar. True si consolidó."""
+    global _no_consolidar_antes_de, _pendientes_de_sesion_previa
+    funcion = _funcion_llm_registrada
+    with _turnos_lock:
+        hay_turnos = bool(_turnos_pendientes)
+        heredados = _pendientes_de_sesion_previa
+    if not hay_turnos or funcion is None or ahora < _no_consolidar_antes_de:
+        return False
+    if not (heredados or ahora - _ultimo_timestamp_actividad >= UMBRAL_INACTIVIDAD_S):
+        return False
+    if consolidar_turnos_pendientes(funcion):
+        return True
+    _no_consolidar_antes_de = ahora + REINTENTO_CONSOLIDACION_S
+    return False
 
 
 def _idle_worker_loop() -> None:
-    """Loop en segundo plano que consolida la sesión tras 5 minutos de inactividad."""
-    global _turnos_pendientes
+    """Loop en segundo plano que consolida la sesión tras 5 minutos de inactividad (o los turnos heredados)."""
     while True:
         time.sleep(30)
-        ahora = time.time()
-        inactividad_segundos = ahora - _ultimo_timestamp_actividad
-
-        if inactividad_segundos >= 300 and _turnos_pendientes and _funcion_llm_registrada:
-            texto_acumulado = "\n---\n".join(_turnos_pendientes)
-            exito = consolidar_sesion_cognitiva(texto_acumulado, _funcion_llm_registrada)
-            if exito:
-                _turnos_pendientes.clear()
+        try:
+            _ciclo_idle(_reloj())
+        except Exception as e:   # el hilo no debe morir por un fallo puntual; se registra
+            print(f"[RAG_MEMORIA] Error en el idle worker: {e}")
 
 
 def iniciar_idle_worker(funcion_llm_ligera: Optional[Callable[[str], str]] = None) -> None:
@@ -772,6 +869,7 @@ def iniciar_idle_worker(funcion_llm_ligera: Optional[Callable[[str], str]] = Non
         _funcion_llm_registrada = funcion_llm_ligera
 
     if not _idle_worker_iniciado:
+        cargar_turnos_pendientes_persistidos()
         _idle_worker_iniciado = True
         hilo = threading.Thread(target=_idle_worker_loop, daemon=True, name="Chronnos_IdleWorker")
         hilo.start()

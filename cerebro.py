@@ -1012,6 +1012,12 @@ def _corregir_imitacion(comando: str, texto_imitado: str, config_herramientas) -
         return texto2
     return MENSAJE_ACCION_NO_REALIZADA
 
+def _registrar_turno_conversacional(comando: str, texto: str) -> None:
+    """Deja el turno (lo que se ENTREGÓ de verdad) en el historial de RAM y en la cola de consolidación cognitiva.
+    Las respuestas en streaming no pasan por el camino de main.py que antes registraba solo las de tipo str."""
+    agregar_turno_asistente(texto)
+    notificar_actividad(f"[Usuario]: {comando}\n[Chronnos]: {texto}")
+
 def _verificar_stream(comando: str, crudo, config_herramientas):
     """Envuelve el generador de oraciones del stream: cada oración se comprueba ANTES de entregarse. Si una imita una
     acción, se corta el stream y se entrega la corrección. El historial recibe lo que realmente se entregó."""
@@ -1033,7 +1039,7 @@ def _verificar_stream(comando: str, crudo, config_herramientas):
         crudo.close()
         completo = " ".join(entregadas).strip()
         if completo:
-            agregar_turno_asistente(completo)
+            _registrar_turno_conversacional(comando, completo)
 
 # Marcas de que una herramienta NO logró su objetivo (sus mensajes son frases en español, no excepciones).
 _MARCAS_FALLO_HERRAMIENTA = (
@@ -1383,11 +1389,15 @@ def procesar_respuesta(comando):
 
     def _generador_con_historial():
         texto_acumulado = []
-        for oracion in _partir_en_oraciones(texto_conversacional):
-            texto_acumulado.append(oracion)
-            yield oracion
-        texto_completo = " ".join(texto_acumulado)
-        agregar_turno_asistente(texto_completo)
+        try:
+            for oracion in _partir_en_oraciones(texto_conversacional):
+                texto_acumulado.append(oracion)
+                yield oracion
+        finally:
+            # En un `finally`: con barge-in el generador se cierra sin agotarse y antes el turno no se registraba.
+            texto_completo = " ".join(texto_acumulado).strip()
+            if texto_completo:
+                _registrar_turno_conversacional(comando, texto_completo)
 
     return _generador_con_historial()
 

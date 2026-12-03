@@ -1,0 +1,360 @@
+"""Pruebas de nivel 1 de la memoria entre sesiones (rama fix/memoria-sesiones): SIN red, con LLM, embeddings y reloj
+SIMULADOS. Plan: docs/plan_memoria_sesiones.md.
+
+Uso:  .\\venv\\Scripts\\python.exe pruebas\\pruebas_memoria.py
+Aislamiento: cada prueba usa una carpeta temporal con su PROPIA clave maestra (DPAPI real, clave nueva) y las rutas de
+seguridad_memoria / rag_memoria / persistencia_sqlite apuntan a ella: no toca .chronnos ni la clave real de Benjamin.
+No necesita sentence-transformers: los embeddings son un hash determinista de palabras.
+"""
+import hashlib
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+from pathlib import Path
+
+import numpy as np
+
+RAIZ = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(RAIZ))
+import cierre_sesion as cs  # noqa: E402
+import persistencia_sqlite as ps  # noqa: E402
+import rag_memoria as rag  # noqa: E402
+import seguridad_memoria as seg  # noqa: E402
+
+RESULTADOS: list[tuple[str, bool, str]] = []
+
+
+def prueba(nombre: str, ok: bool, detalle: str = ""):
+    RESULTADOS.append((nombre, bool(ok), detalle))
+
+
+# ---------------------------------------------------------------------------------------------- infraestructura
+class Reloj:
+    """Reloj simulado: avanza solo cuando la prueba lo pide."""
+    def __init__(self, t: float = 1_800_000_000.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    def avanzar(self, s: float):
+        self.t += s
+
+
+class Entorno:
+    """Carpeta temporal con clave maestra propia y los módulos de memoria apuntando a ella. limpiar() restaura todo."""
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="_prueba_chronnos_memoria_")
+        self.reloj = Reloj()
+        self._orig: list[tuple[object, str, object]] = []
+        self._poner(seg, "CHRONNOS_DIR", self.dir)
+        self._poner(seg, "MASTER_KEY_PATH", os.path.join(self.dir, ".master_key.dpapi"))
+        self._poner(seg, "_FERNET", None)
+        self._poner(rag, "CHRONNOS_DIR", self.dir)
+        self._poner(rag, "PERFIL_PATH", os.path.join(self.dir, "perfil_usuario.json"))
+        self._poner(rag, "DB_MEMORIA_PATH", os.path.join(self.dir, "chronnos_memoria.db"))
+        self._poner(rag, "PENDIENTE_PATH", os.path.join(self.dir, "consolidacion_pendiente.json"))
+        for nombre, valor in (("_pendientes_de_sesion_previa", False), ("_no_consolidar_antes_de", 0.0),
+                              ("_funcion_llm_registrada", None), ("_reloj", self.reloj),
+                              ("_ultimo_timestamp_actividad", self.reloj()), ("_fts5_conn", None),
+                              ("_fts5_poblado", False), ("_idle_worker_iniciado", True)):
+            self._poner(rag, nombre, valor)
+        self._orig.append((rag._turnos_pendientes, "__contenido__", list(rag._turnos_pendientes)))
+        rag._turnos_pendientes[:] = []
+        seg.inicializar_seguridad()
+
+    def _poner(self, modulo, nombre, valor):
+        self._orig.append((modulo, nombre, getattr(modulo, nombre)))
+        setattr(modulo, nombre, valor)
+
+    def limpiar(self):
+        for obj, nombre, valor in reversed(self._orig):
+            if nombre == "__contenido__":
+                obj[:] = valor
+            else:
+                setattr(obj, nombre, valor)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def con_entorno(funcion):
+    """Decorador: la prueba recibe un Entorno limpio y siempre se restaura."""
+    def envoltura():
+        env = Entorno()
+        try:
+            funcion(env)
+        finally:
+            env.limpiar()
+    envoltura.__name__ = funcion.__name__
+    return envoltura
+
+
+LLM_VACIO = lambda prompt: '{"perfil_updates": {}, "hechos": []}'   # noqa: E731  JSON válido sin nada que guardar
+
+
+def _sin_tildes(t: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFD", t) if unicodedata.category(c) != "Mn")
+
+
+def embedding_falso(texto: str) -> np.ndarray:
+    """Vector determinista: bolsa de palabras (raíz de 5 letras) con hash. Textos parecidos -> coseno alto."""
+    v = np.zeros(64, dtype=np.float32)
+    for p in re.findall(r"[a-z0-9]+", _sin_tildes(texto.lower())):
+        v[int(hashlib.md5(p[:5].encode()).hexdigest(), 16) % 64] += 1.0
+    n = np.linalg.norm(v)
+    return v / n if n else v
+
+
+_CEREBRO = None
+
+
+def cerebro():
+    """Importa cerebro.py UNA vez (~6 s en caliente). Sin red: no llama a ningún proveedor."""
+    global _CEREBRO
+    if _CEREBRO is None:
+        import cerebro as c
+        _CEREBRO = c
+    return _CEREBRO
+
+
+# ---------------------------------------------------------------------------------------------- commit 2: cierre y streaming
+def _cierre_falso(consolidar_ok=True, pendientes=("[Usuario]: hola\n[Chronnos]: buenas",), eventos=None, **kw):
+    """CierreSesion con dependencias de juguete que anotan el orden de llamadas en `eventos`."""
+    eventos = [] if eventos is None else eventos
+    cola = list(pendientes)
+
+    def reg(nombre, valor=None):
+        def f(*a):
+            eventos.append(nombre)
+            return valor
+        return f
+
+    def consolidar(texto):
+        eventos.append("consolidar")
+        if callable(consolidar_ok):
+            return consolidar_ok(texto)
+        return consolidar_ok
+
+    c = cs.CierreSesion(volcar=reg("volcar", 3), finalizar=reg("finalizar"), tomar_pendientes=lambda: list(cola),
+                        persistir_pendientes=reg("persistir", True), retirar_pendientes=reg("retirar"),
+                        consolidar=consolidar, avisar=reg("avisar"), imprimir=lambda m: None, **kw)
+    return c, eventos
+
+
+def pruebas_cierre_unico():
+    for motivo in ("Ctrl+C", "apagado por voz", "cierre normal"):
+        c, ev = _cierre_falso()
+        r1 = c.ejecutar(motivo)
+        r2 = c.ejecutar(motivo)
+        prueba(f"cierre por «{motivo}»: consolida exactamente una vez aunque se invoque dos veces",
+               ev.count("consolidar") == 1 and r1["ejecutado"] and not r2["ejecutado"] and r1["consolidado"] is True,
+               str(ev))
+    c, ev = _cierre_falso()
+    c.ejecutar("x")
+    prueba("orden del cierre: volcar → persistir (ANTES del LLM) → avisar → consolidar → retirar → finalizar",
+           ev == ["volcar", "persistir", "avisar", "consolidar", "retirar", "finalizar"], str(ev))
+    prueba("`iniciado` pasa a True al empezar (un segundo Ctrl+C sale de inmediato)", c.iniciado, "")
+    c, ev = _cierre_falso(pendientes=())
+    r = c.ejecutar("x")
+    prueba("sin turnos pendientes: ni aviso hablado ni llamada al LLM", ev == ["volcar", "finalizar"] and not r["avisado"], str(ev))
+
+
+def pruebas_cierre_fallos():
+    c, ev = _cierre_falso(consolidar_ok=False)
+    r = c.ejecutar("x")
+    prueba("el LLM no produce resultado: no se retiran los turnos (quedan en disco) y el cierre termina",
+           "retirar" not in ev and "persistir" in ev and r["consolidado"] is False and ev[-1] == "finalizar", str(ev))
+
+    def lanza(_):
+        raise RuntimeError("503 simulado")
+    c, ev = _cierre_falso(consolidar_ok=lanza)
+    r = c.ejecutar("x")
+    prueba("el LLM lanza una excepción: se registra, no se retiran los turnos y el cierre termina",
+           r["consolidado"] is False and "retirar" not in ev and ev[-1] == "finalizar", str(ev))
+
+    liberar = threading.Event()
+    c, ev = _cierre_falso(consolidar_ok=lambda t: (liberar.wait(5), True)[1], plazo_s=0.4)
+    t0 = time.monotonic()
+    r = c.ejecutar("x")
+    dt = time.monotonic() - t0
+    liberar.set()
+    prueba("plazo de consolidación vencido: el cierre sigue a tiempo (no espera al LLM) y conserva los turnos",
+           dt < 2.0 and r["consolidado"] is False and "retirar" not in ev and ev.index("persistir") < ev.index("consolidar"),
+           f"{dt:.2f} s; {ev}")
+
+    # El aviso hablado nunca debe impedir el cierre: ni si falla ni si se cuelga (TTS sin red).
+    ev2 = []
+    c = cs.CierreSesion(volcar=lambda: 0, finalizar=lambda: ev2.append("finalizar"), tomar_pendientes=lambda: ["t"],
+                        persistir_pendientes=lambda: True, retirar_pendientes=lambda n: ev2.append("retirar"),
+                        consolidar=lambda t: (ev2.append("consolidar"), True)[1],
+                        avisar=lambda t: (_ for _ in ()).throw(OSError("sin audio")), imprimir=lambda m: None)
+    r = c.ejecutar("x")
+    prueba("el aviso hablado falla: se consolida igual", r["avisado"] is False and "consolidar" in ev2 and "retirar" in ev2, str(ev2))
+    ev3, parar = [], threading.Event()
+    c = cs.CierreSesion(volcar=lambda: 0, finalizar=lambda: ev3.append("finalizar"), tomar_pendientes=lambda: ["t"],
+                        persistir_pendientes=lambda: True, retirar_pendientes=lambda n: ev3.append("retirar"),
+                        consolidar=lambda t: (ev3.append("consolidar"), True)[1],
+                        avisar=lambda t: parar.wait(5), plazo_aviso_s=0.3, imprimir=lambda m: None)
+    t0 = time.monotonic()
+    r = c.ejecutar("x")
+    dt = time.monotonic() - t0
+    parar.set()
+    prueba("el aviso hablado se cuelga: se acota a su plazo y se consolida igual", dt < 2.0 and "consolidar" in ev3, f"{dt:.2f} s; {ev3}")
+    c = cs.CierreSesion(volcar=lambda: (_ for _ in ()).throw(OSError("db bloqueada")), finalizar=lambda: ev3.append("fin2"),
+                        tomar_pendientes=lambda: [], persistir_pendientes=lambda: True, retirar_pendientes=lambda n: None,
+                        consolidar=lambda t: True, avisar=lambda t: None, imprimir=lambda m: None)
+    c.ejecutar("x")
+    prueba("si el volcado a SQLite falla, el cierre continúa y cierra la sesión", "fin2" in ev3, "")
+
+
+@con_entorno
+def pruebas_pendientes_persistencia(env: Entorno):
+    rag.notificar_actividad("[Usuario]: mi perro se llama Rocky\n[Chronnos]: Entendido")
+    rag.notificar_actividad("[Usuario]: vivo en Temuco\n[Chronnos]: Anotado")
+    prueba("notificar_actividad acumula los turnos en la cola", len(rag.tomar_turnos_pendientes()) == 2, "")
+    prueba("tomar_turnos_pendientes devuelve una COPIA (no retira nada)",
+           len(rag.tomar_turnos_pendientes()) == 2 and rag.tomar_turnos_pendientes() is not rag._turnos_pendientes, "")
+    prueba("persistir_turnos_pendientes escribe el archivo", rag.persistir_turnos_pendientes() and os.path.exists(rag.PENDIENTE_PATH), "")
+    crudo = Path(rag.PENDIENTE_PATH).read_text(encoding="utf-8")
+    prueba("el archivo de pendientes está CIFRADO (prefijo y sin texto plano)",
+           crudo.startswith(seg.PREFIX) and "Rocky" not in crudo and "Temuco" not in crudo, crudo[:30])
+    # «Reinicio»: la RAM se pierde, el disco no
+    rag._turnos_pendientes[:] = []
+    n = rag.cargar_turnos_pendientes_persistidos()
+    prueba("tras un reinicio se recuperan los 2 turnos en su orden original",
+           n == 2 and rag.tomar_turnos_pendientes()[0].startswith("[Usuario]: mi perro") and rag._pendientes_de_sesion_previa, str(n))
+    rag._funcion_llm_registrada = LLM_VACIO
+    t0 = time.monotonic()
+    ok = rag._ciclo_idle(env.reloj())   # sin esperar los 5 min de inactividad: son turnos heredados
+    prueba("turnos heredados: el idle worker los consolida al arrancar, sin esperar los 300 s de inactividad",
+           ok and not rag.tomar_turnos_pendientes() and not os.path.exists(rag.PENDIENTE_PATH) and time.monotonic() - t0 < 5,
+           "cola vacía y archivo borrado")
+
+
+@con_entorno
+def pruebas_idle_reloj_simulado(env: Entorno):
+    llamadas = []
+    rag._funcion_llm_registrada = lambda p: (llamadas.append(p), '{"perfil_updates": {}, "hechos": []}')[1]
+    rag.notificar_actividad("[Usuario]: hola\n[Chronnos]: buenas")
+    env.reloj.avanzar(299)
+    prueba("idle: a los 299 s de inactividad todavía no consolida", rag._ciclo_idle(env.reloj()) is False and not llamadas, "")
+    env.reloj.avanzar(2)
+    prueba("idle: a los 301 s de inactividad consolida y vacía la cola",
+           rag._ciclo_idle(env.reloj()) is True and len(llamadas) == 1 and not rag.tomar_turnos_pendientes(), f"{len(llamadas)} llamada(s)")
+
+    # Fallo del LLM: no se pierde nada y NO se reintenta cada 30 s (gastaría cuota): espera 300 s
+    fallos = []
+    rag._funcion_llm_registrada = lambda p: (fallos.append(p), "")[1]
+    rag.notificar_actividad("[Usuario]: otra cosa\n[Chronnos]: ok")
+    env.reloj.avanzar(301)
+    prueba("idle: el LLM devuelve vacío → los turnos se conservan", rag._ciclo_idle(env.reloj()) is False and len(rag.tomar_turnos_pendientes()) == 1, "")
+    env.reloj.avanzar(30)
+    rag._ciclo_idle(env.reloj())
+    prueba("idle: tras un fallo no reintenta a los 30 s (espera REINTENTO_CONSOLIDACION_S)", len(fallos) == 1, f"{len(fallos)} llamada(s)")
+    env.reloj.avanzar(rag.REINTENTO_CONSOLIDACION_S)
+    rag._ciclo_idle(env.reloj())
+    prueba("idle: pasada la espera sí reintenta", len(fallos) == 2, f"{len(fallos)} llamada(s)")
+
+
+@con_entorno
+def pruebas_turno_durante_consolidacion(env: Entorno):
+    def llm_que_recibe_un_turno_nuevo(prompt):
+        rag.notificar_actividad("[Usuario]: dato llegado DURANTE la consolidación\n[Chronnos]: ok")
+        return '{"perfil_updates": {}, "hechos": []}'
+    rag.notificar_actividad("[Usuario]: primero\n[Chronnos]: ok")
+    ok = rag.consolidar_turnos_pendientes(llm_que_recibe_un_turno_nuevo)
+    restantes = rag.tomar_turnos_pendientes()
+    prueba("un turno que llega mientras se consolida NO se pierde (antes el clear() lo borraba)",
+           ok and len(restantes) == 1 and "DURANTE" in restantes[0], str(restantes))
+
+
+@con_entorno
+def pruebas_cierre_integrado(env: Entorno):
+    """CierreSesion con las funciones reales de rag_memoria (cola, archivo cifrado y consolidación) y LLM simulado."""
+    def armar(llm):
+        ev = []
+        return cs.CierreSesion(
+            volcar=lambda: 0, finalizar=lambda: ev.append("finalizar"), tomar_pendientes=rag.tomar_turnos_pendientes,
+            persistir_pendientes=rag.persistir_turnos_pendientes, retirar_pendientes=rag.retirar_turnos_consumidos,
+            consolidar=lambda texto: rag.consolidar_sesion_cognitiva(texto, llm), avisar=lambda t: ev.append(t),
+            imprimir=lambda m: None), ev
+
+    rag.notificar_actividad("[Usuario]: quiero aprender guitarra\n[Chronnos]: genial")
+    c, ev = armar(LLM_VACIO)
+    r = c.ejecutar("Ctrl+C")
+    prueba("cierre real con LLM correcto: avisa «Guardando lo que hablamos...», consolida, vacía la cola y borra el archivo",
+           r["consolidado"] is True and cs.AVISO_GUARDANDO in ev and not rag.tomar_turnos_pendientes()
+           and not os.path.exists(rag.PENDIENTE_PATH), str(ev))
+
+    rag.notificar_actividad("[Usuario]: mi cumpleaños es en marzo\n[Chronnos]: anotado")
+    c, ev = armar(lambda p: "")
+    r = c.ejecutar("Ctrl+C")
+    prueba("cierre real con LLM caído: los turnos QUEDAN en el archivo cifrado",
+           r["consolidado"] is False and os.path.exists(rag.PENDIENTE_PATH), "")
+    rag._turnos_pendientes[:] = []
+    prueba("…y el siguiente arranque los recupera", rag.cargar_turnos_pendientes_persistidos() == 1
+           and "marzo" in rag.tomar_turnos_pendientes()[0], "")
+
+
+def pruebas_streaming_registro():
+    c = cerebro()
+    entregas = []
+    orig = (c.agregar_turno_asistente, c.notificar_actividad)
+    c.agregar_turno_asistente = lambda texto, *a, **k: entregas.append(("historial", texto))
+    c.notificar_actividad = lambda texto="": entregas.append(("cola", texto))
+    try:
+        def crudo():
+            yield "Hola Benjamin."
+            yield "Esto no se llega a entregar."
+        gen = c._verificar_stream("saluda", crudo(), None)
+        primera = next(gen)
+        gen.close()   # barge-in: el consumidor deja de leer y cierra
+        prueba("streaming cortado (barge-in): se registra SOLO lo entregado, en el historial y en la cola de consolidación",
+               primera == "Hola Benjamin." and ("historial", "Hola Benjamin.") in entregas
+               and ("cola", "[Usuario]: saluda\n[Chronnos]: Hola Benjamin.") in entregas, str(entregas))
+        entregas.clear()
+        gen = c._verificar_stream("otra", crudo(), None)
+        todo = list(gen)
+        prueba("streaming completo: se registra la respuesta completa una sola vez en la cola",
+               [e for e in entregas if e[0] == "cola"] == [("cola", "[Usuario]: otra\n[Chronnos]: Hola Benjamin. Esto no se llega a entregar.")]
+               and len(todo) == 2, str(entregas))
+    finally:
+        c.agregar_turno_asistente, c.notificar_actividad = orig
+
+
+def pruebas_main_fuente():
+    """main.py no se puede importar (ejecuta todo al cargarse): se verifica su estructura sobre el código fuente."""
+    src = (RAIZ / "main.py").read_text(encoding="utf-8")
+    cuerpo = src[src.index("def _manejar_sigint"):src.index("signal.signal(signal.SIGINT")]
+    prueba("Ctrl+C: _cerrar_memoria_sesion se llama ANTES de os._exit (antes salía sin consolidar)",
+           "_cerrar_memoria_sesion(" in cuerpo and cuerpo.index("_cerrar_memoria_sesion(") < cuerpo.rindex("os._exit(0)"), "")
+    prueba("Ctrl+C: un segundo Ctrl+C (cierre iniciado) sale de inmediato", "if cierre.iniciado:" in cuerpo, "")
+    prueba("los tres caminos de cierre usan el cierre único (voz, Ctrl+C y KeyboardInterrupt)",
+           src.count("_cerrar_memoria_sesion(") >= 4, f"{src.count('_cerrar_memoria_sesion(')} usos (1 definición + 3)")
+    prueba("main ya no pasa obtener_resumen_sesion() (un dict de telemetría) a la consolidación", "obtener_resumen_sesion" not in src, "")
+    i = src.index("hablar_stream(respuesta)")
+    prueba("main cierra el generador de streaming tras hablar_stream (finally)", "_cerrar_generador(respuesta)" in src[i:i + 200], "")
+    prueba("main no deja `except Exception: pass` en los caminos de cierre", "except Exception:\n        pass" not in cuerpo, "")
+
+
+def main():
+    for f in (pruebas_cierre_unico, pruebas_cierre_fallos, pruebas_pendientes_persistencia, pruebas_idle_reloj_simulado,
+              pruebas_turno_durante_consolidacion, pruebas_cierre_integrado, pruebas_streaming_registro, pruebas_main_fuente):
+        try:
+            f()
+        except Exception as e:   # se reporta como FALLA, nunca se silencia
+            prueba(f"{f.__name__} lanzó una excepción", False, f"{type(e).__name__}: {e}")
+    ancho = max(len(n) for n, _, _ in RESULTADOS)
+    for i, (n, ok, d) in enumerate(RESULTADOS, 1):
+        print(f"M-{i:02d} | {n:<{ancho}} | {'OK' if ok else 'FALLA'} | {d[:70]}")
+    malos = sum(1 for _, ok, _ in RESULTADOS if not ok)
+    print(f"\nResumen: OK={len(RESULTADOS) - malos}, FALLA={malos} (total {len(RESULTADOS)})")
+    sys.exit(1 if malos else 0)
+
+
+if __name__ == "__main__":
+    main()
