@@ -5,6 +5,21 @@ Uso:  .\\venv\\Scripts\\python.exe pruebas\\pruebas_memoria.py
 Aislamiento: cada prueba usa una carpeta temporal con su PROPIA clave maestra (DPAPI real, clave nueva) y las rutas de
 seguridad_memoria / rag_memoria / persistencia_sqlite apuntan a ella: no toca .chronnos ni la clave real de Benjamin.
 No necesita sentence-transformers: los embeddings son un hash determinista de palabras.
+
+Casos del plan (sección 7) -> grupos de pruebas:
+  1 cierre único (Ctrl+C, voz, normal) y aviso ............ pruebas_cierre_unico, pruebas_cierre_integrado, pruebas_main_fuente
+  2 LLM caído / plazo de 15 s -> persistido y al arrancar .. pruebas_cierre_fallos, pruebas_pendientes_persistencia, pruebas_extremo_a_extremo
+  3 turnos llegados durante la consolidación ................ pruebas_turno_durante_consolidacion
+  4 streaming cortado (barge-in) ............................ pruebas_streaming_registro, pruebas_turno_completo
+  5 timeout del RAG -> perfil + reglas + FTS ................ pruebas_respaldo_rapido
+  6 perfil y reglas en todos los proveedores ................ pruebas_prompt_todos_los_proveedores, pruebas_turno_completo
+  7 recordar_dato_usuario (literal, 60 %, topes) ............ pruebas_limpieza_frase, pruebas_recordar_literal, pruebas_recordar_validado
+  8 olvido: sí / no / otra / TTL / autoconfirmación ........ pruebas_olvidar_confirmacion, pruebas_turno_completo
+  9 olvidar no esconde turnos que solo comparten palabras .. pruebas_olvidos_historial, pruebas_migracion_y_olvido_evidencia
+ 10 consolidación: evidencia, alta/baja, promoción, perfil .. pruebas_consolidacion_validacion, pruebas_consolidacion_perfil
+ 11 generar_texto_ligero: nunca la ruta COMPLEJA ............ pruebas_texto_ligero
+ 12 PERFIL_DEFAULT intacto .................................. pruebas_perfil_por_defecto
+ Además: rendimiento (DPAPI, almacén una vez, precalentado), perfil antiguo/ilegible, ReAct directo, extremo a extremo.
 """
 import hashlib
 import os
@@ -1048,6 +1063,103 @@ def pruebas_texto_ligero():
            "generar_texto_ligero(prompt, INSTRUCCION_SISTEMA_CONSOLIDACION)" in cuerpo and "generar_con_respaldo" not in src, "")
 
 
+# ---------------------------------------------------------------------------------------------- commit 7: extremo a extremo
+def _reiniciar_proceso_simulado():
+    """Lo que se pierde al cerrar el proceso: RAM (cola, cachés, índice FTS, clave cargada). El disco se conserva."""
+    rag._turnos_pendientes[:] = []
+    rag._perfil_cache = rag._bloque_usuario_cache = None
+    rag._almacen_listo, rag._fts5_conn, rag._fts5_poblado = False, None, False
+    rag._pendientes_de_sesion_previa = False
+    seg._FERNET = None
+
+
+@con_entorno
+def pruebas_extremo_a_extremo(env: Entorno):
+    """La verificación manual del plan, sin voz ni red: regla + dato personal -> Ctrl+C -> reabrir -> preguntar."""
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    c = cerebro()
+    # Sesión 1
+    with _Frase("Chronnos, me llamo Benjamín"):
+        c.recordar_dato_usuario("nombre", "Benjamín")
+    with _Frase("Chronnos, cada vez que te pida música, ábrela en YouTube"):
+        c.recordar_dato_usuario("regla", "Abrir YouTube cuando pida música")
+    rag.notificar_actividad("[Usuario]: mi perro se llama Rocky y es un labrador\n[Chronnos]: ¡Qué lindo!")
+    llm = _llm_json({"perfil_updates": {}, "hechos": [_hecho("El usuario tiene un perro labrador llamado Rocky",
+                                                             "mi perro se llama Rocky y es un labrador", "alta", 4)]})
+    cierre = cs.CierreSesion(volcar=lambda: 0, finalizar=lambda: None, tomar_pendientes=rag.tomar_turnos_pendientes,
+                             persistir_pendientes=rag.persistir_turnos_pendientes,
+                             retirar_pendientes=rag.retirar_turnos_consumidos,
+                             consolidar=lambda texto: rag.consolidar_sesion_cognitiva(texto, llm),
+                             avisar=lambda t: None, imprimir=lambda m: None)
+    r = cierre.ejecutar("Ctrl+C")
+    # Reinicio
+    _reiniciar_proceso_simulado()
+    seg.inicializar_seguridad()
+    rag._inicializar_almacen()
+    bloque = c._bloque_usuario_y_memoria()
+    prueba("E2E: tras Ctrl+C y reinicio, el prompt sabe el nombre y la regla (sin depender del RAG)",
+           r["consolidado"] and "Nombre: Benjamín" in bloque and "cada vez que te pida música, ábrela en YouTube" in bloque,
+           bloque.replace("\n", " | ")[:70])
+    prueba("E2E: el dato contado en la conversación (consolidado al cerrar) se recupera tras reiniciar",
+           "Rocky" in rag.formatear_memoria_para_prompt("¿cómo se llama mi perro?"), "")
+    prueba("E2E: «¿qué recuerdas de mí?» lista nombre, regla y dato",
+           all(s in c.listar_memoria() for s in ("Benjamín", "ábrela en YouTube", "Rocky")), "")
+
+    # Sesión 2 con el LLM caído al cerrar: lo dicho sobrevive en disco y se consolida al arrancar la sesión 3.
+    rag.notificar_actividad("[Usuario]: trabajo como profesor de historia\n[Chronnos]: Interesante.")
+    cierre2 = cs.CierreSesion(volcar=lambda: 0, finalizar=lambda: None, tomar_pendientes=rag.tomar_turnos_pendientes,
+                              persistir_pendientes=rag.persistir_turnos_pendientes,
+                              retirar_pendientes=rag.retirar_turnos_consumidos,
+                              consolidar=lambda texto: rag.consolidar_sesion_cognitiva(texto, lambda p: ""),
+                              avisar=lambda t: None, imprimir=lambda m: None)
+    cierre2.ejecutar("Ctrl+C")
+    _reiniciar_proceso_simulado()
+    seg.inicializar_seguridad()
+    rag._inicializar_almacen()
+    rag.cargar_turnos_pendientes_persistidos()
+    rag._funcion_llm_registrada = _llm_json({"perfil_updates": {}, "hechos": [
+        _hecho("El usuario trabaja como profesor de historia", "trabajo como profesor de historia", "alta", 4)]})
+    rag._ciclo_idle(env.reloj())
+    prueba("E2E: con el LLM caído al cerrar, lo dicho se consolida al arrancar la sesión siguiente",
+           "profesor" in rag.formatear_memoria_para_prompt("¿en qué trabajo?") and not os.path.exists(rag.PENDIENTE_PATH), "")
+
+
+@con_entorno
+def pruebas_turno_completo(env: Entorno):
+    """Un turno entero por procesar_respuesta, sin red: Gemini falso en streaming y cuota en carpeta temporal."""
+    from types import SimpleNamespace
+    import contextlib
+    import io
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    rag.recordar_dato("nombre", "Benjamín")
+    rag.recordar_dato("regla", "cada vez que te pida música, ábrela en YouTube")
+    with _CerebroAislado() as ca, contextlib.redirect_stdout(io.StringIO()):
+        c = ca.c
+        capturas, llm = [], []
+
+        def stream(**kw):
+            capturas.append(kw)
+            return iter([SimpleNamespace(text="Te recomiendo jazz suave.", function_calls=None)])
+        c.client_gemini = SimpleNamespace(models=SimpleNamespace(generate_content_stream=stream,
+                                                                  generate_content=lambda **kw: llm.append(kw)))
+        texto = " ".join(c.procesar_respuesta("¿qué música me recomiendas para estudiar?"))
+        instruccion = getattr(capturas[0]["config"], "system_instruction", "") if capturas else ""
+        prueba("turno completo en streaming: el system_instruction lleva nombre y reglas (una sola vez)",
+               "Nombre: Benjamín" in instruccion and instruccion.count("[REGLAS PERMANENTES DEL USUARIO]") == 1, "")
+        prueba("turno completo en streaming: la respuesta queda en la cola de consolidación con su texto final",
+               rag.tomar_turnos_pendientes()[-1:] == ["[Usuario]: ¿qué música me recomiendas para estudiar?\n[Chronnos]: Te recomiendo jazz suave."]
+               and texto == "Te recomiendo jazz suave.", str(rag.tomar_turnos_pendientes()[-1:])[:70])
+
+        c._olvido_pendiente = None
+        c.olvidar_hecho("la regla 1")
+        capturas.clear()
+        r = c.procesar_respuesta("sí")
+        prueba("turno completo: con un olvido pendiente, «sí» se resuelve ANTES del LLM (0 peticiones) y borra la regla",
+               r == "Listo, ya lo olvidé." and not capturas and not llm and rag.cargar_perfil()["reglas_permanentes"] == [], str(r))
+
+
 def main():
     for f in (pruebas_cierre_unico, pruebas_cierre_fallos, pruebas_pendientes_persistencia, pruebas_idle_reloj_simulado,
               pruebas_turno_durante_consolidacion, pruebas_cierre_integrado, pruebas_streaming_registro, pruebas_main_fuente,
@@ -1057,7 +1169,7 @@ def main():
               pruebas_perfil_robusto, pruebas_react_memoria,
               pruebas_listar, pruebas_olvidar_confirmacion, pruebas_olvidos_historial,
               pruebas_consolidacion_validacion, pruebas_consolidacion_perfil, pruebas_migracion_y_olvido_evidencia,
-              pruebas_texto_ligero):
+              pruebas_texto_ligero, pruebas_extremo_a_extremo, pruebas_turno_completo):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia
