@@ -657,13 +657,163 @@ def pruebas_react_memoria():
            and 'elif fn == "recordar_dato_usuario"' in src, "")
 
 
+# ---------------------------------------------------------------------------------------------- commit 5: listar y olvidar
+class _EstadoOlvido:
+    """Reloj simulado para el olvido pendiente de cerebro; restaura todo al salir."""
+    def __enter__(self):
+        self.c = cerebro()
+        self.reloj = Reloj()
+        self.antes = (self.c._reloj_olvido, self.c._olvido_pendiente, self.c._olvido_autorizado_ts)
+        self.c._reloj_olvido, self.c._olvido_pendiente, self.c._olvido_autorizado_ts = self.reloj, None, 0.0
+        return self
+
+    def __exit__(self, *exc):
+        self.c._reloj_olvido, self.c._olvido_pendiente, self.c._olvido_autorizado_ts = self.antes
+
+
+def _poblar_memoria(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    rag.recordar_dato("nombre", "Benjamín")
+    rag.recordar_dato("regla", "cada vez que te pida música, ábrela en YouTube")
+    rag.recordar_dato("regla", "de ahora en adelante háblame de tú")
+    rag.recordar_dato("preferencia", "me gusta que me respondas corto")
+    id_aguila = rag.indexar_hecho("mi proyecto se llama Juego de Águila", "semantica", 3.0)
+    id_rocky = rag.indexar_hecho("El usuario tiene un perro llamado Rocky", "semantica", 4.0)
+    return id_aguila, id_rocky
+
+
+@con_entorno
+def pruebas_listar(env: Entorno):
+    c = cerebro()
+    prueba("listar_memoria con la memoria vacía lo dice", c.listar_memoria() == "Todavía no tengo nada guardado sobre ti.", "")
+    _poblar_memoria(env)
+    texto = c.listar_memoria()
+    prueba("listar_memoria dice nombre, reglas, preferencias y datos, NUMERADOS para poder olvidarlos",
+           all(s in texto for s in ("Te llamas Benjamín", "Regla 1: cada vez que te pida música", "regla 2: de ahora en adelante",
+                                    "Preferencia 1: me gusta", "Dato 1: El usuario tiene un perro llamado Rocky", "olvida la regla 1")),
+           texto[:70])
+    prueba("listar_memoria no usa símbolos que el TTS leería (sin markdown ni viñetas)", not re.search(r"[*#`•]|^\s*-", texto), "")
+
+
+@con_entorno
+def pruebas_olvidar_confirmacion(env: Entorno):
+    id_aguila, _ = _poblar_memoria(env)
+    with _EstadoOlvido() as eo:
+        c = eo.c
+        pregunta = c.olvidar_hecho("la regla 2")
+        prueba("olvidar_hecho por número NO borra: pregunta con el texto exacto y deja el olvido pendiente",
+               "de ahora en adelante háblame de tú" in pregunta and pregunta.endswith("Di sí o no.")
+               and len(rag.cargar_perfil()["reglas_permanentes"]) == 2, pregunta)
+        r = c._enrutar_olvido_pendiente("sí")
+        reglas = [x["texto"] for x in rag.cargar_perfil()["reglas_permanentes"]]
+        prueba("el usuario dice «sí»: se borra la regla 2 y solo esa", r == "Listo, ya lo olvidé." and reglas == ["cada vez que te pida música, ábrela en YouTube"], r)
+        prueba("la regla olvidada pasa a la lista de olvidos (texto completo)",
+               any(o["texto"] == "de ahora en adelante háblame de tú" for o in rag.cargar_perfil()["olvidos"]), "")
+
+        pregunta = c.olvidar_hecho("lo del proyecto juego de águila")
+        r = c._enrutar_olvido_pendiente("no")
+        prueba("olvidar por texto + «no»: se cancela y el hecho sigue",
+               "Juego de Águila" in pregunta and r == "De acuerdo, no lo olvido." and rag.buscar_hechos_por_texto("proyecto Águila"), pregunta)
+        c.olvidar_hecho("lo del proyecto juego de águila")
+        r = c._enrutar_olvido_pendiente("Chronnos, sí, olvídalo")
+        prueba("olvidar por texto + «sí, olvídalo»: DELETE real del hecho (BD y FTS)",
+               r == "Listo, ya lo olvidé." and not rag.buscar_hechos_por_texto("proyecto Águila")
+               and rag._borrar_hecho(id_aguila) is None, r)
+
+        c.olvidar_hecho("dato 1")
+        r = c._enrutar_olvido_pendiente("pon música de los Beatles en YouTube")
+        prueba("otra frase cualquiera: se cancela el olvido pendiente y la frase sigue su camino normal (None)",
+               r is None and c._olvido_pendiente is None and rag.buscar_hechos_por_texto("perro Rocky"), str(r))
+        c.olvidar_hecho("dato 1")
+        eo.reloj.avanzar(c.TTL_OLVIDO_S + 1)
+        r = c._enrutar_olvido_pendiente("sí")
+        prueba(f"pasados {c.TTL_OLVIDO_S:.0f} s sin respuesta el olvido caduca: un «sí» tardío no borra nada",
+               r is None and rag.buscar_hechos_por_texto("perro Rocky"), str(r))
+        c.olvidar_hecho("dato 1")
+        r = c._enrutar_olvido_pendiente("sí, bueno, no, mejor no")
+        prueba("respuesta con negación: gana el «no» (ante la duda nunca se borra)", r == "De acuerdo, no lo olvido." and rag.buscar_hechos_por_texto("perro Rocky"), str(r))
+        c.olvidar_hecho("dato 1")
+        r = c._enrutar_olvido_pendiente("sí pero antes dime qué hora es ahora mismo")
+        prueba("frase larga que contiene «sí»: no se toma como confirmación", r is None and rag.buscar_hechos_por_texto("perro Rocky"), str(r))
+
+        c.olvidar_hecho("dato 1")
+        r = c._ejecutar_olvido_autorizado()   # lo que haría un modelo que intentara confirmar por su cuenta
+        prueba("sin la frase del usuario no hay autorización: el borrado se rechaza aunque haya un olvido pendiente",
+               r.startswith("No borré nada") and rag.buscar_hechos_por_texto("perro Rocky"), r)
+        llamadas = []
+        orig = c.generar_con_respaldo
+        c.generar_con_respaldo = lambda cont, conf: (llamadas.append(1), c.RespuestaFalsa("Ya lo olvidé."))[1]
+        try:
+            resp = c.RespuestaFalsa("")
+            resp.function_calls = [c.LectorFunctionCall("olvidar_hecho", {"referencia": "dato 1"}),
+                                   c.LectorFunctionCall("olvidar_hecho", {"referencia": "dato 1"})]
+            texto = c._ejecutar_react("olvida lo de mi perro", resp, None)
+        finally:
+            c.generar_con_respaldo = orig
+        prueba("el modelo llama olvidar_hecho dos veces: solo se PREGUNTA (sin otra petición al LLM) y nada se borra",
+               texto.endswith("Di sí o no.") and texto.count("Di sí o no.") == 1 and not llamadas
+               and rag.buscar_hechos_por_texto("perro Rocky"), texto[:60])
+        c._olvido_pendiente = None
+
+        r = c.olvidar_hecho("la regla 7")
+        prueba("número inexistente: lo dice y no deja nada pendiente", "No tengo regla número 7" in r and c._olvido_pendiente is None, r)
+        r = c.olvidar_hecho("lo de mi gato Garfield")
+        prueba("algo que no está en la memoria: lo dice y no deja nada pendiente", r.startswith("No encontré") and c._olvido_pendiente is None, r[:60])
+        c.olvidar_hecho("mi nombre")
+        c._enrutar_olvido_pendiente("sí")
+        prueba("olvidar «mi nombre» con confirmación: el nombre queda vacío", rag.cargar_perfil()["identidad"]["nombre"] == "", "")
+    prueba("afirmar «ya lo olvidé» sin olvidar_hecho en el turno se detecta como imitación",
+           c._detectar_imitacion("olvida eso", "Listo, ya lo olvidé.", (), False) is not None, "")
+    prueba("«olvidé decirte...» NO es una afirmación de borrado de memoria",
+           c._detectar_imitacion("hola", "Perdón, olvidé decirte que mañana llueve.", (), False) is None, "")
+
+
+@con_entorno
+def pruebas_olvidos_historial(env: Entorno):
+    """Caso 9 del plan: olvidar un hecho filtra por el texto COMPLETO, nunca por palabras sueltas."""
+    id_aguila, _ = _poblar_memoria(env)
+    rag.sincronizar_turnos_fts([
+        {"id_turno": 901, "rol": "user", "texto": "Chronnos, mi proyecto se llama Juego de Águila, anótalo"},
+        {"id_turno": 902, "rol": "user", "texto": "abre el juego de ajedrez en el navegador"},
+        {"id_turno": 903, "rol": "user", "texto": "quiero jugar al juego del proyecto de mi amigo"},
+    ])
+    rag.olvidar_elemento("hecho", id_aguila)
+    textos = {r["contenido"] for r in rag.buscar_fts("juego proyecto ajedrez jugar amigo navegador", limite=20)}
+    prueba("tras olvidar el hecho, el turno que lo contenía COMPLETO ya no aparece en la búsqueda",
+           not any("Juego de Águila" in t for t in textos), str(sorted(textos))[:70])
+    prueba("los turnos que solo comparten palabras («juego», «proyecto») siguen visibles",
+           "abre el juego de ajedrez en el navegador" in textos and "quiero jugar al juego del proyecto de mi amigo" in textos, "")
+    rag.sincronizar_turnos_fts([{"id_turno": 904, "rol": "user", "texto": "te repito: mi proyecto se llama juego de aguila"}])
+    prueba("un turno nuevo con el texto olvidado (sin tildes ni mayúsculas) tampoco entra al índice",
+           not any("aguila" in r["contenido"].lower() for r in rag.buscar_fts("aguila", limite=20)), "")
+    perfil = rag.cargar_perfil()
+    prueba(f"un texto de menos de {rag.MIN_CARACTERES_OLVIDO} caracteres no entra a la lista de olvidos",
+           rag._agregar_olvido_en(perfil, "Rocky") is False and rag._agregar_olvido_en(perfil, "Juego") is False, "")
+
+    # Reinicio: el índice FTS se repuebla desde la tabla `turnos` (cifrada) y los olvidos se vuelven a aplicar.
+    conn = rag._obtener_conexion_db()
+    with conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS turnos (id_turno INTEGER PRIMARY KEY, rol TEXT, texto TEXT);")
+        conn.executemany("INSERT INTO turnos (id_turno, rol, texto) VALUES (?, 'user', ?);",
+                         [(1, seg.cifrar_texto("Chronnos, mi proyecto se llama Juego de Águila, anótalo")),
+                          (2, seg.cifrar_texto("abre el juego de ajedrez en el navegador"))])
+    conn.close()
+    rag._almacen_listo, rag._fts5_conn, rag._fts5_poblado = False, None, False
+    rag._inicializar_almacen()
+    textos = {r["contenido"] for r in rag.buscar_fts("juego ajedrez proyecto", limite=20)}
+    prueba("tras reiniciar, el historial repoblado tampoco trae el turno olvidado (la tabla `turnos` no se toca)",
+           "abre el juego de ajedrez en el navegador" in textos and not any("Águila" in t for t in textos), str(sorted(textos))[:70])
+
+
 def main():
     for f in (pruebas_cierre_unico, pruebas_cierre_fallos, pruebas_pendientes_persistencia, pruebas_idle_reloj_simulado,
               pruebas_turno_durante_consolidacion, pruebas_cierre_integrado, pruebas_streaming_registro, pruebas_main_fuente,
               pruebas_seguridad_idempotente, pruebas_almacen_una_vez, pruebas_precalentamiento, pruebas_respaldo_rapido,
               pruebas_perfil_por_defecto, pruebas_main_arranque_fuente,
               pruebas_limpieza_frase, pruebas_recordar_literal, pruebas_recordar_validado, pruebas_prompt_todos_los_proveedores,
-              pruebas_perfil_robusto, pruebas_react_memoria):
+              pruebas_perfil_robusto, pruebas_react_memoria,
+              pruebas_listar, pruebas_olvidar_confirmacion, pruebas_olvidos_historial):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia

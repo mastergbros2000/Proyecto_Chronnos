@@ -206,6 +206,9 @@ PROMPT_SISTEMA_BASE = (
     "(«cada vez que te pida X, haz Y», «de ahora en adelante...», «recuerda que...»), guárdalo AL INSTANTE con "
     "'recordar_dato_usuario'. Nunca afirmes que recordaste o guardaste algo si la herramienta no lo confirmó. "
     "El usuario es otra persona distinta de ti: tú eres Chronnos.\n"
+    "10. Si el usuario pregunta qué recuerdas o qué sabes de él, usa 'listar_memoria'. Si pide olvidar o borrar algo de "
+    "tu memoria, usa 'olvidar_hecho': el sistema le pide confirmación y solo su respuesta lo borra. Nunca afirmes que "
+    "olvidaste o borraste un recuerdo: eso lo confirma el sistema.\n"
 )
 
 # Órdenes de ciclo de vida solicitadas por el LLM; main.py las consume tras procesar_respuesta().
@@ -248,6 +251,9 @@ from rag_memoria import (
     bloque_memoria_rapido,
     bloque_perfil_y_reglas,
     recordar_dato,
+    listar_memoria as _rag_listar_memoria,
+    olvidar_elemento,
+    buscar_hechos_por_texto,
     registrar_uso_herramienta,
     notificar_actividad,
     inicializar_rag
@@ -368,6 +374,170 @@ def recordar_dato_usuario(tipo: str, contenido: str) -> str:
         print(f"[Memoria: error al guardar {tipo_l}: {type(e).__name__}: {e}]")
         return "No lo guardé: hubo un error al escribir en la memoria."
 
+# ---------------------------------------------------------------------------------------------------------------
+# Listar y olvidar. Mismo criterio que el descarte de cambios: olvidar_hecho NUNCA borra; deja un borrado pendiente y
+# pregunta. Solo la frase REAL siguiente del usuario, clasificada por código (_enrutar_olvido_pendiente, antes del LLM),
+# autoriza el borrado. El modelo no tiene ninguna herramienta para confirmarlo.
+# ---------------------------------------------------------------------------------------------------------------
+TTL_OLVIDO_S = 60.0
+_AUTORIZACION_OLVIDO_TTL_S = 5.0
+_reloj_olvido = time.time           # inyectable en pruebas
+_olvido_pendiente: dict | None = None   # {"tipo", "id", "texto", "creado"}
+_olvido_autorizado_ts = 0.0
+_NUMEROS_PALABRA = {"uno": 1, "una": 1, "primera": 1, "primero": 1, "dos": 2, "segunda": 2, "segundo": 2, "tres": 3,
+                    "tercera": 3, "tercero": 3, "cuatro": 4, "cinco": 5, "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10}
+_RE_REFERENCIA_NUMERO = re.compile(
+    r"\b(regla|preferencia|dato|hecho)\s+(?:n[uú]mero\s+)?(\d+|" + "|".join(_NUMEROS_PALABRA) + r")\b", re.IGNORECASE)
+_PALABRAS_DE_ORDEN_OLVIDO = {"olvida", "olvidar", "olvidalo", "olvidala", "olvides", "borra", "borrar", "borralo", "elimina",
+                             "eliminar", "quita", "quitar", "regla", "preferencia", "dato", "hecho", "recuerdo", "memoria"}
+_SI_OLVIDO = {"si", "claro", "confirmo", "dale", "hazlo", "olvidalo", "olvidala", "borralo", "borrala", "adelante",
+              "exacto", "correcto", "ok", "vale", "afirmativo"}
+_NO_OLVIDO = {"no", "cancela", "cancelar", "cancelalo", "dejalo", "dejala", "espera", "nunca", "nada"}
+
+def _clasificar_si_no(texto: str) -> str | None:
+    """'si' | 'no' | None (otra cosa). Frase corta (≤5 palabras sin la palabra de activación). Ante cualquier señal de
+    negación gana el 'no': ante la duda NUNCA se borra."""
+    palabras = _palabras_normalizadas(_limpiar_frase_usuario(texto))
+    if not palabras or len(palabras) > 5:
+        return None
+    if any(p in _NO_OLVIDO for p in palabras) or "mejor no" in " ".join(palabras):
+        return "no"
+    if any(p in _SI_OLVIDO for p in palabras) or " ".join(palabras) in ("por supuesto", "si por favor"):
+        return "si"
+    return None
+
+def autorizar_olvido_por_usuario() -> None:
+    """Registra que el USUARIO acaba de confirmar el olvido pendiente (un solo uso, válido unos segundos)."""
+    global _olvido_autorizado_ts
+    _olvido_autorizado_ts = _reloj_olvido()
+
+def _consumir_autorizacion_olvido() -> bool:
+    global _olvido_autorizado_ts
+    ok = _olvido_autorizado_ts > 0 and _reloj_olvido() - _olvido_autorizado_ts <= _AUTORIZACION_OLVIDO_TTL_S
+    _olvido_autorizado_ts = 0.0
+    return ok
+
+def _ejecutar_olvido_autorizado() -> str:
+    """Borra el elemento pendiente SOLO con la autorización del usuario recién concedida. Sin ella, no hace nada."""
+    global _olvido_pendiente
+    pendiente = _olvido_pendiente
+    if not _consumir_autorizacion_olvido() or pendiente is None:
+        print("[Memoria: intento de olvido sin confirmación del usuario; no se borra nada]")
+        return "No borré nada: el usuario no lo confirmó."
+    _olvido_pendiente = None
+    try:
+        res = olvidar_elemento(pendiente["tipo"], pendiente["id"])
+    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as e:
+        print(f"[Memoria: error al olvidar {pendiente}: {type(e).__name__}: {e}]")
+        return "No pude olvidarlo: hubo un error al escribir en la memoria."
+    if not res["ok"]:
+        return "Eso ya no estaba en mi memoria."
+    return "Listo, ya lo olvidé."
+
+def _enrutar_olvido_pendiente(comando: str) -> str | None:
+    """Con un olvido pendiente, la frase siguiente del usuario se resuelve aquí, ANTES del LLM:
+    sí -> se autoriza y se borra; no -> se cancela; otra cosa (o pasado el TTL) -> se cancela y la frase sigue su
+    camino normal (devuelve None). Sin pendiente devuelve None."""
+    global _olvido_pendiente
+    pendiente = _olvido_pendiente
+    if pendiente is None:
+        return None
+    if _reloj_olvido() - pendiente["creado"] > TTL_OLVIDO_S:
+        print("[Memoria: el olvido pendiente caducó sin respuesta; no se borra nada]")
+        _olvido_pendiente = None
+        return None
+    decision = _clasificar_si_no(comando)
+    if decision == "si":
+        autorizar_olvido_por_usuario()   # única fuente de autorización: la frase real del usuario
+        return _ejecutar_olvido_autorizado()
+    _olvido_pendiente = None
+    if decision == "no":
+        return "De acuerdo, no lo olvido."
+    print("[Memoria: la respuesta no fue sí ni no; se cancela el olvido pendiente]")
+    return None
+
+def _candidatos_memoria(datos: dict) -> list[tuple[str, object, str]]:
+    """(tipo, id, texto) de todo lo que se puede olvidar, en el MISMO orden que lee listar_memoria."""
+    c = [("regla", r["id"], r["texto"]) for r in datos["reglas"]]
+    c += [("preferencia", p["id"], p["texto"]) for p in datos["preferencias"]]
+    c += [("hecho", h["id"], h["contenido"]) for h in datos["hechos"]]
+    return c
+
+def _resolver_referencia_olvido(referencia: str) -> tuple[tuple | None, str]:
+    """Encuentra qué quiere olvidar el usuario: por número de la lista («regla 2», «dato tres»), por nombre/trato o
+    por la mejor coincidencia de texto. Devuelve ((tipo, id, texto) | None, mensaje si no se pudo)."""
+    datos = _rag_listar_memoria()
+    norm = " ".join(_palabras_normalizadas(referencia))
+    m = _RE_REFERENCIA_NUMERO.search(_sin_tildes(referencia.lower()))
+    if m:
+        tipo = {"dato": "hecho"}.get(m.group(1).lower(), m.group(1).lower())
+        n = int(m.group(2)) if m.group(2).isdigit() else _NUMEROS_PALABRA[m.group(2).lower()]
+        lista = [x for x in _candidatos_memoria(datos) if x[0] == tipo]
+        if 1 <= n <= len(lista):
+            return lista[n - 1], ""
+        return None, f"No tengo {m.group(1).lower()} número {n}. Pregúntame qué recuerdo de ti para ver la lista."
+    if re.search(r"\b(?:mi nombre|como me llamo)\b", norm) and datos["nombre"]:
+        return ("nombre", None, datos["nombre"]), ""
+    if re.search(r"\b(?:el trato|como me tratas)\b", norm) and datos["trato"]:
+        return ("trato", None, datos["trato"]), ""
+    util = " ".join(p for p in norm.split() if p not in _PALABRAS_DE_ORDEN_OLVIDO)
+    if not util:
+        return None, "¿Qué quieres que olvide? Dímelo con tus palabras o por su número de la lista."
+    candidatos = _candidatos_memoria(datos)
+    ids_hechos = {x[1] for x in candidatos if x[0] == "hecho"}
+    candidatos += [("hecho", h["id"], h["contenido"]) for h in buscar_hechos_por_texto(util) if h["id"] not in ids_hechos]
+    if re.search(r"\bregla", norm):
+        candidatos = [x for x in candidatos if x[0] == "regla"] or candidatos
+    elif re.search(r"\bpreferencia", norm):
+        candidatos = [x for x in candidatos if x[0] == "preferencia"] or candidatos
+    puntuados = sorted(((_cobertura_en_frase(util, x[2]), i, x) for i, x in enumerate(candidatos)), key=lambda t: (-t[0], t[1]))
+    if not puntuados or puntuados[0][0] < 0.5:
+        return None, "No encontré eso en mi memoria. Pregúntame qué recuerdo de ti y dime el número de lo que quieres olvidar."
+    if len(puntuados) > 1 and puntuados[1][0] == puntuados[0][0]:
+        return None, (f"Hay más de una coincidencia: {puntuados[0][2][2]}, o {puntuados[1][2][2]}. "
+                      "Dime cuál, por ejemplo con su número de la lista.")
+    return puntuados[0][2], ""
+
+def listar_memoria() -> str:
+    """Dice lo que Chronnos recuerda del usuario: su nombre, sus reglas permanentes, sus preferencias y otros datos guardados, numerados para poder olvidarlos. Úsala cuando el usuario pregunte qué recuerdas o qué sabes de él."""
+    try:
+        datos = _rag_listar_memoria()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as e:
+        print(f"[Memoria: error al listar: {type(e).__name__}: {e}]")
+        return "No pude leer mi memoria en este momento."
+    partes = []
+    if datos["nombre"]:
+        partes.append(f"Te llamas {datos['nombre']}.")
+    if datos["trato"]:
+        partes.append(f"Te trato de {datos['trato']}.")
+    for titulo, clave, campo, etiqueta in (("Tus reglas permanentes", "reglas", "texto", "regla"),
+                                           ("Tus preferencias", "preferencias", "texto", "preferencia"),
+                                           ("Otros datos que recuerdo", "hechos", "contenido", "dato")):
+        if datos[clave]:
+            elementos = ". ".join(f"{etiqueta} {i}: {x[campo].rstrip('.')}" for i, x in enumerate(datos[clave], 1))
+            partes.append(f"{titulo}. {elementos[0].upper()}{elementos[1:]}.")
+    if datos["total_hechos"] > len(datos["hechos"]):
+        partes.append(f"Y tengo {datos['total_hechos'] - len(datos['hechos'])} datos más guardados.")
+    if not partes:
+        return "Todavía no tengo nada guardado sobre ti."
+    return " ".join(partes) + " Si quieres que olvide algo, dime por ejemplo: olvida la regla 1."
+
+def olvidar_hecho(referencia: str) -> str:
+    """Pide olvidar algo de la memoria de Chronnos. 'referencia': lo que el usuario quiere que olvides, con sus palabras o por su número en la lista ('regla 2', 'dato 3', 'mi nombre'). NO borra nada por sí sola: el sistema le pregunta al usuario si lo confirma y solo su respuesta lo borra."""
+    global _olvido_pendiente
+    ref = (referencia or "").strip() or _limpiar_frase_usuario(_frase_usuario_actual)
+    try:
+        elegido, mensaje = _resolver_referencia_olvido(ref)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as e:
+        print(f"[Memoria: error al buscar qué olvidar: {type(e).__name__}: {e}]")
+        return "No pude revisar mi memoria en este momento."
+    if elegido is None:
+        _olvido_pendiente = None
+        return mensaje
+    tipo, id_elemento, texto = elegido
+    _olvido_pendiente = {"tipo": tipo, "id": id_elemento, "texto": texto, "creado": _reloj_olvido()}
+    return f"¿Quieres que olvide esto: {texto.rstrip('.')}? Di sí o no."
+
 class RespuestaFalsa:
     def __init__(self, mensaje):
         self.text = mensaje
@@ -413,7 +583,9 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "capturar_pantalla", "description": "Toma una captura de la pantalla completa del sistema para análisis visual.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "apagar_chronnos", "description": "Apaga y cierra el programa Chronnos (este asistente) guardando su memoria. NO apaga ni reinicia el computador. Úsala ante 'apagar sistema', 'apágate', 'desconéctate'.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "entrar_en_reposo", "description": "Pone a Chronnos en reposo esperando la palabra de activación; el programa sigue abierto. Úsala cuando el usuario diga que descanses o te quedes en segundo plano.", "parameters": {"type": "object", "properties": {}}}},
-        {"type": "function", "function": {"name": "recordar_dato_usuario", "description": "Guarda AL INSTANTE algo que el usuario quiere que recuerdes siempre: su nombre, cómo quiere que lo trates, una preferencia, una regla permanente («cada vez que te pida X, haz Y», «de ahora en adelante...») u otro dato personal duradero. Para 'regla' y 'preferencia' el sistema guarda la frase exacta del usuario.", "parameters": {"type": "object", "properties": {"tipo": {"type": "string", "enum": ["nombre", "trato", "preferencia", "regla", "dato"], "description": "Qué se guarda."}, "contenido": {"type": "string", "description": "El nombre, el trato o el dato, en una frase corta."}}, "required": ["tipo", "contenido"]}}}
+        {"type": "function", "function": {"name": "recordar_dato_usuario", "description": "Guarda AL INSTANTE algo que el usuario quiere que recuerdes siempre: su nombre, cómo quiere que lo trates, una preferencia, una regla permanente («cada vez que te pida X, haz Y», «de ahora en adelante...») u otro dato personal duradero. Para 'regla' y 'preferencia' el sistema guarda la frase exacta del usuario.", "parameters": {"type": "object", "properties": {"tipo": {"type": "string", "enum": ["nombre", "trato", "preferencia", "regla", "dato"], "description": "Qué se guarda."}, "contenido": {"type": "string", "description": "El nombre, el trato o el dato, en una frase corta."}}, "required": ["tipo", "contenido"]}}},
+        {"type": "function", "function": {"name": "listar_memoria", "description": "Dice lo que Chronnos recuerda del usuario (nombre, reglas permanentes, preferencias y otros datos), numerado para poder olvidarlo. Úsala cuando pregunte qué recuerdas o qué sabes de él.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "olvidar_hecho", "description": "Pide olvidar algo de la memoria. NO borra nada por sí sola: el sistema le pregunta al usuario si lo confirma y solo su respuesta lo borra.", "parameters": {"type": "object", "properties": {"referencia": {"type": "string", "description": "Lo que el usuario quiere que olvides, con sus palabras o por su número en la lista ('regla 2', 'dato 3', 'mi nombre')."}}, "required": ["referencia"]}}}
     ]
 
 class LectorFunctionCall:
@@ -629,13 +801,13 @@ DIAGNOSTICO_REACT = False
 HERRAMIENTAS_CON_EFECTO = frozenset({
     "escribir_texto", "presionar_tecla", "abrir_aplicacion",
     "crear_o_modificar_archivo", "agendar_evento", "establecer_temporizador",
-    "recordar_dato_usuario",
+    "recordar_dato_usuario", "listar_memoria", "olvidar_hecho",
 })
 
 # Herramientas de memoria: su resultado ya es la respuesta para el usuario. Si TODAS las llamadas de una respuesta del
 # modelo son de memoria, se entrega tal cual, sin una segunda petición al LLM (cuota). No cuentan como hábito ni se
 # mandan a la consolidación (la consolidación no debe re-extraer de sus resultados).
-HERRAMIENTAS_MEMORIA = frozenset({"recordar_dato_usuario"})
+HERRAMIENTAS_MEMORIA = frozenset({"recordar_dato_usuario", "listar_memoria", "olvidar_hecho"})
 
 _NEGADORES_GUARDADO = frozenset({"no", "sin", "nunca", "ni", "tampoco"})
 _RELLENO_GUARDADO = frozenset({"eh", "ehh", "ehm", "mm", "mmm", "bueno", "pues", "este", "ya", "oye", "okay"})
@@ -981,6 +1153,8 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     elif fn == "agendar_evento": resultado = agendar_evento(args.get("titulo", ""), args.get("fecha", "hoy"), args.get("hora", ""))
     elif fn == "consultar_agenda": resultado = consultar_agenda(args.get("fecha_busqueda", "hoy"))
     elif fn == "recordar_dato_usuario": resultado = recordar_dato_usuario(args.get("tipo", ""), args.get("contenido", ""))
+    elif fn == "listar_memoria": resultado = listar_memoria()
+    elif fn == "olvidar_hecho": resultado = olvidar_hecho(args.get("referencia", ""))
     elif fn == "apagar_chronnos": resultado = apagar_chronnos()
     elif fn == "entrar_en_reposo": resultado = entrar_en_reposo()
     elif fn == "capturar_pantalla":
@@ -1058,8 +1232,11 @@ _RESPALDO_CERRAR = frozenset({"cerrar_ventana", "cerrar_ventana_especifica", "ce
                               "resolver_confirmacion_cierre", "cerrar_pestanas_secundarias"})
 _RESPALDO_GUARDAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo", "recordar_dato_usuario"})
 _RESPALDO_RECORDAR = frozenset({"recordar_dato_usuario"})
+# Olvidar: el borrado real ocurre en _enrutar_olvido_pendiente (sin LLM). Un texto del modelo que afirme haber
+# olvidado algo solo es legítimo si en el turno corrió olvidar_hecho (que únicamente pregunta).
+_RESPALDO_OLVIDAR = frozenset({"olvidar_hecho"})
 _RESPALDO_BORRAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo", "cerrar_ventana",
-                              "cerrar_ventana_especifica", "cerrar_grupo_ventanas"})
+                              "cerrar_ventana_especifica", "cerrar_grupo_ventanas", "olvidar_hecho"})
 _RESPALDO_ABRIR = frozenset({"abrir_aplicacion", "navegar_a_url", "buscar_y_reproducir_youtube", "buscar_mercadolibre",
                              "hacer_clic_web", "leer_archivo_local", "explorar_carpeta", "explorar_archivo_comprimido"})
 _RESPALDO_ESCRIBIR = frozenset({"escribir_texto", "escribir_y_buscar_web", "crear_o_modificar_archivo"})
@@ -1074,6 +1251,9 @@ _AFIRMACIONES_ACCION = [
     # Memoria: prometer recordar sin haberlo guardado era la mentira de fondo (no había herramienta para hacerlo).
     (re.compile(r"\b(?:lo recordaré|lo voy a recordar|anoté|lo he anotado|lo tengo anotado|lo guardaré en mi memoria)\b"),
      _RESPALDO_RECORDAR),
+    # Solo frases de MEMORIA: «olvidé decirte...» no es una afirmación de borrado.
+    (re.compile(r"\b(?:ya lo olvidé|lo he olvidado|lo olvidé|ya lo he olvidado|"
+                r"(?:lo |la |eso )?(?:borré|eliminé|he borrado|he eliminado) de mi memoria)\b"), _RESPALDO_OLVIDAR),
 ]
 
 # Pregunta de «guardar / descartar / cancelar» (sin tildes). Solo es legítima con un guardado realmente pendiente.
@@ -1322,6 +1502,12 @@ def procesar_respuesta(comando):
         agregar_turno_asistente(res_guardado)
         return res_guardado
 
+    # Olvido pendiente de confirmación: la respuesta del usuario se clasifica por código, nunca la decide el LLM.
+    res_olvido = _enrutar_olvido_pendiente(comando)
+    if res_olvido is not None:
+        agregar_turno_asistente(res_olvido)
+        return res_olvido
+
     # «¿Dónde guardaste ese archivo?»: se responde desde el registro, sin LLM (un modelo pequeño llegó a decir
     # «no tengo registro» teniendo el dato en el historial).
     resp_donde = _responder_donde_guardaste(comando)
@@ -1390,7 +1576,7 @@ def procesar_respuesta(comando):
                 leer_archivo_local, crear_o_modificar_archivo, comparar_archivos_locales,
                 obtener_fecha_y_hora_actual, obtener_ubicacion_actual, consultar_clima, establecer_temporizador,
                 agendar_evento, consultar_agenda, capturar_pantalla,
-                apagar_chronnos, entrar_en_reposo, recordar_dato_usuario
+                apagar_chronnos, entrar_en_reposo, recordar_dato_usuario, listar_memoria, olvidar_hecho
             ]
         )
         

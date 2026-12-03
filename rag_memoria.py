@@ -320,6 +320,7 @@ def _inicializar_almacen() -> None:
         if _almacen_listo:
             return
         _inicializar_almacen_sin_candado()
+        aplicar_olvidos()   # el historial recién cargado no debe traer lo que el usuario pidió olvidar
         _almacen_listo = True
 
 
@@ -503,6 +504,7 @@ def sincronizar_turnos_fts(turnos_nuevos: list) -> int:
     if not turnos_nuevos:
         return 0
 
+    olvidos = _olvidos_normalizados()
     insertados = 0
     with _fts5_lock:
         if _fts5_conn is None:
@@ -518,6 +520,8 @@ def sincronizar_turnos_fts(turnos_nuevos: list) -> int:
                 continue
             doc_id = turno.get("id_turno") or turno.get("doc_id")
             if doc_id is None:
+                continue
+            if _texto_olvidado(texto, olvidos):
                 continue
             _fts5_conn.execute(
                 "INSERT INTO indice_fts (doc_id, fuente, contenido) VALUES (?, 'turno', ?);",
@@ -572,8 +576,11 @@ def buscar_fts(consulta: str, limite: int = 8) -> List[Dict[str, Any]]:
         except sqlite3.OperationalError:
             return []
 
+    olvidos = _olvidos_normalizados() if filas else []
     resultados: List[Dict[str, Any]] = []
     for f in filas:
+        if f["fuente"] == "turno" and _texto_olvidado(f["contenido"], olvidos):
+            continue   # defensa adicional: aplicar_olvidos ya los quitó del índice
         rank = float(f["rank"])
         magnitud = abs(rank)
         score_lex = round(max(0.01, magnitud / (1.0 + magnitud)), 4)
@@ -871,6 +878,164 @@ def recordar_dato(tipo: str, texto: str) -> Dict[str, Any]:
         indexar_hecho(texto, categoria="semantica", importancia=4.5)
         return {"ok": True, "mensaje": f"Listo, lo recordaré: {texto}."}
     return {"ok": False, "mensaje": "No lo guardé: el tipo debe ser nombre, trato, preferencia, regla o dato."}
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Listar y olvidar. El borrado lo decide SIEMPRE el usuario (cerebro pide confirmación y solo su respuesta autoriza):
+# aquí no hay ninguna decisión, solo la ejecución.
+# ----------------------------------------------------------------------------------------------------------------
+MIN_CARACTERES_OLVIDO = 12   # un olvido más corto filtraría demasiado: nunca se filtra por palabras sueltas
+
+
+def listar_memoria(limite_hechos: int = 8) -> Dict[str, Any]:
+    """Lo que Chronnos recuerda del usuario: nombre, trato, reglas, preferencias y los hechos activos más importantes
+    (luego los más recientes). El orden es estable: los números «regla 2», «dato 3» se resuelven con este mismo orden."""
+    perfil = cargar_perfil()
+    identidad = perfil.get("identidad", {}) or {}
+    _inicializar_almacen()
+    hechos: List[Dict[str, Any]] = []
+    total = 0
+    with _db_lock:
+        conn = _obtener_conexion_db()
+        try:
+            total = conn.execute("SELECT COUNT(*) FROM hechos_cognitivos WHERE activo = 1;").fetchone()[0]
+            filas = conn.execute(
+                "SELECT id_hecho, contenido FROM hechos_cognitivos WHERE activo = 1 "
+                "ORDER BY importancia DESC, id_hecho DESC LIMIT ?;", (limite_hechos,)).fetchall()
+        finally:
+            conn.close()
+    for f in filas:
+        hechos.append({"id": f["id_hecho"], "contenido": descifrar_texto(f["contenido"])})
+    return {
+        "nombre": str(identidad.get("nombre") or ""),
+        "trato": str(identidad.get("trato") or ""),
+        "reglas": [{"id": r["id"], "texto": r["texto"]} for r in perfil.get("reglas_permanentes", []) if isinstance(r, dict)],
+        "preferencias": [{"id": p["id"], "texto": p["texto"]} for p in perfil["preferencias"].get("personales", []) if isinstance(p, dict)],
+        "hechos": hechos,
+        "total_hechos": total,
+    }
+
+
+def buscar_hechos_por_texto(consulta: str, limite: int = 5) -> List[Dict[str, Any]]:
+    """Hechos activos cuyo texto coincide léxicamente (FTS5) con la consulta: candidatos para «olvida X»."""
+    _inicializar_almacen()
+    consulta_util = " ".join(t for t in _re.findall(r"\w+", consulta or "") if len(t) >= 4)
+    vistos, salida = set(), []
+    for r in buscar_fts(consulta_util, limite=20):
+        if r["fuente"] == "hecho" and r["doc_id"] not in vistos:
+            vistos.add(r["doc_id"])
+            salida.append({"id": int(r["doc_id"]), "contenido": r["contenido"]})
+    return salida[:limite]
+
+
+def _agregar_olvido_en(perfil: Dict[str, Any], texto: str) -> bool:
+    """Añade un texto COMPLETO a la lista de olvidos (si tiene al menos MIN_CARACTERES_OLVIDO normalizado y no está)."""
+    norm = _normalizar_texto(texto)
+    if len(norm) < MIN_CARACTERES_OLVIDO:
+        return False
+    olvidos = perfil.setdefault("olvidos", [])
+    if any(_normalizar_texto(o.get("texto", "")) == norm for o in olvidos if isinstance(o, dict)):
+        return False
+    olvidos.append({"texto": texto, "creado_en": datetime.now().isoformat()})
+    return True
+
+
+def _olvidos_normalizados() -> List[str]:
+    """Textos olvidados normalizados (solo los de MIN_CARACTERES_OLVIDO o más). Nunca lanza: sin perfil, sin filtro."""
+    try:
+        _asegurar_entorno_perfil()
+        inicializar_seguridad()
+        with _perfil_lock:
+            olvidos = list(_perfil_actual().get("olvidos") or [])
+    except Exception as e:   # perfil ilegible o E/S: se informa y no se filtra nada (no se pierde el turno)
+        print(f"[RAG_MEMORIA] No se pudo leer la lista de olvidos: {e}")
+        return []
+    normas = [_normalizar_texto(o.get("texto", "")) for o in olvidos if isinstance(o, dict)]
+    return [n for n in normas if len(n) >= MIN_CARACTERES_OLVIDO]
+
+
+def _texto_olvidado(texto: str, olvidos: List[str]) -> bool:
+    """True si el texto CONTIENE alguno de los textos olvidados completos (con límites de palabra). Compartir una
+    palabra suelta («juego») no basta: se compara la cadena entera normalizada."""
+    if not olvidos:
+        return False
+    t = f" {_normalizar_texto(texto)} "
+    return any(f" {o} " in t for o in olvidos)
+
+
+def aplicar_olvidos() -> int:
+    """Quita del índice FTS en RAM los turnos del historial que contienen un texto olvidado. La tabla `turnos` NO se
+    toca (es el registro literal de la conversación). Devuelve cuántos turnos dejó fuera."""
+    olvidos = _olvidos_normalizados()
+    if not olvidos:
+        return 0
+    quitados = 0
+    with _fts5_lock:
+        if _fts5_conn is None:
+            return 0
+        filas = _fts5_conn.execute("SELECT rowid, contenido FROM indice_fts WHERE fuente = 'turno';").fetchall()
+        for f in filas:
+            if _texto_olvidado(f["contenido"], olvidos):
+                _fts5_conn.execute("DELETE FROM indice_fts WHERE rowid = ?;", (f["rowid"],))
+                quitados += 1
+        if quitados:
+            _fts5_conn.commit()
+    return quitados
+
+
+def _borrar_hecho(id_hecho: int) -> Optional[str]:
+    """DELETE real del hecho (y de su entrada FTS). Devuelve su texto descifrado, o None si no existía."""
+    _inicializar_almacen()
+    with _db_lock:
+        conn = _obtener_conexion_db()
+        try:
+            fila = conn.execute("SELECT contenido FROM hechos_cognitivos WHERE id_hecho = ?;", (id_hecho,)).fetchone()
+            if fila is None:
+                return None
+            with conn:
+                conn.execute("DELETE FROM hechos_cognitivos WHERE id_hecho = ?;", (id_hecho,))
+        finally:
+            conn.close()
+    with _fts5_lock:
+        if _fts5_conn is not None:
+            _fts5_conn.execute("DELETE FROM indice_fts WHERE fuente = 'hecho' AND doc_id = ?;", (str(id_hecho),))
+            _fts5_conn.commit()
+    return descifrar_texto(fila["contenido"])
+
+
+def olvidar_elemento(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:
+    """Borra de verdad un elemento ya CONFIRMADO por el usuario. `tipo`: regla | preferencia | hecho | nombre | trato.
+    Reglas, preferencias y hechos pasan además a la lista de olvidos (texto completo) para que el historial no los
+    vuelva a traer. Devuelve {'ok': bool, 'texto': str}."""
+    tipo = (tipo or "").strip().lower()
+    if tipo in ("nombre", "trato"):
+        def _vaciar(perfil: Dict[str, Any]) -> str:
+            anterior = perfil["identidad"].get(tipo, "")
+            perfil["identidad"][tipo] = ""
+            perfil["_origen"].pop(f"identidad.{tipo}", None)
+            return anterior
+        anterior = _modificar_perfil(_vaciar)
+        return {"ok": bool(anterior), "texto": anterior}
+    if tipo in ("regla", "preferencia"):
+        def _quitar(perfil: Dict[str, Any]) -> Optional[str]:
+            lista = perfil["reglas_permanentes"] if tipo == "regla" else perfil["preferencias"]["personales"]
+            item = next((x for x in lista if isinstance(x, dict) and str(x.get("id")) == str(id_elemento)), None)
+            if item is None:
+                return None
+            lista.remove(item)
+            _agregar_olvido_en(perfil, item.get("texto", ""))
+            return item.get("texto", "")
+        texto = _modificar_perfil(_quitar)
+    elif tipo == "hecho":
+        texto = _borrar_hecho(int(id_elemento))
+        if texto is not None:
+            _modificar_perfil(lambda perfil: _agregar_olvido_en(perfil, texto))
+    else:
+        return {"ok": False, "texto": ""}
+    if texto is None:
+        return {"ok": False, "texto": ""}
+    aplicar_olvidos()
+    return {"ok": True, "texto": texto}
 
 
 def _bloque_recuerdos(recuerdos: List[Dict[str, Any]]) -> str:
