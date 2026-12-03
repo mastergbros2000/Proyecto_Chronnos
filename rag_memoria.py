@@ -1178,13 +1178,26 @@ _RE_AFIRMACION_PROPIA = _re.compile(
 ultima_consolidacion: Dict[str, Any] = {}   # resumen de la última consolidación (registro y pruebas)
 
 
-def _recortar_conversacion(turnos_texto: str) -> str:
-    """Los turnos más recientes que quepan en MAX_CARACTERES_CONSOLIDACION, sin cortar un turno por la mitad."""
-    if len(turnos_texto) <= MAX_CARACTERES_CONSOLIDACION:
-        return turnos_texto
-    texto = turnos_texto[-MAX_CARACTERES_CONSOLIDACION:]
-    corte = texto.find("\n---\n")
-    return texto[corte + 5:] if corte >= 0 else texto
+_SEPARADOR_TURNOS = "\n---\n"
+
+
+def dividir_en_tandas(turnos: List[str], max_caracteres: int = MAX_CARACTERES_CONSOLIDACION) -> List[List[str]]:
+    """Agrupa los turnos (en orden, del más antiguo al más reciente) en tandas de ~max_caracteres cada una.
+    Nunca corta un turno ni descarta ninguno: un turno que por sí solo supera el límite forma su propia tanda.
+    Antes se conservaban solo los últimos 6000 caracteres y lo anterior se perdía sin consolidar."""
+    tandas: List[List[str]] = []
+    actual: List[str] = []
+    largo = 0
+    for t in turnos:
+        extra = len(t) + (len(_SEPARADOR_TURNOS) if actual else 0)
+        if actual and largo + extra > max_caracteres:
+            tandas.append(actual)
+            actual, largo, extra = [], 0, len(t)
+        actual.append(t)
+        largo += extra
+    if actual:
+        tandas.append(actual)
+    return tandas
 
 
 def _turnos_del_usuario(turnos_texto: str) -> List[str]:
@@ -1264,9 +1277,9 @@ def _aplicar_perfil_consolidado(updates: Dict[str, Any], texto_usuario: str) -> 
     return aplicados
 
 
-def consolidar_sesion_cognitiva(turnos_texto: str, funcion_llm_ligera: Callable[[str], str]) -> bool:
+def _consolidar_tanda(turnos_texto: str, funcion_llm_ligera: Callable[[str], str]) -> bool:
     """
-    Extrae con un LLM ligero (ruta RÁPIDA) los datos duraderos que DIJO EL USUARIO, valida cada hecho contra sus
+    UNA tanda (<= ~MAX_CARACTERES_CONSOLIDACION). Extrae con un LLM ligero (ruta RÁPIDA) los datos duraderos que DIJO EL USUARIO, valida cada hecho contra sus
     palabras (evidencia) y lo guarda con confianza alta o baja; actualiza el perfil sin pisar lo fijado por el usuario.
     True si el modelo devolvió un JSON utilizable (aunque no hubiera nada que guardar).
     Thread-safe protegido con _consolidacion_lock.
@@ -1274,7 +1287,7 @@ def consolidar_sesion_cognitiva(turnos_texto: str, funcion_llm_ligera: Callable[
     global ultima_consolidacion
     if not turnos_texto or not turnos_texto.strip() or funcion_llm_ligera is None:
         return False
-    conversacion = _recortar_conversacion(turnos_texto)
+    conversacion = turnos_texto
     turnos_usuario = _turnos_del_usuario(conversacion)
     prompt_extraccion = f"{PLANTILLA_CONSOLIDACION}{conversacion}\n"
 
@@ -1305,6 +1318,26 @@ def consolidar_sesion_cognitiva(turnos_texto: str, funcion_llm_ligera: Callable[
         except Exception as e:   # JSON inválido, LLM caído, BD: se informa; los turnos siguen pendientes
             print(f"[RAG_MEMORIA] Error en consolidar_sesion_cognitiva: {type(e).__name__}: {e}")
             return False
+
+
+def consolidar_sesion_cognitiva(turnos_texto: str, funcion_llm_ligera: Callable[[str], str]) -> bool:
+    """
+    Consolida TODO el texto: si supera MAX_CARACTERES_CONSOLIDACION lo divide en tandas (por turnos) y las consolida
+    en orden; no descarta nada. True solo si todas las tandas dieron un JSON utilizable (se detiene en la primera
+    que falla). `ultima_consolidacion` queda con el acumulado de todas las tandas.
+    """
+    global ultima_consolidacion
+    if not turnos_texto or not turnos_texto.strip() or funcion_llm_ligera is None:
+        return False
+    turnos = [t for t in turnos_texto.split(_SEPARADOR_TURNOS) if t.strip()]
+    acumulado: Dict[str, list] = {"perfil": [], "guardados": [], "descartados": []}
+    for tanda in dividir_en_tandas(turnos):
+        if not _consolidar_tanda(_SEPARADOR_TURNOS.join(tanda), funcion_llm_ligera):
+            return False
+        for clave in acumulado:
+            acumulado[clave] += ultima_consolidacion.get(clave, [])
+    ultima_consolidacion = acumulado
+    return True
 
 
 def notificar_actividad(turno_texto: str = "") -> None:
@@ -1382,14 +1415,16 @@ def cargar_turnos_pendientes_persistidos() -> int:
 
 
 def consolidar_turnos_pendientes(funcion_llm_ligera: Callable[[str], str]) -> bool:
-    """Consolida los turnos pendientes y retira SOLO los consumidos. Usada por el idle worker y por el cierre."""
+    """Consolida los turnos pendientes por tandas y retira SOLO los consumidos, tanda a tanda (si una falla, las
+    anteriores ya quedaron consolidadas y retiradas). Usada por el idle worker. True si no quedó ninguna sin consolidar."""
     turnos = tomar_turnos_pendientes()
     if not turnos:
         return False
-    exito = consolidar_sesion_cognitiva("\n---\n".join(turnos), funcion_llm_ligera)
-    if exito:
-        retirar_turnos_consumidos(len(turnos))
-    return exito
+    for tanda in dividir_en_tandas(turnos):
+        if not _consolidar_tanda(_SEPARADOR_TURNOS.join(tanda), funcion_llm_ligera):
+            return False
+        retirar_turnos_consumidos(len(tanda))
+    return True
 
 
 def _ciclo_idle(ahora: float) -> bool:

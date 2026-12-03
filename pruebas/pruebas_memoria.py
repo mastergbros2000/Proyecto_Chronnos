@@ -960,6 +960,23 @@ def pruebas_migracion_y_olvido_evidencia(env: Entorno):
            "estoy trabajando en el proyecto juego de águila" in olvidos and "El usuario trabaja en el proyecto Juego de Águila" in olvidos, "")
     prueba("gracias a la evidencia, el turno original (en 1.ª persona) desaparece de la búsqueda",
            not any("águila" in r["contenido"].lower() for r in rag.buscar_fts("proyecto juego águila trabajando", limite=20)), "")
+    conn = rag._obtener_conexion_db()
+    fila = conn.execute("SELECT 1 FROM hechos_cognitivos WHERE id_hecho = ?;", (id_h,)).fetchone()
+    evidencias_restantes = [f[0] for f in conn.execute("SELECT evidencia FROM hechos_cognitivos;").fetchall()]
+    conn.close()
+    prueba("olvidar_hecho BORRA la fila completa, columna `evidencia` incluida (ni fila ni texto cifrado quedan en la tabla)",
+           fila is None and crudo not in evidencias_restantes, f"fila={fila}, evidencias que quedan={len(evidencias_restantes)}")
+    id_c, _ = rag.indexar_hecho_detallado("El usuario colecciona sellos antiguos", confianza="alta",
+                                          evidencia="colecciono sellos antiguos desde niño")
+    with _EstadoOlvido() as eo:
+        pregunta = eo.c.olvidar_hecho("sellos antiguos")
+        respuesta = eo.c._enrutar_olvido_pendiente("sí")
+    conn = rag._obtener_conexion_db()
+    sobrante = conn.execute("SELECT evidencia FROM hechos_cognitivos WHERE id_hecho = ?;", (id_c,)).fetchone()
+    conn.close()
+    prueba("por la herramienta olvidar_hecho (con confirmación) tampoco queda la evidencia en la BD",
+           "sellos antiguos" in pregunta and respuesta == "Listo, ya lo olvidé." and sobrante is None
+           and not rag.buscar_fts("sellos antiguos"), f"{pregunta[:40]} / {respuesta}")
 
 
 class _CerebroAislado:
@@ -1160,6 +1177,126 @@ def pruebas_turno_completo(env: Entorno):
                r == "Listo, ya lo olvidé." and not capturas and not llm and rag.cargar_perfil()["reglas_permanentes"] == [], str(r))
 
 
+def _turno_largo(k: int) -> str:
+    return f"[Usuario]: mi dato numero {k} es especial " + "relleno " * 60 + "\n[Chronnos]: ok"
+
+
+PALABRAS_DISTINTAS = ["zafiro", "tornado", "biblioteca", "cometa", "mandarina", "volcan", "ajedrez", "faro", "glaciar", "harpa",
+                      "isla", "jirafa", "kiosco", "laberinto", "molino", "nebulosa", "orquidea", "piramide", "quimera", "relampago",
+                      "submarino", "trebol", "universo", "violin", "wombat", "xilofono", "yate", "zeppelin", "brujula", "castillo"]
+
+
+def _llm_por_dato(prompts: list, pausa_s: float = 0.0, con_hechos: bool = True):
+    """LLM falso: por cada «dato numero K» visible en el prompt devuelve un hecho con su evidencia literal."""
+    import re
+
+    def llm(prompt):
+        prompts.append(prompt)
+        if pausa_s:
+            time.sleep(pausa_s)
+        hechos = [_hecho(" ".join(PALABRAS_DISTINTAS[(int(k) * m + o) % 30] for m, o in ((1, 0), (7, 3), (11, 5), (13, 9))),
+                         f"mi dato numero {k} es especial", "alta", 4)
+                  for k in re.findall(r"mi dato numero (\d+) es especial", prompt)] if con_hechos else []
+        return json.dumps({"perfil_updates": {}, "hechos": hechos})
+    return llm
+
+
+def pruebas_tandas_division():
+    turnos = [_turno_largo(k) for k in range(40)]
+    tandas = rag.dividir_en_tandas(turnos)
+    prueba("tandas: el texto largo se divide en varias, cada una <= 6000 caracteres",
+           len(tandas) > 1 and all(len("\n---\n".join(t)) <= rag.MAX_CARACTERES_CONSOLIDACION for t in tandas),
+           f"{len(tandas)} tandas, máx {max(len('\n---\n'.join(t)) for t in tandas)} car.")
+    prueba("tandas: no se descarta ni se reordena ningún turno", [t for tanda in tandas for t in tanda] == turnos, "")
+    enorme = "[Usuario]: " + "x" * 9000
+    tandas2 = rag.dividir_en_tandas(["[Usuario]: a", enorme, "[Usuario]: b"])
+    prueba("tandas: un turno que por sí solo supera el límite va en su propia tanda, entero",
+           tandas2 == [["[Usuario]: a"], [enorme], ["[Usuario]: b"]], "")
+    prueba("tandas: lista vacía → ninguna tanda; texto corto → una", rag.dividir_en_tandas([]) == []
+           and len(rag.dividir_en_tandas(["[Usuario]: hola"])) == 1, "")
+
+
+@con_entorno
+def pruebas_tandas_consolidacion(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    turnos = [_turno_largo(k) for k in range(30)]
+    texto = "\n---\n".join(turnos)
+    prompts: list = []
+    ok = rag.consolidar_sesion_cognitiva(texto, _llm_por_dato(prompts))
+    vistos = {k for p in prompts for k in __import__("re").findall(r"mi dato numero (\d+) es especial", p)}
+    guardados = " ".join(h["contenido"] for h in rag.listar_memoria()["hechos"])
+    prueba("consolidación por tandas: texto de >6000 caracteres → varias llamadas al LLM, todas OK",
+           ok and len(texto) > 6000 and len(prompts) > 1, f"{len(texto)} car., {len(prompts)} llamadas")
+    prueba("consolidación por tandas: TODOS los turnos llegan al LLM (también los más antiguos, antes recortados)",
+           vistos == {str(k) for k in range(30)}, f"{len(vistos)}/30")
+    prueba("consolidación por tandas: el hecho del turno MÁS antiguo y el del más reciente quedan guardados",
+           PALABRAS_DISTINTAS[0] in guardados and PALABRAS_DISTINTAS[29] in guardados
+           and len(rag.listar_memoria()["hechos"]) > len(prompts), f"{len(rag.listar_memoria()['hechos'])} hechos")
+
+    # Una tanda falla: no devuelve True y las anteriores no se pierden; la cola conserva lo no consolidado.
+    rag._turnos_pendientes[:] = turnos
+    llamadas = []
+
+    def llm_falla_en_la_segunda(prompt):
+        llamadas.append(prompt)
+        return "" if len(llamadas) == 2 else '{"perfil_updates": {}, "hechos": []}'
+    ok2 = rag.consolidar_turnos_pendientes(llm_falla_en_la_segunda)
+    restantes = rag.tomar_turnos_pendientes()
+    primera = len(rag.dividir_en_tandas(turnos)[0])
+    prueba("idle worker por tandas: si la 2.ª tanda falla, la 1.ª queda retirada y el resto sigue pendiente (nada se pierde)",
+           ok2 is False and restantes == turnos[primera:], f"{len(restantes)} pendientes de {len(turnos)}")
+
+
+@con_entorno
+def pruebas_tandas_plazo_de_cierre(env: Entorno):
+    """Cierre con plazo total: lo que no alcanza queda cifrado en consolidacion_pendiente.json; nada se descarta."""
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    turnos = [_turno_largo(k) for k in range(60)]
+    total_tandas = len(rag.dividir_en_tandas(turnos))
+    for t in turnos:
+        rag.notificar_actividad(t)
+    prompts: list = []
+    mensajes: list = []
+    cierre = cs.CierreSesion(volcar=lambda: 0, finalizar=lambda: None, tomar_pendientes=rag.tomar_turnos_pendientes,
+                             persistir_pendientes=rag.persistir_turnos_pendientes,
+                             retirar_pendientes=rag.retirar_turnos_consumidos,
+                             consolidar=lambda texto: rag.consolidar_sesion_cognitiva(texto, _llm_por_dato(prompts, 0.45, con_hechos=False)),
+                             avisar=lambda t: None, plazo_s=1.0, imprimir=mensajes.append, dividir=rag.dividir_en_tandas)
+    r = cierre.ejecutar("Ctrl+C")
+    hechas = len(prompts)
+    pendientes = rag.tomar_turnos_pendientes()
+    en_disco = seg.cargar_json_cifrado(rag.PENDIENTE_PATH, defecto={}).get("turnos", [])
+    prueba("cierre con plazo total de 1 s y tandas de 0,45 s: consolida algunas, NO todas, y lo informa",
+           r["consolidado"] is False and 0 < hechas < total_tandas and any("tandas" in m for m in mensajes),
+           f"{hechas}/{total_tandas} tandas; {mensajes[-1][:60] if mensajes else ''}")
+    time.sleep(0.8)   # la tanda en vuelo al vencer el plazo termina y se retira; no se empieza ninguna nueva
+    pendientes = rag.tomar_turnos_pendientes()
+    en_disco = seg.cargar_json_cifrado(rag.PENDIENTE_PATH, defecto={}).get("turnos", [])
+    prueba("lo no consolidado queda CIFRADO en consolidacion_pendiente.json y coincide con la cola en memoria",
+           bool(pendientes) and en_disco == pendientes, f"{len(en_disco)} en disco, {len(pendientes)} en cola")
+    primero_pendiente = turnos.index(pendientes[0])
+    prueba("consolidados + pendientes = todos los turnos, en orden, sin huecos ni descartes",
+           pendientes == turnos[primero_pendiente:] and primero_pendiente > 0, f"consolidados={primero_pendiente}")
+    raw = open(rag.PENDIENTE_PATH, "rb").read()
+    prueba("el archivo pendiente no contiene texto en claro", b"relleno" not in raw and b"dato numero" not in raw, "")
+
+    # Próxima sesión: se recuperan y se consolidan los restantes (ninguna tanda se repite ni se omite).
+    _reiniciar_proceso_simulado()
+    seg.inicializar_seguridad()
+    rag._inicializar_almacen()
+    prompts2: list = []
+    rag.cargar_turnos_pendientes_persistidos()
+    rag._funcion_llm_registrada = _llm_por_dato(prompts2, con_hechos=False)
+    rag._ciclo_idle(env.reloj())
+    vistos = {k for p in prompts + prompts2 for k in re.findall(r"mi dato numero (\d+) es especial", p)}
+    prueba("próxima sesión: el idle worker consolida el resto; entre las dos sesiones se ven los 60 turnos, sin repetir tandas",
+           not rag.tomar_turnos_pendientes() and not os.path.exists(rag.PENDIENTE_PATH)
+           and vistos == {str(k) for k in range(60)} and len(prompts) + len(prompts2) == total_tandas,
+           f"{len(vistos)}/60 turnos, {len(prompts)}+{len(prompts2)} de {total_tandas} tandas")
+
+
 def main():
     for f in (pruebas_cierre_unico, pruebas_cierre_fallos, pruebas_pendientes_persistencia, pruebas_idle_reloj_simulado,
               pruebas_turno_durante_consolidacion, pruebas_cierre_integrado, pruebas_streaming_registro, pruebas_main_fuente,
@@ -1169,7 +1306,8 @@ def main():
               pruebas_perfil_robusto, pruebas_react_memoria,
               pruebas_listar, pruebas_olvidar_confirmacion, pruebas_olvidos_historial,
               pruebas_consolidacion_validacion, pruebas_consolidacion_perfil, pruebas_migracion_y_olvido_evidencia,
-              pruebas_texto_ligero, pruebas_extremo_a_extremo, pruebas_turno_completo):
+              pruebas_texto_ligero, pruebas_extremo_a_extremo, pruebas_turno_completo,
+              pruebas_tandas_division, pruebas_tandas_consolidacion, pruebas_tandas_plazo_de_cierre):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia

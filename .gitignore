@@ -32,3 +32,4 @@ build/
 dist/
 .claude/settings.local.json
 .anchor/
+*.corrupto_*.json

@@ -7,13 +7,14 @@ Orden (docs/plan_memoria_sesiones.md, sección 2):
   1. volcar el buffer de RAM a SQLite (local y rápido);
   2. tomar los turnos sin consolidar y PERSISTIRLOS cifrados ANTES de llamar al LLM;
   3. si hay turnos, avisar «Guardando lo que hablamos...» (acotado: un TTS colgado no bloquea el cierre);
-  4. consolidar con plazo máximo (15 s); si sale bien se retiran los consumidos y la copia en disco;
+  4. consolidar por tandas con un plazo TOTAL máximo (15 s); tras cada tanda se retiran los turnos consumidos y se
+     actualiza la copia en disco (lo que no alcance queda cifrado para la próxima sesión);
   5. cerrar la sesión y liberar el buffer.
 Si la consolidación falla o vence el plazo, los turnos quedan en disco y se consolidan en el próximo arranque.
 """
 import threading
 import time
-from typing import Callable
+from typing import Callable, List, Optional
 
 PLAZO_CONSOLIDACION_S = 15.0
 PLAZO_AVISO_S = 8.0
@@ -37,11 +38,13 @@ class CierreSesion:
                  tomar_pendientes: Callable[[], list], persistir_pendientes: Callable[[], object],
                  retirar_pendientes: Callable[[int], object], consolidar: Callable[[str], bool],
                  avisar: Callable[[str], object], plazo_s: float = PLAZO_CONSOLIDACION_S,
-                 plazo_aviso_s: float = PLAZO_AVISO_S, imprimir: Callable[[str], object] = print):
+                 plazo_aviso_s: float = PLAZO_AVISO_S, imprimir: Callable[[str], object] = print,
+                 dividir: Optional[Callable[[List[str]], List[List[str]]]] = None):
         self._volcar, self._finalizar = volcar, finalizar
         self._tomar, self._persistir, self._retirar = tomar_pendientes, persistir_pendientes, retirar_pendientes
         self._consolidar, self._avisar = consolidar, avisar
         self._plazo_s, self._plazo_aviso_s, self._imprimir = plazo_s, plazo_aviso_s, imprimir
+        self._dividir = dividir   # None: todo en una sola tanda
         self._lock = threading.Lock()
         self._iniciado = False
 
@@ -109,20 +112,35 @@ class CierreSesion:
         return True
 
     def _consolidar_acotado(self, turnos: list) -> bool:
-        texto = "\n---\n".join(turnos)
-        terminado, ok, err = self._correr_acotado(lambda: bool(self._consolidar(texto)), self._plazo_s, "consolidacion")
+        """Consolida por tandas dentro de UN plazo total. Tras cada tanda correcta retira sus turnos (y la copia en
+        disco), así lo no consolidado al vencer el plazo queda cifrado para la próxima sesión. True si no quedó nada."""
+        tandas = self._dividir(turnos) if self._dividir else [turnos]
+        estado = {"hechas": 0, "cancelado": False}
+
+        def _consolidar_todas() -> bool:
+            for tanda in tandas:
+                if estado["cancelado"]:   # venció el plazo: no se empieza otra tanda
+                    return False
+                if not self._consolidar("\n---\n".join(tanda)):
+                    return False
+                try:
+                    self._retirar(len(tanda))
+                except Exception as e:
+                    self._imprimir(f"[Cierre de sesión: no se pudo retirar los turnos consolidados: {e}]")
+                estado["hechas"] += 1
+            return True
+
+        terminado, ok, err = self._correr_acotado(lambda: bool(_consolidar_todas()), self._plazo_s, "consolidacion")
+        estado["cancelado"] = True
+        hechas, total = estado["hechas"], len(tandas)
         if not terminado:
-            self._imprimir(f"[Cierre de sesión: la consolidación superó {self._plazo_s:.0f} s; los {len(turnos)} turnos "
-                           f"quedan en disco y se consolidan en el próximo arranque]")
+            self._imprimir(f"[Cierre de sesión: la consolidación superó {self._plazo_s:.0f} s ({hechas}/{total} tandas); "
+                           f"los turnos restantes quedan en disco y se consolidan en el próximo arranque]")
             return False
         if err is not None:
-            self._imprimir(f"[Cierre de sesión: la consolidación falló ({err}); los turnos quedan en disco]")
+            self._imprimir(f"[Cierre de sesión: la consolidación falló ({err}; {hechas}/{total} tandas); los turnos restantes quedan en disco]")
             return False
         if not ok:
-            self._imprimir("[Cierre de sesión: la consolidación no produjo resultado; los turnos quedan en disco]")
+            self._imprimir(f"[Cierre de sesión: la consolidación no produjo resultado ({hechas}/{total} tandas); los turnos restantes quedan en disco]")
             return False
-        try:
-            self._retirar(len(turnos))
-        except Exception as e:
-            self._imprimir(f"[Cierre de sesión: no se pudo retirar los turnos consolidados: {e}]")
         return True

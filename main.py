@@ -32,6 +32,7 @@ from rag_memoria import (
     inicializar_rag_en_segundo_plano,
     evaluar_sugerencia_proactiva,
     consolidar_sesion_cognitiva,
+    dividir_en_tandas,
     iniciar_idle_worker,
     notificar_actividad,
     tomar_turnos_pendientes,
@@ -89,6 +90,7 @@ cierre = CierreSesion(
     retirar_pendientes=retirar_turnos_consumidos,
     consolidar=lambda texto: consolidar_sesion_cognitiva(texto, _funcion_llm_consolidacion),
     avisar=hablar,
+    dividir=dividir_en_tandas,
 )
 
 def _cerrar_memoria_sesion(motivo: str):

@@ -2,10 +2,10 @@
 
 | Campo | Valor |
 |---|---|
-| Fecha del informe | 2026-12-02 21:59:24 |
+| Fecha del informe | 2026-12-02 21:59:24 (actualizado con la corrección de tandas el mismo día) |
 | Rama | `fix/memoria-sesiones` (desde `main` en `79d22b1`) |
 | Plan aprobado | [`docs/plan_memoria_sesiones.md`](../plan_memoria_sesiones.md) (commit `a8c6b53`) |
-| Alcance | 7 commits, 8 archivos, +2.855 / −248 líneas (incluye pruebas y el plan) |
+| Alcance | 7 commits, 8 archivos, +2.855 / −248 líneas (incluye pruebas y el plan), más un commit de corrección (sección 9) |
 | Estado | Implementado y con todas las pruebas de nivel 1 en verde. **Falta la prueba manual con micrófono** (sección 7). |
 
 ---
@@ -82,7 +82,7 @@ Ajustes: **A** (frase literal en regla y preferencia; 60 % solo en nombre y dato
 
 | Suite | Resultado | Cómo se ejecutó |
 |---|---|---|
-| `pruebas/pruebas_memoria.py` (nueva) | **142/142 OK** en 54,6 s | `.\venv\Scripts\python.exe pruebas\pruebas_memoria.py`, después del último commit. Usa una carpeta temporal con su **propia** clave maestra (DPAPI real); LLM, embeddings y reloj simulados. |
+| `pruebas/pruebas_memoria.py` (nueva) | **157/157 OK** tras el commit de corrección (142/142 OK en 54,6 s antes de él) | `.\venv\Scripts\python.exe pruebas\pruebas_memoria.py`, después del último commit. Usa una carpeta temporal con su **propia** clave maestra (DPAPI real); LLM, embeddings y reloj simulados. |
 | `pruebas/pruebas_cuota.py` | **65/65 OK** | Tras cada uno de los commits 2 a 7. |
 | `pruebas/pruebas_guardado.py --nivel 1` | **229/229 OK** | Tras cada uno de los commits 2 a 7. Se añadieron al espacio AST los nombres nuevos que usan las funciones extraídas (`_registrar_turno_conversacional`, `HERRAMIENTAS_MEMORIA`, `_RESPALDO_RECORDAR`, `_RESPALDO_OLVIDAR`). |
 | `py_compile` | OK | Todos los archivos tocados, en cada commit. |
@@ -120,7 +120,7 @@ Solo valores medidos efectivamente; entre paréntesis, cómo se midieron.
 
 | Métrica | Valor |
 |---|---|
-| Pruebas nuevas en verde | 142/142 (`pruebas_memoria.py`, último commit) |
+| Pruebas nuevas en verde | 157/157 (`pruebas_memoria.py`, commit de corrección; eran 142/142 antes) |
 | Regresiones en suites existentes | 0 (65/65 cuota, 229/229 guardado nivel 1, tras cada commit) |
 | Mutaciones detectadas por las pruebas | 3/3 (sección 4.2) |
 | Llamadas a DPAPI en 5 invocaciones de `inicializar_seguridad` con la clave cargada | 0 (prueba M-36, contando llamadas a `_unprotect`) |
@@ -187,10 +187,61 @@ Anotar en la consola las líneas `[Cuota Gemini]` para medir el gasto real por m
 ## 8. Pendientes y mejoras sugeridas (solo dentro de las fases activas)
 
 1. **Prueba manual** de la sección 7 (micrófono, voz y cierre real): única verificación que falta.
-2. **Sesiones largas:** la consolidación toma solo los últimos ~6.000 caracteres del lote. En un lote más largo, lo anterior se retira sin consolidar. Mejora: consolidar por tandas de 6.000 caracteres.
+2. ~~**Sesiones largas:** recorte a los últimos ~6.000 caracteres.~~ **Resuelto** en el commit de corrección (sección 9): consolidación por tandas.
 3. **Primer «dato» antes de que cargue el modelo:** `recordar_dato_usuario(tipo="dato")` espera a que termine de cargar el modelo de embeddings (unos segundos, solo en el primer minuto tras arrancar).
 4. **Respaldos:** un hecho olvidado sigue en los 5 respaldos cifrados rotativos hasta que se renueven (unos 5 arranques).
 5. **Lista de olvidos:** crece sin tope (pocas entradas en la práctica) y también oculta del historial una re-mención futura del mismo texto completo. Es coherente con «olvidar», pero conviene saberlo.
 6. **Frase literal:** si el usuario mezcla en la misma frase una regla y otra orden, la regla guardada incluye ambas. Se puede corregir pidiendo olvidarla y repitiéndola sola.
 7. **Fase 5, Parte 1:** el código nuevo usa `print` como el resto de los módulos. Cuando exista `eventos.py`, el aviso de cierre y los mensajes de memoria deben pasar al bus.
 8. Ajustar con datos reales el umbral del 60 % y la regla alta/baja (2+ menciones o afirmación explícita).
+
+---
+
+## 9. Corrección posterior: consolidación por tandas, y `olvidar_hecho` y la evidencia
+
+### 9.1 Consolidación por tandas (sustituye al recorte de 6.000 caracteres)
+
+| Campo | Detalle |
+|---|---|
+| Síntoma | Con un lote de turnos de más de ~6.000 caracteres (sesión larga o varias sesiones acumuladas en `consolidacion_pendiente.json`), `_recortar_conversacion` conservaba solo los últimos 6.000 caracteres. Lo anterior no llegaba al LLM y, al salir bien la consolidación, **se retiraba de la cola y del disco sin consolidar**: pérdida silenciosa. |
+| Causa raíz | La consolidación trataba el lote entero como una sola petición con tope de tamaño, y el cierre retiraba `len(turnos)` turnos aunque solo se hubiera enviado una parte. |
+| Solución | `rag_memoria.dividir_en_tandas()` agrupa los turnos (sin cortarlos ni reordenarlos) en tandas de ≤ 6.000 caracteres; un turno que por sí solo supera el límite forma su propia tanda, entera. `consolidar_sesion_cognitiva` conserva su firma y consolida **todas** las tandas en orden (se detiene en la primera que falla). `consolidar_turnos_pendientes` (idle worker) retira los turnos tanda a tanda. `CierreSesion` recibe `dividir=` (opcional; sin él, una sola tanda como antes) y aplica **un único plazo total de 15 s** a todas las tandas: tras cada tanda correcta retira sus turnos y actualiza `consolidacion_pendiente.json`; vencido el plazo no empieza otra, y lo que falta queda cifrado en disco para la próxima sesión. `main.py` pasa `dividir_en_tandas`. |
+| Archivos | `rag_memoria.py`, `cierre_sesion.py`, `main.py`, `pruebas/pruebas_memoria.py` |
+
+Se eliminó `_recortar_conversacion`: ya nada se descarta sin consolidar.
+
+Detalle de la tanda en vuelo: si el plazo vence mientras una tanda está en la petición al LLM, esa tanda termina en su hilo (daemon) y se retira al acabar; si el proceso sale antes, sigue en disco y se consolida en el próximo arranque. En ningún caso se empieza una tanda nueva después del plazo.
+
+### 9.2 `olvidar_hecho` y la columna `evidencia`
+
+`olvidar_elemento("hecho", id)` ejecuta `DELETE FROM hechos_cognitivos WHERE id_hecho = ?`, que borra la **fila entera**, y con ella la columna `evidencia` (cifrada). No hizo falta corregir código; se añadió la prueba que lo demuestra (M-127 y M-128). La evidencia **sí** se guarda, a propósito, en la lista de olvidos del perfil (también cifrada), para que el turno original no vuelva a aparecer en las búsquedas del historial.
+
+### 9.3 Pruebas nuevas
+
+| Prueba | Qué comprueba |
+|---|---|
+| M-127 | Tras olvidar un hecho no queda su fila en la tabla ni su texto cifrado en la columna `evidencia`. |
+| M-128 | Mismo resultado por la herramienta `olvidar_hecho` con pregunta y confirmación «sí». |
+| M-145 a M-148 | División en tandas: cada tanda ≤ 6.000 caracteres (4 tandas, máximo 5.946, con 40 turnos); ningún turno se pierde ni se reordena; un turno enorme va solo y entero; casos vacío y corto. |
+| M-149 a M-151 | 16.215 caracteres → 3 llamadas al LLM, todas OK; los 30 turnos llegan al LLM (30/30, también los más antiguos); se guardan hechos del primer y del último turno. |
+| M-152 | Idle worker: si la 2.ª tanda falla, la 1.ª queda retirada y quedan 19 de 30 turnos pendientes. |
+| M-153 a M-157 | Cierre con plazo total de 1 s y tandas de 0,45 s (60 turnos, 6 tandas): 3 tandas hechas, el resto pendiente; lo pendiente en disco coincide con la cola y está cifrado (sin texto en claro); consolidados + pendientes = 60 turnos en orden; en la sesión siguiente el idle worker consolida el resto: los 60 turnos se ven una sola vez (3+3 de 6 tandas), cola vacía y archivo borrado. |
+
+Nota sobre M-151: el embedding simulado fusiona hechos parecidos (comportamiento normal de deduplicación), por eso la prueba usa textos con palabras distintas y comprueba el primer y el último dato, no el recuento total (8 hechos guardados de 30 turnos).
+
+### 9.4 Verificación (nivel 1, sin red)
+
+| Suite | Resultado | Cómo |
+|---|---|---|
+| `pruebas/pruebas_memoria.py` | **157/157 OK** | `PYTHONUTF8=1 .\venv\Scripts\python.exe pruebas\pruebas_memoria.py` (los tiempos de 0,45 s y 1 s son de prueba). |
+| `pruebas/pruebas_cuota.py` | **65/65 OK** | `.\venv\Scripts\python.exe pruebas\pruebas_cuota.py` |
+| `pruebas/pruebas_guardado.py --nivel 1` | **229/229 OK** | `.\venv\Scripts\python.exe pruebas\pruebas_guardado.py --nivel 1` |
+| `py_compile` | OK | `rag_memoria.py`, `cierre_sesion.py`, `main.py`, `pruebas/pruebas_memoria.py` |
+
+Las tres corridas son de la misma sesión, tras el último cambio. Errores durante la corrección: tres pruebas mías fallaron por defectos de la propia prueba (flujo de confirmación mal invocado, hechos fusionados por parecido y tiempos mal calibrados con el coste de indexar); se corrigieron sin tocar el código de producción.
+
+### 9.5 Límites y prueba manual
+
+- El plazo de 15 s es total: con una sesión muy larga, 1 tanda puede tardar varios segundos en la API real. No se midió el tiempo por tanda con Gemini real; solo con LLM simulado.
+- Cada tanda extra es **una petición más** a la ruta RÁPIDA al cerrar (antes se descartaba el exceso). Con cuota agotada, la tanda falla y queda en disco.
+- Prueba manual: tener una conversación de más de ~6.000 caracteres (unas 15-20 intervenciones largas), pulsar Ctrl+C y observar en consola cuántas llamadas «Consolidación» aparecen; si no alcanzan en 15 s, el siguiente arranque debe decir «N turnos de una sesión anterior pendientes de consolidar».
