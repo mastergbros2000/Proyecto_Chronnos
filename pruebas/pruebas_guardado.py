@@ -144,9 +144,12 @@ def _cargar_funciones_cerebro() -> dict:
               "_detectar_imitacion", "_corregir_imitacion", "_verificar_stream", "MENSAJE_ACCION_NO_REALIZADA",
               "_RESPALDO_CERRAR", "_RESPALDO_GUARDAR", "_RESPALDO_BORRAR", "_RESPALDO_ABRIR", "_RESPALDO_ESCRIBIR",
               "_AFIRMACIONES_ACCION", "_RE_PREGUNTA_GUARDADO", "_RE_CONSULTA_PASADA",
-              "_ULTIMA_ACCION_RUTA", "_RE_DONDE_GUARDASTE", "_responder_donde_guardaste"}
+              "_ULTIMA_ACCION_RUTA", "_RE_DONDE_GUARDASTE", "_responder_donde_guardaste",
+              "_registrar_turno_conversacional",   # usado por _verificar_stream (historial + cola de consolidación)
+              "HERRAMIENTAS_MEMORIA", "_RESPALDO_RECORDAR", "_RESPALDO_OLVIDAR"}   # usados por _ejecutar_react / _AFIRMACIONES_ACCION
     from PIL import Image   # solo para evaluar la anotación de _ejecutar_herramienta_individual
-    ns = {"re": re, "unicodedata": unicodedata, "Image": Image, "_frase_usuario_actual": "", "json": json}
+    ns = {"re": re, "unicodedata": unicodedata, "Image": Image, "_frase_usuario_actual": "", "json": json,
+          "notificar_actividad": lambda texto="": None}   # la cola de consolidación no se prueba aquí
     for nodo in ast.parse(src).body:
         nombre = getattr(nodo, "name", None)
         if nombre is None and isinstance(nodo, ast.Assign) and isinstance(nodo.targets[0], ast.Name):

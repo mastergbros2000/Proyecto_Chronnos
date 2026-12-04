@@ -29,13 +29,19 @@ from persistencia_sqlite import (
 )
 # Fase 4 (Parte 3): Módulo RAG de Memoria Cognitiva
 from rag_memoria import (
-    inicializar_rag,
+    inicializar_rag_en_segundo_plano,
     evaluar_sugerencia_proactiva,
     consolidar_sesion_cognitiva,
+    dividir_en_tandas,
     iniciar_idle_worker,
-    notificar_actividad
+    notificar_actividad,
+    tomar_turnos_pendientes,
+    persistir_turnos_pendientes,
+    retirar_turnos_consumidos,
+    INSTRUCCION_SISTEMA_CONSOLIDACION
 )
-from cerebro import generar_con_respaldo as _llm_ligera_wrapper
+from cierre_sesion import CierreSesion
+from cerebro import generar_texto_ligero
 
 # Enlace proactivo de alarmas y agenda con el sintetizador de voz
 registrar_callback_voz(hablar)
@@ -55,40 +61,58 @@ inicializar_db()
 generar_respaldo_rotativo()
 id_sesion_activa = crear_sesion()
 
-# Fase 4 (Parte 3): Inicialización del RAG cognitivo + Idle Worker
-inicializar_rag()
+# Fase 4 (Parte 3): Inicialización del RAG cognitivo + Idle Worker.
+# Tablas y FTS en el acto; el modelo de embeddings (lo lento) se carga y precalienta en segundo plano, sin bloquear
+# «Sistemas en línea». Mientras no esté listo, las consultas usan el respaldo léxico (cerebro._obtener_memoria_con_timeout).
+inicializar_rag_en_segundo_plano()
 
 def _funcion_llm_consolidacion(prompt: str) -> str:
-    """Adaptador síncrono para consolidación cognitiva con la API principal."""
-    try:
-        resp = _llm_ligera_wrapper([prompt], None)
-        return getattr(resp, 'text', '') or ''
-    except Exception:
-        return ''
+    """Adaptador de la consolidación cognitiva: ruta RÁPIDA, prompt exacto (sin historial ni prompt de Chronnos) y
+    sin excepciones (generar_texto_ligero devuelve "" si nadie responde; la consolidación deja los turnos pendientes)."""
+    return generar_texto_ligero(prompt, INSTRUCCION_SISTEMA_CONSOLIDACION)
 
 iniciar_idle_worker(_funcion_llm_consolidacion)
 
 hablar("Sistemas en línea. Llámame por mi nombre si me necesitas.")
 print("[Modo reposo: Esperando la palabra 'Chronnos'...]")
 
+def _finalizar_sesion_db():
+    cerrar_sesion(id_sesion_activa)
+    limpiar_buffer()
+
+# Cierre ÚNICO de la memoria (apagado por voz, Ctrl+C y KeyboardInterrupt lo comparten): vuelca a SQLite, persiste los
+# turnos sin consolidar, avisa por voz y consolida con plazo de 15 s. Ver cierre_sesion.py.
+cierre = CierreSesion(
+    volcar=lambda: volcar_buffer_a_sqlite(id_sesion_activa, memoria_activa),
+    finalizar=_finalizar_sesion_db,
+    tomar_pendientes=tomar_turnos_pendientes,
+    persistir_pendientes=persistir_turnos_pendientes,
+    retirar_pendientes=retirar_turnos_consumidos,
+    consolidar=lambda texto: consolidar_sesion_cognitiva(texto, _funcion_llm_consolidacion),
+    avisar=hablar,
+    dividir=dividir_en_tandas,
+)
+
+def _cerrar_memoria_sesion(motivo: str):
+    cierre.ejecutar(motivo)
+
 def apagar_sistema():
     hablar("Desconectando el sistema. Hasta luego.")
     time.sleep(2.0)
     cerrar_navegador(finalizar_hilo=True)
-    # Fase 4 (Parte 3): Consolidación cognitiva de la sesión antes de cerrar
-    try:
-        from memoria import obtener_resumen_sesion
-        resumen = obtener_resumen_sesion()
-        if resumen:
-            consolidar_sesion_cognitiva(resumen, _funcion_llm_consolidacion)
-    except Exception:
-        pass
-    # Fase 4: Volcado de memoria RAM a SQLite antes de liberar
-    volcar_buffer_a_sqlite(id_sesion_activa, memoria_activa)
-    cerrar_sesion(id_sesion_activa)
-    limpiar_buffer()
+    _cerrar_memoria_sesion("apagado por voz")
     pygame.mixer.quit()
     sys.exit(0)
+
+def _cerrar_generador(generador):
+    """Cierra el generador de la respuesta en streaming: su `finally` escribe el turno en el historial y en la cola de
+    consolidación. Tras un barge-in hablar_stream deja de consumirlo, pero no lo cierra."""
+    cerrar = getattr(generador, "close", None)
+    if callable(cerrar):
+        try:
+            cerrar()
+        except ValueError as e:   # 'generator already executing': el hilo sintetizador aún lo está usando
+            print(f"[Sistema: el generador de la respuesta seguía en uso y no se cerró ahora: {e}]")
 
 VARIANTES_CRONOS = {
     "cronos", "chronos", "chronnos", "crono", "chrono", "kronos", "krono", 
@@ -123,26 +147,26 @@ _detener_ejecucion = False
 def _manejar_sigint(signum, frame):
     """Manejador inmediato de Ctrl+C en Windows para liberar recursos y salir sin bloqueos."""
     global _detener_ejecucion
+    if cierre.iniciado:
+        # Segundo Ctrl+C (o cierre ya en marcha): salida inmediata. Nada se pierde: los turnos sin consolidar ya
+        # están persistidos en disco y se consolidan en el próximo arranque.
+        print("\n[Sistema: segundo Ctrl+C; salida inmediata.]")
+        os._exit(0)
     _detener_ejecucion = True
-    print("\n[Sistema: Ctrl+C detectado. Cerrando Chronnos de inmediato...]")
+    print("\n[Sistema: Ctrl+C detectado. Cerrando Chronnos...]")
     try:
         detener_habla()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[Sistema: no se pudo detener el habla: {e}]")
     try:
         cerrar_navegador(finalizar_hilo=True)
-    except Exception:
-        pass
-    try:
-        volcar_buffer_a_sqlite(id_sesion_activa, memoria_activa)
-        cerrar_sesion(id_sesion_activa)
-        limpiar_buffer()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[Sistema: no se pudo cerrar el navegador: {e}]")
+    _cerrar_memoria_sesion("Ctrl+C")   # consolida ANTES de salir (antes hacía os._exit sin consolidar)
     try:
         pygame.mixer.quit()
-    except Exception:
-        pass
+    except pygame.error as e:
+        print(f"[Sistema: no se pudo cerrar el mezclador de audio: {e}]")
     os._exit(0)
 
 signal.signal(signal.SIGINT, _manejar_sigint)
@@ -214,24 +238,16 @@ try:
                         # Registrar el turno en el buffer de consolidación
                         notificar_actividad(f"[Usuario]: {comando}\n[Chronnos]: {respuesta}")
                     else:
-                        hablar_stream(respuesta)
-                    
+                        try:
+                            hablar_stream(respuesta)
+                        finally:
+                            _cerrar_generador(respuesta)   # registra el turno aunque hubiera barge-in
+
                 print("\n[Volviendo al modo reposo... Esperando a 'Chronnos']")
 
 except KeyboardInterrupt:
     print("\n[Sistema: Interrupción manual detectada (Ctrl+C). Apagando Chronnos de forma segura...]")
     cerrar_navegador(finalizar_hilo=True)
-    # Fase 4 (Parte 3): Consolidación cognitiva antes del cierre forzado
-    try:
-        from memoria import obtener_resumen_sesion
-        resumen = obtener_resumen_sesion()
-        if resumen:
-            consolidar_sesion_cognitiva(resumen, _funcion_llm_consolidacion)
-    except Exception:
-        pass
-    # Fase 4: Volcado de seguridad antes del cierre forzado
-    volcar_buffer_a_sqlite(id_sesion_activa, memoria_activa)
-    cerrar_sesion(id_sesion_activa)
-    limpiar_buffer()
+    _cerrar_memoria_sesion("KeyboardInterrupt")
     pygame.mixer.quit()
     sys.exit(0)

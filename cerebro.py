@@ -7,6 +7,7 @@ import base64
 import io
 import re
 import queue
+import sqlite3
 import unicodedata
 from types import SimpleNamespace
 from pathlib import Path
@@ -201,6 +202,13 @@ PROMPT_SISTEMA_BASE = (
     "'en Documentos', 'en la carpeta X') y el nombre del archivo sin extensión.\n"
     "8. Si preguntan dónde guardaste o abriste algo, responde SIEMPRE con el nombre y la ubicación que figuran en la última "
     "línea '[Acción]' del historial (ej.: 'Lo guardé como quien soy, en el escritorio'); nunca solo la ubicación.\n"
+    "9. Si el usuario te da un dato personal (su nombre, cómo quiere que lo trates, un gusto) o una regla permanente "
+    "(«cada vez que te pida X, haz Y», «de ahora en adelante...», «recuerda que...»), guárdalo AL INSTANTE con "
+    "'recordar_dato_usuario'. Nunca afirmes que recordaste o guardaste algo si la herramienta no lo confirmó. "
+    "El usuario es otra persona distinta de ti: tú eres Chronnos.\n"
+    "10. Si el usuario pregunta qué recuerdas o qué sabes de él, usa 'listar_memoria'. Si pide olvidar o borrar algo de "
+    "tu memoria, usa 'olvidar_hecho': el sistema le pide confirmación y solo su respuesta lo borra. Nunca afirmes que "
+    "olvidaste o borraste un recuerdo: eso lo confirma el sistema.\n"
 )
 
 # Órdenes de ciclo de vida solicitadas por el LLM; main.py las consume tras procesar_respuesta().
@@ -240,6 +248,13 @@ historial_conversacion = memoria_activa
 # Fase 4 (Parte 3): Módulo RAG de Memoria Cognitiva
 from rag_memoria import (
     formatear_memoria_para_prompt,
+    bloque_memoria_rapido,
+    bloque_perfil_y_reglas,
+    recordar_dato,
+    listar_memoria as _rag_listar_memoria,
+    olvidar_elemento,
+    buscar_hechos_por_texto,
+    cobertura_en_texto,
     registrar_uso_herramienta,
     notificar_actividad,
     inicializar_rag
@@ -256,8 +271,33 @@ def _obtener_resumen_ventanas() -> str:
     except Exception:
         return "Información de ventanas no disponible."
 
+# Bloque [MEMORIA RELEVANTE (RAG)] del turno en curso (lo fija procesar_respuesta y lo borra al empezar cada turno).
+_bloque_memoria_turno: str = ""
+
+def _bloque_usuario_seguro() -> str:
+    """Perfil + reglas permanentes para el prompt. Un fallo del perfil nunca debe romper la construcción del prompt."""
+    try:
+        return bloque_perfil_y_reglas()
+    except Exception as e:   # E/S, cifrado, perfil corrupto: se informa y el prompt sale sin este bloque
+        print(f"[Memoria: no se pudo leer el perfil para el prompt ({type(e).__name__}: {e})]")
+        return ""
+
 def _armar_prompt_sistema_actualizado() -> str:
-    """Construye el prompt de sistema inyectando dinámicamente la conciencia situacional del escritorio."""
+    """Construye el prompt de sistema inyectando la conciencia situacional del escritorio, el perfil y las reglas
+    permanentes del usuario (SIEMPRE, sin depender del RAG) y los recuerdos relevantes del turno. Todos los proveedores
+    lo usan: antes la memoria solo llegaba a Gemini."""
+    return _armar_prompt_sistema_base() + _bloque_usuario_y_memoria()
+
+def _bloque_usuario_y_memoria() -> str:
+    partes = []
+    usuario = _bloque_usuario_seguro()
+    if usuario:
+        partes.append(usuario)
+    if _bloque_memoria_turno:
+        partes.append(_bloque_memoria_turno)
+    return ("\n" + "\n\n".join(partes) + "\n") if partes else ""
+
+def _armar_prompt_sistema_base() -> str:
     ventanas_str = _obtener_resumen_ventanas()
     return (
         f"{PROMPT_SISTEMA_BASE}\n"
@@ -271,6 +311,222 @@ def _armar_prompt_sistema_actualizado() -> str:
         f"- Ante 'REQUIERE_NOMBRE_GUARDADO', pregunta nombre y carpeta; al responder, invoca 'resolver_confirmacion_cierre' con accion 'guardar' (el sistema toma el nombre y la carpeta de lo que dijo el usuario; NUNCA inventes ni envíes rutas). Dile al usuario solo lo que devuelva la herramienta (ubicación en lenguaje natural y nombre sin extensión), nunca una ruta completa.\n"
         f"- Para consultar especificaciones detalladas de hardware (CPU, GPU, RAM, placa), invoca 'obtener_especificaciones_hardware'.\n"
     )
+
+# ---------------------------------------------------------------------------------------------------------------
+# Memoria explícita: lo que el usuario pide recordar se guarda AL INSTANTE (sin esperar a la consolidación).
+# Igual que con el guardado de archivos, la fuente de verdad es la FRASE REAL del usuario (_frase_usuario_actual):
+#  - regla / preferencia: se guarda la frase literal (sin la palabra de activación), nunca la paráfrasis del modelo;
+#  - nombre / trato / dato: el texto del modelo solo se acepta si ≥60 % de sus raíces aparecen en la frase.
+# ---------------------------------------------------------------------------------------------------------------
+# Espejo de main.VARIANTES_CRONOS (no se importa main.py: ejecuta todo al cargarse).
+_VARIANTES_ACTIVACION = ("chronnos", "chronos", "cronos", "crono", "chrono", "kronos", "krono", "clonos", "clono",
+                         "coronos", "trono", "tronos", "cronus", "kronus", "prono", "pronos", "conos", "cono", "colonos")
+_RE_RELLENO_INICIAL = re.compile(
+    r"^[\W_]*(?:(?:" + "|".join(sorted(_VARIANTES_ACTIVACION + ("oye", "ey", "eh", "hola", "vale", "ok", "okey", "bueno",
+                                                                 r"por\s+favor"), key=len, reverse=True))
+    + r")\b[\W_]*)+", re.IGNORECASE)
+UMBRAL_COBERTURA_FRASE = 0.6
+MIN_PALABRAS_FRASE_LITERAL = 3
+
+def _limpiar_frase_usuario(frase: str) -> str:
+    """Frase del usuario sin la palabra de activación ni el relleno inicial («Chronnos,», «oye», «por favor»)."""
+    return _RE_RELLENO_INICIAL.sub("", frase or "", count=1).strip()
+
+def _palabras_normalizadas(texto: str) -> list[str]:
+    return re.findall(r"[a-z0-9ñ]+", _sin_tildes((texto or "").lower()))
+
+# Fracción de las raíces del contenido presentes en la frase real (misma función que valida la consolidación).
+_cobertura_en_frase = cobertura_en_texto
+
+def recordar_dato_usuario(tipo: str, contenido: str) -> str:
+    """Guarda AL INSTANTE algo que el usuario quiere que recuerdes siempre. 'tipo': 'nombre' (cómo se llama el usuario), 'trato' (cómo quiere que lo llames), 'preferencia' (un gusto o preferencia personal), 'regla' (regla permanente como «cada vez que te pida X, haz Y» o «de ahora en adelante...») o 'dato' (otro dato personal duradero). 'contenido': el nombre, el trato o el dato en una frase corta; para 'regla' y 'preferencia' el sistema guarda la frase exacta que dijo el usuario."""
+    tipo_l = (tipo or "").strip().lower()
+    frase = _frase_usuario_actual or ""
+    if tipo_l in ("regla", "preferencia"):
+        texto = _limpiar_frase_usuario(frase)
+        if len(re.findall(r"\w+", texto)) < MIN_PALABRAS_FRASE_LITERAL:
+            print(f"[Memoria: no se guarda la {tipo_l}: la frase del usuario no la contiene ({frase!r})]")
+            return f"No lo guardé: no escuché la {tipo_l} completa en lo que dijiste. Dímela en una sola frase."
+    elif tipo_l in ("nombre", "trato", "dato"):
+        texto = (contenido or "").strip()
+        cobertura = _cobertura_en_frase(texto, frase)
+        if cobertura < UMBRAL_COBERTURA_FRASE:
+            print(f"[Memoria: se rechaza {tipo_l}={texto!r}: solo {cobertura:.0%} coincide con la frase {frase!r}]")
+            return "No lo guardé: no coincide con lo que dijiste. Repítemelo con tus palabras."
+    else:
+        texto = (contenido or "").strip()
+    try:
+        return recordar_dato(tipo_l, texto)["mensaje"]
+    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as e:
+        print(f"[Memoria: error al guardar {tipo_l}: {type(e).__name__}: {e}]")
+        return "No lo guardé: hubo un error al escribir en la memoria."
+
+# ---------------------------------------------------------------------------------------------------------------
+# Listar y olvidar. Mismo criterio que el descarte de cambios: olvidar_hecho NUNCA borra; deja un borrado pendiente y
+# pregunta. Solo la frase REAL siguiente del usuario, clasificada por código (_enrutar_olvido_pendiente, antes del LLM),
+# autoriza el borrado. El modelo no tiene ninguna herramienta para confirmarlo.
+# ---------------------------------------------------------------------------------------------------------------
+TTL_OLVIDO_S = 60.0
+_AUTORIZACION_OLVIDO_TTL_S = 5.0
+_reloj_olvido = time.time           # inyectable en pruebas
+_olvido_pendiente: dict | None = None   # {"tipo", "id", "texto", "creado"}
+_olvido_autorizado_ts = 0.0
+_NUMEROS_PALABRA = {"uno": 1, "una": 1, "primera": 1, "primero": 1, "dos": 2, "segunda": 2, "segundo": 2, "tres": 3,
+                    "tercera": 3, "tercero": 3, "cuatro": 4, "cinco": 5, "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10}
+_RE_REFERENCIA_NUMERO = re.compile(
+    r"\b(regla|preferencia|dato|hecho)\s+(?:n[uú]mero\s+)?(\d+|" + "|".join(_NUMEROS_PALABRA) + r")\b", re.IGNORECASE)
+_PALABRAS_DE_ORDEN_OLVIDO = {"olvida", "olvidar", "olvidalo", "olvidala", "olvides", "borra", "borrar", "borralo", "elimina",
+                             "eliminar", "quita", "quitar", "regla", "preferencia", "dato", "hecho", "recuerdo", "memoria"}
+_SI_OLVIDO = {"si", "claro", "confirmo", "dale", "hazlo", "olvidalo", "olvidala", "borralo", "borrala", "adelante",
+              "exacto", "correcto", "ok", "vale", "afirmativo"}
+_NO_OLVIDO = {"no", "cancela", "cancelar", "cancelalo", "dejalo", "dejala", "espera", "nunca", "nada"}
+
+def _clasificar_si_no(texto: str) -> str | None:
+    """'si' | 'no' | None (otra cosa). Frase corta (≤5 palabras sin la palabra de activación). Ante cualquier señal de
+    negación gana el 'no': ante la duda NUNCA se borra."""
+    palabras = _palabras_normalizadas(_limpiar_frase_usuario(texto))
+    if not palabras or len(palabras) > 5:
+        return None
+    if any(p in _NO_OLVIDO for p in palabras) or "mejor no" in " ".join(palabras):
+        return "no"
+    if any(p in _SI_OLVIDO for p in palabras) or " ".join(palabras) in ("por supuesto", "si por favor"):
+        return "si"
+    return None
+
+def autorizar_olvido_por_usuario() -> None:
+    """Registra que el USUARIO acaba de confirmar el olvido pendiente (un solo uso, válido unos segundos)."""
+    global _olvido_autorizado_ts
+    _olvido_autorizado_ts = _reloj_olvido()
+
+def _consumir_autorizacion_olvido() -> bool:
+    global _olvido_autorizado_ts
+    ok = _olvido_autorizado_ts > 0 and _reloj_olvido() - _olvido_autorizado_ts <= _AUTORIZACION_OLVIDO_TTL_S
+    _olvido_autorizado_ts = 0.0
+    return ok
+
+def _ejecutar_olvido_autorizado() -> str:
+    """Borra el elemento pendiente SOLO con la autorización del usuario recién concedida. Sin ella, no hace nada."""
+    global _olvido_pendiente
+    pendiente = _olvido_pendiente
+    if not _consumir_autorizacion_olvido() or pendiente is None:
+        print("[Memoria: intento de olvido sin confirmación del usuario; no se borra nada]")
+        return "No borré nada: el usuario no lo confirmó."
+    _olvido_pendiente = None
+    try:
+        res = olvidar_elemento(pendiente["tipo"], pendiente["id"])
+    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as e:
+        print(f"[Memoria: error al olvidar {pendiente}: {type(e).__name__}: {e}]")
+        return "No pude olvidarlo: hubo un error al escribir en la memoria."
+    if not res["ok"]:
+        return "Eso ya no estaba en mi memoria."
+    return "Listo, ya lo olvidé."
+
+def _enrutar_olvido_pendiente(comando: str) -> str | None:
+    """Con un olvido pendiente, la frase siguiente del usuario se resuelve aquí, ANTES del LLM:
+    sí -> se autoriza y se borra; no -> se cancela; otra cosa (o pasado el TTL) -> se cancela y la frase sigue su
+    camino normal (devuelve None). Sin pendiente devuelve None."""
+    global _olvido_pendiente
+    pendiente = _olvido_pendiente
+    if pendiente is None:
+        return None
+    if _reloj_olvido() - pendiente["creado"] > TTL_OLVIDO_S:
+        print("[Memoria: el olvido pendiente caducó sin respuesta; no se borra nada]")
+        _olvido_pendiente = None
+        return None
+    decision = _clasificar_si_no(comando)
+    if decision == "si":
+        autorizar_olvido_por_usuario()   # única fuente de autorización: la frase real del usuario
+        return _ejecutar_olvido_autorizado()
+    _olvido_pendiente = None
+    if decision == "no":
+        return "De acuerdo, no lo olvido."
+    print("[Memoria: la respuesta no fue sí ni no; se cancela el olvido pendiente]")
+    return None
+
+def _candidatos_memoria(datos: dict) -> list[tuple[str, object, str]]:
+    """(tipo, id, texto) de todo lo que se puede olvidar, en el MISMO orden que lee listar_memoria."""
+    c = [("regla", r["id"], r["texto"]) for r in datos["reglas"]]
+    c += [("preferencia", p["id"], p["texto"]) for p in datos["preferencias"]]
+    c += [("hecho", h["id"], h["contenido"]) for h in datos["hechos"]]
+    return c
+
+def _resolver_referencia_olvido(referencia: str) -> tuple[tuple | None, str]:
+    """Encuentra qué quiere olvidar el usuario: por número de la lista («regla 2», «dato tres»), por nombre/trato o
+    por la mejor coincidencia de texto. Devuelve ((tipo, id, texto) | None, mensaje si no se pudo)."""
+    datos = _rag_listar_memoria()
+    norm = " ".join(_palabras_normalizadas(referencia))
+    m = _RE_REFERENCIA_NUMERO.search(_sin_tildes(referencia.lower()))
+    if m:
+        tipo = {"dato": "hecho"}.get(m.group(1).lower(), m.group(1).lower())
+        n = int(m.group(2)) if m.group(2).isdigit() else _NUMEROS_PALABRA[m.group(2).lower()]
+        lista = [x for x in _candidatos_memoria(datos) if x[0] == tipo]
+        if 1 <= n <= len(lista):
+            return lista[n - 1], ""
+        return None, f"No tengo {m.group(1).lower()} número {n}. Pregúntame qué recuerdo de ti para ver la lista."
+    if re.search(r"\b(?:mi nombre|como me llamo)\b", norm) and datos["nombre"]:
+        return ("nombre", None, datos["nombre"]), ""
+    if re.search(r"\b(?:el trato|como me tratas)\b", norm) and datos["trato"]:
+        return ("trato", None, datos["trato"]), ""
+    util = " ".join(p for p in norm.split() if p not in _PALABRAS_DE_ORDEN_OLVIDO)
+    if not util:
+        return None, "¿Qué quieres que olvide? Dímelo con tus palabras o por su número de la lista."
+    candidatos = _candidatos_memoria(datos)
+    ids_hechos = {x[1] for x in candidatos if x[0] == "hecho"}
+    candidatos += [("hecho", h["id"], h["contenido"]) for h in buscar_hechos_por_texto(util) if h["id"] not in ids_hechos]
+    if re.search(r"\bregla", norm):
+        candidatos = [x for x in candidatos if x[0] == "regla"] or candidatos
+    elif re.search(r"\bpreferencia", norm):
+        candidatos = [x for x in candidatos if x[0] == "preferencia"] or candidatos
+    puntuados = sorted(((_cobertura_en_frase(util, x[2]), i, x) for i, x in enumerate(candidatos)), key=lambda t: (-t[0], t[1]))
+    if not puntuados or puntuados[0][0] < 0.5:
+        return None, "No encontré eso en mi memoria. Pregúntame qué recuerdo de ti y dime el número de lo que quieres olvidar."
+    if len(puntuados) > 1 and puntuados[1][0] == puntuados[0][0]:
+        return None, (f"Hay más de una coincidencia: {puntuados[0][2][2]}, o {puntuados[1][2][2]}. "
+                      "Dime cuál, por ejemplo con su número de la lista.")
+    return puntuados[0][2], ""
+
+def listar_memoria() -> str:
+    """Dice lo que Chronnos recuerda del usuario: su nombre, sus reglas permanentes, sus preferencias y otros datos guardados, numerados para poder olvidarlos. Úsala cuando el usuario pregunte qué recuerdas o qué sabes de él."""
+    try:
+        datos = _rag_listar_memoria()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as e:
+        print(f"[Memoria: error al listar: {type(e).__name__}: {e}]")
+        return "No pude leer mi memoria en este momento."
+    partes = []
+    if datos["nombre"]:
+        partes.append(f"Te llamas {datos['nombre']}.")
+    if datos["trato"]:
+        partes.append(f"Te trato de {datos['trato']}.")
+    for titulo, clave, campo, etiqueta in (("Tus reglas permanentes", "reglas", "texto", "regla"),
+                                           ("Tus preferencias", "preferencias", "texto", "preferencia"),
+                                           ("Otros datos que recuerdo", "hechos", "contenido", "dato")):
+        if datos[clave]:
+            # Hechos de confianza baja (posibles errores del reconocimiento de voz): se dicen, marcados.
+            elementos = ". ".join(f"{etiqueta} {i}: {x[campo].rstrip('.')}"
+                                  + (", no confirmado" if x.get("confianza") == "baja" else "")
+                                  for i, x in enumerate(datos[clave], 1))
+            partes.append(f"{titulo}. {elementos[0].upper()}{elementos[1:]}.")
+    if datos["total_hechos"] > len(datos["hechos"]):
+        partes.append(f"Y tengo {datos['total_hechos'] - len(datos['hechos'])} datos más guardados.")
+    if not partes:
+        return "Todavía no tengo nada guardado sobre ti."
+    return " ".join(partes) + " Si quieres que olvide algo, dime por ejemplo: olvida la regla 1."
+
+def olvidar_hecho(referencia: str) -> str:
+    """Pide olvidar algo de la memoria de Chronnos. 'referencia': lo que el usuario quiere que olvides, con sus palabras o por su número en la lista ('regla 2', 'dato 3', 'mi nombre'). NO borra nada por sí sola: el sistema le pregunta al usuario si lo confirma y solo su respuesta lo borra."""
+    global _olvido_pendiente
+    ref = (referencia or "").strip() or _limpiar_frase_usuario(_frase_usuario_actual)
+    try:
+        elegido, mensaje = _resolver_referencia_olvido(ref)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as e:
+        print(f"[Memoria: error al buscar qué olvidar: {type(e).__name__}: {e}]")
+        return "No pude revisar mi memoria en este momento."
+    if elegido is None:
+        _olvido_pendiente = None
+        return mensaje
+    tipo, id_elemento, texto = elegido
+    _olvido_pendiente = {"tipo": tipo, "id": id_elemento, "texto": texto, "creado": _reloj_olvido()}
+    return f"¿Quieres que olvide esto: {texto.rstrip('.')}? Di sí o no."
 
 class RespuestaFalsa:
     def __init__(self, mensaje):
@@ -316,7 +572,10 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "leer_pagina_actual", "description": "Lee y extrae el texto principal del contenido de la página web activa.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "capturar_pantalla", "description": "Toma una captura de la pantalla completa del sistema para análisis visual.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "apagar_chronnos", "description": "Apaga y cierra el programa Chronnos (este asistente) guardando su memoria. NO apaga ni reinicia el computador. Úsala ante 'apagar sistema', 'apágate', 'desconéctate'.", "parameters": {"type": "object", "properties": {}}}},
-        {"type": "function", "function": {"name": "entrar_en_reposo", "description": "Pone a Chronnos en reposo esperando la palabra de activación; el programa sigue abierto. Úsala cuando el usuario diga que descanses o te quedes en segundo plano.", "parameters": {"type": "object", "properties": {}}}}
+        {"type": "function", "function": {"name": "entrar_en_reposo", "description": "Pone a Chronnos en reposo esperando la palabra de activación; el programa sigue abierto. Úsala cuando el usuario diga que descanses o te quedes en segundo plano.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "recordar_dato_usuario", "description": "Guarda AL INSTANTE algo que el usuario quiere que recuerdes siempre: su nombre, cómo quiere que lo trates, una preferencia, una regla permanente («cada vez que te pida X, haz Y», «de ahora en adelante...») u otro dato personal duradero. Para 'regla' y 'preferencia' el sistema guarda la frase exacta del usuario.", "parameters": {"type": "object", "properties": {"tipo": {"type": "string", "enum": ["nombre", "trato", "preferencia", "regla", "dato"], "description": "Qué se guarda."}, "contenido": {"type": "string", "description": "El nombre, el trato o el dato, en una frase corta."}}, "required": ["tipo", "contenido"]}}},
+        {"type": "function", "function": {"name": "listar_memoria", "description": "Dice lo que Chronnos recuerda del usuario (nombre, reglas permanentes, preferencias y otros datos), numerado para poder olvidarlo. Úsala cuando pregunte qué recuerdas o qué sabes de él.", "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "olvidar_hecho", "description": "Pide olvidar algo de la memoria. NO borra nada por sí sola: el sistema le pregunta al usuario si lo confirma y solo su respuesta lo borra.", "parameters": {"type": "object", "properties": {"referencia": {"type": "string", "description": "Lo que el usuario quiere que olvides, con sus palabras o por su número en la lista ('regla 2', 'dato 3', 'mi nombre')."}}, "required": ["referencia"]}}}
     ]
 
 class LectorFunctionCall:
@@ -460,8 +719,9 @@ cache_estado_temporal = {}
 CACHE_TTL_SEGUNDOS = 12.0
 
 def _obtener_memoria_con_timeout(comando: str, timeout_s: float = 2.0) -> str:
-    """Consulta formatear_memoria_para_prompt en un hilo daemon con timeout estricto de 2s."""
-    resultado = [""]
+    """Consulta formatear_memoria_para_prompt en un hilo daemon con timeout estricto de 2s. Si vence (o falla), NO se
+    descarta toda la memoria: se usa el respaldo rápido (perfil + búsqueda léxica FTS5, sin embeddings)."""
+    resultado = [None]
     def _worker():
         try:
             resultado[0] = formatear_memoria_para_prompt(comando)
@@ -470,9 +730,14 @@ def _obtener_memoria_con_timeout(comando: str, timeout_s: float = 2.0) -> str:
     hilo = threading.Thread(target=_worker, daemon=True)
     hilo.start()
     hilo.join(timeout=timeout_s)
-    if hilo.is_alive():
-        print(f"[RAG: Consulta de memoria excedió {timeout_s}s; continuando sin bloqueo.]")
-        return ""
+    if hilo.is_alive() or resultado[0] is None:
+        motivo = f"excedió {timeout_s}s" if hilo.is_alive() else "falló"
+        print(f"[RAG: Consulta de memoria {motivo}; se usa el respaldo rápido (perfil + búsqueda léxica).]")
+        try:
+            return bloque_memoria_rapido(comando)
+        except Exception as e:   # el respaldo tampoco puede bloquear ni romper el turno
+            print(f"[RAG: el respaldo rápido también falló: {e}]")
+            return ""
     return resultado[0]
 
 
@@ -526,7 +791,13 @@ DIAGNOSTICO_REACT = False
 HERRAMIENTAS_CON_EFECTO = frozenset({
     "escribir_texto", "presionar_tecla", "abrir_aplicacion",
     "crear_o_modificar_archivo", "agendar_evento", "establecer_temporizador",
+    "recordar_dato_usuario", "listar_memoria", "olvidar_hecho",
 })
+
+# Herramientas de memoria: su resultado ya es la respuesta para el usuario. Si TODAS las llamadas de una respuesta del
+# modelo son de memoria, se entrega tal cual, sin una segunda petición al LLM (cuota). No cuentan como hábito ni se
+# mandan a la consolidación (la consolidación no debe re-extraer de sus resultados).
+HERRAMIENTAS_MEMORIA = frozenset({"recordar_dato_usuario", "listar_memoria", "olvidar_hecho"})
 
 _NEGADORES_GUARDADO = frozenset({"no", "sin", "nunca", "ni", "tampoco"})
 _RELLENO_GUARDADO = frozenset({"eh", "ehh", "ehm", "mm", "mmm", "bueno", "pues", "este", "ya", "oye", "okay"})
@@ -871,6 +1142,9 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     elif fn == "establecer_temporizador": resultado = establecer_temporizador(args.get("minutos", 1), args.get("motivo", "Temporizador"))
     elif fn == "agendar_evento": resultado = agendar_evento(args.get("titulo", ""), args.get("fecha", "hoy"), args.get("hora", ""))
     elif fn == "consultar_agenda": resultado = consultar_agenda(args.get("fecha_busqueda", "hoy"))
+    elif fn == "recordar_dato_usuario": resultado = recordar_dato_usuario(args.get("tipo", ""), args.get("contenido", ""))
+    elif fn == "listar_memoria": resultado = listar_memoria()
+    elif fn == "olvidar_hecho": resultado = olvidar_hecho(args.get("referencia", ""))
     elif fn == "apagar_chronnos": resultado = apagar_chronnos()
     elif fn == "entrar_en_reposo": resultado = entrar_en_reposo()
     elif fn == "capturar_pantalla":
@@ -946,9 +1220,13 @@ MENSAJE_ACCION_NO_REALIZADA = ("No pude hacerlo: no logré ejecutar esa acción 
 # Herramientas que respaldan cada tipo de afirmación (deben haber terminado SIN fallo en el turno).
 _RESPALDO_CERRAR = frozenset({"cerrar_ventana", "cerrar_ventana_especifica", "cerrar_grupo_ventanas",
                               "resolver_confirmacion_cierre", "cerrar_pestanas_secundarias"})
-_RESPALDO_GUARDAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo"})
+_RESPALDO_GUARDAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo", "recordar_dato_usuario"})
+_RESPALDO_RECORDAR = frozenset({"recordar_dato_usuario"})
+# Olvidar: el borrado real ocurre en _enrutar_olvido_pendiente (sin LLM). Un texto del modelo que afirme haber
+# olvidado algo solo es legítimo si en el turno corrió olvidar_hecho (que únicamente pregunta).
+_RESPALDO_OLVIDAR = frozenset({"olvidar_hecho"})
 _RESPALDO_BORRAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo", "cerrar_ventana",
-                              "cerrar_ventana_especifica", "cerrar_grupo_ventanas"})
+                              "cerrar_ventana_especifica", "cerrar_grupo_ventanas", "olvidar_hecho"})
 _RESPALDO_ABRIR = frozenset({"abrir_aplicacion", "navegar_a_url", "buscar_y_reproducir_youtube", "buscar_mercadolibre",
                              "hacer_clic_web", "leer_archivo_local", "explorar_carpeta", "explorar_archivo_comprimido"})
 _RESPALDO_ESCRIBIR = frozenset({"escribir_texto", "escribir_y_buscar_web", "crear_o_modificar_archivo"})
@@ -960,6 +1238,12 @@ _AFIRMACIONES_ACCION = [
     (re.compile(r"\b(?:eliminé|he eliminado|borré|he borrado|descarté|he descartado)\b"), _RESPALDO_BORRAR),
     (re.compile(r"\b(?:abrí|he abierto)\b"), _RESPALDO_ABRIR),
     (re.compile(r"\b(?:escribí|he escrito)\b"), _RESPALDO_ESCRIBIR),
+    # Memoria: prometer recordar sin haberlo guardado era la mentira de fondo (no había herramienta para hacerlo).
+    (re.compile(r"\b(?:lo recordaré|lo voy a recordar|anoté|lo he anotado|lo tengo anotado|lo guardaré en mi memoria)\b"),
+     _RESPALDO_RECORDAR),
+    # Solo frases de MEMORIA: «olvidé decirte...» no es una afirmación de borrado.
+    (re.compile(r"\b(?:ya lo olvidé|lo he olvidado|lo olvidé|ya lo he olvidado|"
+                r"(?:lo |la |eso )?(?:borré|eliminé|he borrado|he eliminado) de mi memoria)\b"), _RESPALDO_OLVIDAR),
 ]
 
 # Pregunta de «guardar / descartar / cancelar» (sin tildes). Solo es legítima con un guardado realmente pendiente.
@@ -1012,6 +1296,12 @@ def _corregir_imitacion(comando: str, texto_imitado: str, config_herramientas) -
         return texto2
     return MENSAJE_ACCION_NO_REALIZADA
 
+def _registrar_turno_conversacional(comando: str, texto: str) -> None:
+    """Deja el turno (lo que se ENTREGÓ de verdad) en el historial de RAM y en la cola de consolidación cognitiva.
+    Las respuestas en streaming no pasan por el camino de main.py que antes registraba solo las de tipo str."""
+    agregar_turno_asistente(texto)
+    notificar_actividad(f"[Usuario]: {comando}\n[Chronnos]: {texto}")
+
 def _verificar_stream(comando: str, crudo, config_herramientas):
     """Envuelve el generador de oraciones del stream: cada oración se comprueba ANTES de entregarse. Si una imita una
     acción, se corta el stream y se entrega la corrección. El historial recibe lo que realmente se entregó."""
@@ -1033,14 +1323,14 @@ def _verificar_stream(comando: str, crudo, config_herramientas):
         crudo.close()
         completo = " ".join(entregadas).strip()
         if completo:
-            agregar_turno_asistente(completo)
+            _registrar_turno_conversacional(comando, completo)
 
 # Marcas de que una herramienta NO logró su objetivo (sus mensajes son frases en español, no excepciones).
 _MARCAS_FALLO_HERRAMIENTA = (
     "no hay ninguna", "no he pulsado", "no he guardado nada", "no pude", "no se pudo", "no fue posible",
     "no encuentro", "no encontré", "no existe", "no se detect", "no reconocid", "no respondió", "no apareció",
     "no descarto cambios", "ya no está abierta", "falló", "fallo ", "tiempo de espera", "timeout", "denegad",
-    "no tengo", "no puedo",
+    "no tengo", "no puedo", "no lo guardé",
 )
 
 def _es_resultado_fallido(resultado: str) -> bool:
@@ -1070,6 +1360,7 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
         # se reinicia en cada iteración para que "presiona enter dos veces" se ejecute las veces pedidas.
         ejecutadas_respuesta = set()
         repeticion_fallida = ""   # resultado de una llamada ya fallida que el modelo quiso repetir
+        resultados_iteracion: list[str] = []   # resultados de ESTA respuesta del modelo (respuesta directa de memoria)
         print(f"\n[Arnés ReAct: Iteración {iteracion}/{MAX_ITERACIONES_REACT}]")
         if DIAGNOSTICO_REACT:
             print(f"[ReAct diag] iteración {iteracion}: {len(respuesta_actual.function_calls)} llamada(s) en esta respuesta")
@@ -1092,6 +1383,8 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
                     ejecutadas_respuesta.add(clave_dup)
                 res_accion, img = _ejecutar_herramienta_individual(fc.name, args)
             pasos_resumen.append(res_accion)
+            if not es_duplicada:
+                resultados_iteracion.append(res_accion)
             if _es_resultado_fallido(res_accion):
                 if not es_duplicada:
                     fallos_turno[clave_dup] = res_accion
@@ -1100,13 +1393,15 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
             # Registrar el resultado de la herramienta en memoria a corto plazo
             agregar_resultado_herramienta(fc.name, res_accion, args=args)
             _registrar_ruta_accion(fc.name, args, res_accion)
-            # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación
-            try:
-                arg_principal = next(iter(args.values()), "") if args else ""
-                registrar_uso_herramienta(fc.name, str(arg_principal)[:40])
-                notificar_actividad(f"[Herramienta: {fc.name}] {res_accion[:200]}")
-            except Exception as e_uso:   # el registro de hábitos nunca debe romper el turno
-                print(f"[ReAct: no se pudo registrar el uso de {fc.name}]: {e_uso}")
+            # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación.
+            # Las de memoria no: no son un hábito y la consolidación no debe re-extraer de sus resultados.
+            if fc.name not in HERRAMIENTAS_MEMORIA:
+                try:
+                    arg_principal = next(iter(args.values()), "") if args else ""
+                    registrar_uso_herramienta(fc.name, str(arg_principal)[:40])
+                    notificar_actividad(f"[Herramienta: {fc.name}] {res_accion[:200]}")
+                except Exception as e_uso:   # el registro de hábitos nunca debe romper el turno
+                    print(f"[ReAct: no se pudo registrar el uso de {fc.name}]: {e_uso}")
             if img:
                 imagen_contexto = img
             if "REQUIERE_CONFIRMACION_GUARDADO" in res_accion or "REQUIERE_NOMBRE_GUARDADO" in res_accion:
@@ -1118,6 +1413,13 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
         # Orden de apagado/reposo: se corta el ciclo ReAct; main.py ejecuta el flujo (voz propia).
         if _orden_sistema_pendiente:
             return ""
+
+        # Solo herramientas de memoria: su resultado ya es la respuesta (ahorra una petición al LLM).
+        if (resultados_iteracion and not repeticion_fallida
+                and all(fc.name in HERRAMIENTAS_MEMORIA for fc in respuesta_actual.function_calls)):
+            texto_directo = " ".join(r.strip() for r in resultados_iteracion if r.strip())
+            agregar_turno_asistente(texto_directo, herramientas=pasos_resumen)
+            return texto_directo
 
         # El modelo insiste en una llamada que ya falló: se corta el ciclo y se responde con ese resultado.
         if repeticion_fallida:
@@ -1160,8 +1462,9 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
 
 
 def procesar_respuesta(comando):
-    global _frase_usuario_actual
+    global _frase_usuario_actual, _bloque_memoria_turno
     _frase_usuario_actual = comando or ""
+    _bloque_memoria_turno = ""   # los recuerdos del turno anterior no deben colarse en este (p. ej. ruta de visión)
     # Registrar el turno del usuario en la memoria viva de corto plazo
     agregar_turno_usuario(comando)
     comando_limpio = comando.lower()
@@ -1188,6 +1491,12 @@ def procesar_respuesta(comando):
     if res_guardado is not None:
         agregar_turno_asistente(res_guardado)
         return res_guardado
+
+    # Olvido pendiente de confirmación: la respuesta del usuario se clasifica por código, nunca la decide el LLM.
+    res_olvido = _enrutar_olvido_pendiente(comando)
+    if res_olvido is not None:
+        agregar_turno_asistente(res_olvido)
+        return res_olvido
 
     # «¿Dónde guardaste ese archivo?»: se responde desde el registro, sin LLM (un modelo pequeño llegó a decir
     # «no tengo registro» teniendo el dato en el historial).
@@ -1237,11 +1546,10 @@ def procesar_respuesta(comando):
     if requiere_vision and len(contenido_a_enviar) > 1:
         configuracion_herramientas = None
     else:
-        # Inyección de memoria cognitiva (RAG) en el system prompt con timeout estricto de 2s
-        bloque_memoria = _obtener_memoria_con_timeout(comando, timeout_s=2.0)
+        # Inyección de memoria cognitiva (RAG) con timeout estricto de 2s. Va por _armar_prompt_sistema_actualizado
+        # (junto al perfil y las reglas), así le llega a TODOS los proveedores y no solo a Gemini.
+        _bloque_memoria_turno = _obtener_memoria_con_timeout(comando, timeout_s=2.0) or ""
         prompt_sistema_completo = _armar_prompt_sistema_actualizado()
-        if bloque_memoria:
-            prompt_sistema_completo = f"{prompt_sistema_completo}\n\n{bloque_memoria}"
         configuracion_herramientas = types.GenerateContentConfig(
             system_instruction=prompt_sistema_completo,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
@@ -1258,7 +1566,7 @@ def procesar_respuesta(comando):
                 leer_archivo_local, crear_o_modificar_archivo, comparar_archivos_locales,
                 obtener_fecha_y_hora_actual, obtener_ubicacion_actual, consultar_clima, establecer_temporizador,
                 agendar_evento, consultar_agenda, capturar_pantalla,
-                apagar_chronnos, entrar_en_reposo
+                apagar_chronnos, entrar_en_reposo, recordar_dato_usuario, listar_memoria, olvidar_hecho
             ]
         )
         
@@ -1383,11 +1691,15 @@ def procesar_respuesta(comando):
 
     def _generador_con_historial():
         texto_acumulado = []
-        for oracion in _partir_en_oraciones(texto_conversacional):
-            texto_acumulado.append(oracion)
-            yield oracion
-        texto_completo = " ".join(texto_acumulado)
-        agregar_turno_asistente(texto_completo)
+        try:
+            for oracion in _partir_en_oraciones(texto_conversacional):
+                texto_acumulado.append(oracion)
+                yield oracion
+        finally:
+            # En un `finally`: con barge-in el generador se cierra sin agotarse y antes el turno no se registraba.
+            texto_completo = " ".join(texto_acumulado).strip()
+            if texto_completo:
+                _registrar_turno_conversacional(comando, texto_completo)
 
     return _generador_con_historial()
 
@@ -1498,3 +1810,71 @@ def generar_con_respaldo(contenido_a_enviar, config_herramientas):
                 
     print(f"[Coordinador: Cascada agotada en {time.monotonic() - t_cascada:.1f}s sin respuesta de ningún proveedor.]")
     return RespuestaFalsa(MENSAJE_SIN_RESPUESTA)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Llamada LIGERA para tareas internas (consolidación de memoria): siempre por la ruta RÁPIDA de Gemini y después por
+# el resto de proveedores, con EXACTAMENTE un mensaje de sistema y uno de usuario.
+# Por qué no generar_con_respaldo: (1) clasifica la complejidad por palabras del prompt y el de consolidación caía en
+# COMPLEJO (3.6/3.8/hydrogen, 20 peticiones/día); (2) con una lista de un elemento, llamar_api_gemini envía el
+# HISTORIAL de la conversación en lugar del prompt, con el prompt de sistema de Chronnos (el JSON salía vacío).
+# ---------------------------------------------------------------------------------------------------------------
+PLAZO_TEXTO_LIGERO = 12.0   # < 15 s del cierre de sesión: debe poder terminar dentro de ese plazo
+
+def _texto_openai_compatible(cliente, modelo: str, sistema: str, prompt: str) -> str:
+    r = cliente.chat.completions.create(model=modelo, stream=False,
+                                        messages=[{"role": "system", "content": sistema}, {"role": "user", "content": prompt}])
+    return r.choices[0].message.content or ""
+
+def _proveedores_ligeros(sistema: str, prompt: str, como_json: bool) -> list[tuple[str, str | None, object]]:
+    """(nombre, modelo_gemini|None, función sin argumentos) en orden: Gemini RÁPIDO y luego el orden RÁPIDO de la cascada."""
+    lista: list[tuple[str, str | None, object]] = []
+    if client_gemini:
+        config = types.GenerateContentConfig(system_instruction=sistema,
+                                             response_mime_type="application/json" if como_json else None)
+        for m in cuota.ruta(False, False, False):   # ruta RÁPIDA: nunca la rotación COMPLEJA
+            lista.append((f"Gemini ({m})", m, lambda m=m: getattr(client_gemini.models.generate_content(
+                model=m, contents=prompt, config=config), "text", "") or ""))
+    if client_cloudflare:
+        lista.append(("Cloudflare (@cf/meta/llama-3.1-8b-instruct-fp8)", None,
+                      lambda: _texto_openai_compatible(client_cloudflare, "@cf/meta/llama-3.1-8b-instruct-fp8", sistema, prompt)))
+    if client_openrouter:
+        lista.append(("OpenRouter (openrouter/free)", None,
+                      lambda: _texto_openai_compatible(client_openrouter, "openrouter/free", sistema, prompt)))
+    if client_sambanova:
+        lista.append(("SambaNova (Meta-Llama-3.3-70B-Instruct)", None,
+                      lambda: _texto_openai_compatible(client_sambanova, "Meta-Llama-3.3-70B-Instruct", sistema, prompt)))
+    if client_github:
+        lista.append(("GitHub Models (openai/gpt-4o-mini)", None,
+                      lambda: _texto_openai_compatible(client_github, "openai/gpt-4o-mini", sistema, prompt)))
+    if client_cohere:
+        def _cohere():
+            r = client_cohere.chat(model="command-r-08-2024", messages=[{"role": "system", "content": sistema},
+                                                                         {"role": "user", "content": prompt}])
+            return "".join(getattr(b, "text", "") or "" for b in (r.message.content or []))
+        lista.append(("Cohere (command-r-08-2024)", None, _cohere))
+    return lista
+
+def generar_texto_ligero(prompt: str, sistema: str, plazo_s: float = PLAZO_TEXTO_LIGERO, como_json: bool = True) -> str:
+    """Texto de la primera respuesta válida, o "" si ningún proveedor respondió a tiempo (nunca lanza). Respeta la
+    cuota local de Gemini (reserva sin esperar), las penalizaciones y los proveedores deshabilitados."""
+    t0 = time.monotonic()
+    for nombre, modelo_gemini, funcion in _proveedores_ligeros(sistema, prompt, como_json):
+        restante = plazo_s - (time.monotonic() - t0)
+        if restante <= 0:
+            print(f"[Llamada ligera: plazo de {plazo_s:.0f}s agotado antes de probar {nombre}]")
+            break
+        if nombre in proveedores_deshabilitados or _segundos_penalizacion(nombre) > 0:
+            continue
+        if modelo_gemini and not cuota.reservar(modelo_gemini, 0.0):
+            continue
+        try:
+            texto = _ejecutar_con_plazo(funcion, min(PLAZO_POR_PROVEEDOR, restante))
+        except Exception as e:   # error de red/cuota del proveedor: se penaliza y se prueba el siguiente
+            _penalizar_proveedor(nombre, e)
+            continue
+        if texto and texto.strip():
+            print(f"[Llamada ligera: respuesta de {nombre}]")
+            return texto
+    print("[Llamada ligera: ningún proveedor respondió]")
+    return ""
