@@ -103,9 +103,10 @@ _SQL_CONFIANZA_ALTA = "COALESCE(confianza, 'alta') = 'alta'"   # filas antiguas 
 
 MAX_REGLAS = 10
 MAX_PREFERENCIAS = 20
-MAX_CARACTERES_FRASE = 200
+MAX_CARACTERES_FRASE = 200   # preferencias
+MAX_CARACTERES_REGLA = 300   # reglas (decisión del usuario, plan §8): una regla ampliada se acerca enseguida al tope
 MAX_CARACTERES_NOMBRE = 60
-TOPE_BLOQUE_USUARIO = 2300   # caracteres máximos del bloque [USUARIO]+[REGLAS] del prompt
+TOPE_BLOQUE_USUARIO = 3500   # caracteres máximos del bloque [USUARIO]+[REGLAS] del prompt (10 reglas de 300 caben sin sacar las preferencias)
 
 
 def _perfil_por_defecto() -> Dict[str, Any]:
@@ -793,7 +794,7 @@ def recuperar_contexto_relevante(consulta_usuario: str, top_k: int = 3, umbral: 
 
 def _formatear_bloque_usuario(perfil: Dict[str, Any]) -> str:
     """Bloque [USUARIO] + [REGLAS PERMANENTES]: SIEMPRE va en el prompt de todos los proveedores y no depende del RAG ni
-    de embeddings. Las reglas nunca se recortan (máx. 10 de 200 caracteres); las preferencias entran de la más
+    de embeddings. Las reglas nunca se recortan (máx. 10 de 300 caracteres); las preferencias entran de la más
     reciente a la más antigua mientras quepan en TOPE_BLOQUE_USUARIO."""
     identidad = perfil.get("identidad", {}) or {}
     preferencias = perfil.get("preferencias", {}) or {}
@@ -1059,25 +1060,27 @@ def recordar_dato(tipo: str, texto: str) -> Dict[str, Any]:
         return {"ok": True, "mensaje": (f"Listo, a partir de ahora sé que te llamas {texto}." if tipo == "nombre"
                                         else f"Listo, te trataré de {texto}.")}
     if tipo in ("regla", "preferencia"):
-        if len(texto) > MAX_CARACTERES_FRASE:
-            return {"ok": False, "mensaje": f"No lo guardé: la frase es muy larga (máximo {MAX_CARACTERES_FRASE} caracteres). Dímela más corta."}
         es_regla = tipo == "regla"
+        limite_caracteres = MAX_CARACTERES_REGLA if es_regla else MAX_CARACTERES_FRASE
+        if len(texto) > limite_caracteres:
+            return {"ok": False, "mensaje": f"No lo guardé: la frase es muy larga (máximo {limite_caracteres} caracteres). Dímela más corta."}
 
-        def _agregar(perfil: Dict[str, Any]) -> str:
+        def _agregar(perfil: Dict[str, Any]):
             lista = perfil["reglas_permanentes"] if es_regla else perfil["preferencias"]["personales"]
             if any(_normalizar_texto(x.get("texto", "")) == _normalizar_texto(texto) for x in lista if isinstance(x, dict)):
                 return "duplicada"
             if len(lista) >= (MAX_REGLAS if es_regla else MAX_PREFERENCIAS):
                 return "tope"
             _agregar_frase(lista, texto, "creada_en" if es_regla else "creado_en")
-            return "ok"
+            return len(lista)   # su número en la lista (el mismo que dice listar_memoria)
         estado = _modificar_perfil(_agregar)
         if estado == "duplicada":
             return {"ok": True, "mensaje": f"Ya tenía guardada {'esa regla' if es_regla else 'esa preferencia'}."}
         if estado == "tope":
             return {"ok": False, "mensaje": (f"No lo guardé: ya tienes {MAX_REGLAS} reglas permanentes, que es el máximo. Pídeme olvidar alguna antes de añadir otra."
                                              if es_regla else f"No lo guardé: ya tienes {MAX_PREFERENCIAS} preferencias guardadas. Pídeme olvidar alguna antes.")}
-        return {"ok": True, "mensaje": f"Listo, guardé {'la regla' if es_regla else 'tu preferencia'}: {texto}."}
+        # Confirmación CORTA: la regla entera se oye con «léeme mis reglas» (antes se leía de nuevo en voz alta).
+        return {"ok": True, "mensaje": f"Listo, guardé {'la regla' if es_regla else 'tu preferencia'} número {estado}.", "numero": estado}
     if tipo == "dato":
         if len(texto) > 400:
             return {"ok": False, "mensaje": "No lo guardé: el dato es demasiado largo."}
@@ -1254,6 +1257,110 @@ def _olvidar_sin_aplicar(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:
     if texto is None:
         return {"ok": False, "texto": ""}
     return {"ok": True, "texto": texto}
+
+
+def actualizar_hecho(id_hecho: int, contenido: str, evidencia: Optional[str] = None) -> Optional[tuple]:
+    """Reemplaza EN EL SITIO el texto de un hecho (mismo id e importancia): contenido y evidencia cifrados, nuevo
+    embedding, confianza 'alta' y su fila FTS5 re-sincronizada. Devuelve (contenido_anterior, evidencia_anterior) ya
+    descifrados, o None si el hecho no existe."""
+    _inicializar_almacen()
+    inicializar_seguridad()
+    vec = _calcular_embedding(contenido)
+    with _db_lock:
+        conn = _obtener_conexion_db()
+        try:
+            fila = conn.execute("SELECT contenido, evidencia FROM hechos_cognitivos WHERE id_hecho = ? AND activo = 1;",
+                                (int(id_hecho),)).fetchone()
+            if fila is None:
+                return None
+            with conn:
+                conn.execute(
+                    "UPDATE hechos_cognitivos SET contenido = ?, embedding = ?, confianza = 'alta', ultimo_acceso = ?, "
+                    "evidencia = COALESCE(?, evidencia) WHERE id_hecho = ?;",
+                    (cifrar_texto(contenido), vec.tobytes(), datetime.now().isoformat(),
+                     cifrar_texto(evidencia) if evidencia else None, int(id_hecho)))
+        finally:
+            conn.close()
+    with _fts5_lock:
+        if _fts5_conn is not None:
+            _fts5_conn.execute("DELETE FROM indice_fts WHERE fuente = 'hecho' AND doc_id = ?;", (str(int(id_hecho)),))
+            _fts5_conn.execute("INSERT INTO indice_fts (doc_id, fuente, contenido) VALUES (?, 'hecho', ?);",
+                               (str(int(id_hecho)), contenido))
+            _fts5_conn.commit()
+    return descifrar_texto(fila["contenido"]), (descifrar_texto(fila["evidencia"]) if fila["evidencia"] else None)
+
+
+def _quitar_olvido_en(perfil: Dict[str, Any], texto: str) -> None:
+    """Quita un texto de la lista de olvidos (al deshacer una corrección, el texto anterior vuelve a ser legítimo)."""
+    norm = _normalizar_texto(texto)
+    perfil["olvidos"] = [o for o in (perfil.get("olvidos") or [])
+                         if not (isinstance(o, dict) and _normalizar_texto(o.get("texto", "")) == norm)]
+
+
+def corregir_elemento(tipo: str, id_elemento: Any, texto_nuevo: str, evidencia: Optional[str] = None,
+                      restaurando: bool = False) -> Dict[str, Any]:
+    """Cambia EN EL SITIO un elemento ya existente (mismo id). `tipo`: nombre | trato | regla | preferencia | hecho.
+    El texto viejo pasa a la lista de olvidos (completo) para que el historial no resucite el dato equivocado; con
+    `restaurando=True` (deshacer) el texto nuevo sale de esa lista. Devuelve {'ok', 'anterior', 'mensaje'}."""
+    tipo = (tipo or "").strip().lower()
+    texto = " ".join((texto_nuevo or "").split())
+    fallo = lambda m: {"ok": False, "anterior": "", "evidencia_anterior": None, "mensaje": m}   # noqa: E731
+    if not texto:
+        return fallo("No cambié nada: no recibí el texto nuevo.")
+    if tipo in ("nombre", "trato"):
+        if len(texto) > MAX_CARACTERES_NOMBRE:
+            return fallo(f"No cambié nada: el {tipo} es demasiado largo.")
+
+        def _poner(perfil: Dict[str, Any]) -> str:
+            anterior = perfil["identidad"].get(tipo, "")
+            perfil["identidad"][tipo] = texto
+            perfil["_origen"][f"identidad.{tipo}"] = "usuario"
+            return anterior
+        anterior = _modificar_perfil(_poner)
+    elif tipo in ("regla", "preferencia"):
+        limite = MAX_CARACTERES_REGLA if tipo == "regla" else MAX_CARACTERES_FRASE
+        if len(texto) > limite:
+            return fallo(f"No cambié nada: quedaría de más de {limite} caracteres.")
+
+        def _reemplazar(perfil: Dict[str, Any]) -> Optional[str]:
+            lista = perfil["reglas_permanentes"] if tipo == "regla" else perfil["preferencias"]["personales"]
+            item = next((x for x in lista if isinstance(x, dict) and str(x.get("id")) == str(id_elemento)), None)
+            if item is None:
+                return None
+            anterior_ = item.get("texto", "")
+            item["texto"] = texto
+            item["modificada_en"] = datetime.now().isoformat()
+            if restaurando:
+                _quitar_olvido_en(perfil, texto)
+            return anterior_
+        anterior = _modificar_perfil(_reemplazar)
+        if anterior is None:
+            return fallo("No cambié nada: eso ya no estaba en mi memoria.")
+    elif tipo == "hecho":
+        if len(texto) > 400:
+            return fallo("No cambié nada: el dato es demasiado largo.")
+        previo = actualizar_hecho(int(id_elemento), texto, evidencia)
+        if previo is None:
+            return fallo("No cambié nada: eso ya no estaba en mi memoria.")
+        anterior = previo[0]
+        viejos = [t for t in previo if t]
+        if viejos or restaurando:
+            def _anotar(perfil: Dict[str, Any]) -> None:
+                for t in viejos:
+                    _agregar_olvido_en(perfil, t)
+                if restaurando:   # lo que se restaura (texto y su evidencia original) vuelve a ser legítimo
+                    _quitar_olvido_en(perfil, texto)
+                    if evidencia:
+                        _quitar_olvido_en(perfil, evidencia)
+            _modificar_perfil(_anotar)
+        aplicar_olvidos()
+        return {"ok": True, "anterior": anterior, "evidencia_anterior": previo[1], "mensaje": ""}
+    else:
+        return fallo("No cambié nada: ese tipo de dato no se puede corregir.")
+    if anterior:
+        _modificar_perfil(lambda perfil: _agregar_olvido_en(perfil, anterior))
+    aplicar_olvidos()
+    return {"ok": True, "anterior": anterior or "", "evidencia_anterior": None, "mensaje": ""}
 
 
 def olvidar_elemento(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:

@@ -541,9 +541,10 @@ def pruebas_recordar_literal(env: Entorno):
     with _Frase("Chronnos, cada vez que te pida música, ábrela en YouTube") as c:
         r = c.recordar_dato_usuario("regla", "x")
     prueba("regla repetida: no se duplica", r.startswith("Ya tenía") and len(rag.cargar_perfil()["reglas_permanentes"]) == 1, r)
-    with _Frase("cada vez que " + "te pida algo muy largo " * 12) as c:
+    # Decisión del usuario (rama fix/memoria-calidad, plan §8): el tope de una regla sube de 200 a 300 caracteres.
+    with _Frase("cada vez que " + "te pida algo muy largo " * 16) as c:
         r = c.recordar_dato_usuario("regla", "x")
-    prueba(f"regla de más de {rag.MAX_CARACTERES_FRASE} caracteres: no se guarda y se pide más corta",
+    prueba(f"regla de más de {rag.MAX_CARACTERES_REGLA} caracteres: no se guarda y se pide más corta",
            r.startswith("No lo guardé") and "corta" in r, r[:60])
     for i in range(2, rag.MAX_REGLAS + 1):
         rag.recordar_dato("regla", f"regla de prueba número {i} con texto distinto")

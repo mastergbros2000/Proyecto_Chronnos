@@ -147,7 +147,7 @@ def _cargar_funciones_cerebro() -> dict:
               "_ULTIMA_ACCION_RUTA", "_RE_DONDE_GUARDASTE", "_responder_donde_guardaste",
               "_registrar_turno_conversacional",   # usado por _verificar_stream (historial + cola de consolidación)
               "HERRAMIENTAS_MEMORIA", "_RESPALDO_RECORDAR", "_RESPALDO_OLVIDAR",
-              "_invalidar_referente"}   # usados por _ejecutar_react / _AFIRMACIONES_ACCION
+              "_invalidar_referente", "_RESPALDO_CORREGIR"}   # usados por _ejecutar_react / _AFIRMACIONES_ACCION
     from PIL import Image   # solo para evaluar la anotación de _ejecutar_herramienta_individual
     ns = {"re": re, "unicodedata": unicodedata, "Image": Image, "_frase_usuario_actual": "", "json": json,
           "notificar_actividad": lambda texto="": None}   # la cola de consolidación no se prueba aquí

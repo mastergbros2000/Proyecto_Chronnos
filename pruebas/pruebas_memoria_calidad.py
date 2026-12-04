@@ -7,6 +7,7 @@ No toca .chronnos ni la clave real. No usa red ni cuota de Gemini (no existe niv
 Grupos por punto del plan:  Q-buffer (punto 7) ...
 """
 import inspect
+import os
 import subprocess
 import sys
 import types
@@ -298,11 +299,19 @@ class Dialogo:
         self.antes = {k: getattr(self.c, k) for k in _ESTADO_CEREBRO}
         self.c._reloj_olvido, self.c._olvido_pendiente, self.c._olvido_autorizado_ts = self.reloj, None, 0.0
         self.c._dialogo_eleccion, self.c._ultimo_referente, self.c._turno_usuario_n = None, None, 0
+        memoria_nueva.memoria_activa.limpiar_buffer()
         return self
 
     def __exit__(self, *exc):
         for k, v in self.antes.items():
             setattr(self.c, k, v)
+        memoria_nueva.memoria_activa.limpiar_buffer()
+
+    def decir(self, frase: str) -> None:
+        """El usuario dice `frase` (turno nuevo): buffer de RAM, frase real del turno y contador de turnos."""
+        memoria_nueva.agregar_turno_usuario(frase)
+        self.c._frase_usuario_actual = frase
+        self.c._turno_usuario_n += 1
 
 
 def poblar_gatos(env: Entorno, n_gatos: int = 3) -> list[int]:
@@ -569,10 +578,359 @@ def pruebas_olvidar_desde_eleccion(env: Entorno):
         c._olvido_pendiente = None
 
 
+# ====================================================================== corregir_dato (punto 1)
+def _hecho_gatos(env: Entorno, texto="Tienes dos gatos: Max y Luna", evidencia="tengo dos gatos, Max y Luna") -> int:
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    return rag.indexar_hecho_detallado(texto, "semantica", 4.0, "alta", evidencia=evidencia)[0]
+
+
+@con_entorno
+def pruebas_corregir_dato(env: Entorno):
+    id_h = _hecho_gatos(env)
+    rag.sincronizar_turnos_fts([{"id_turno": 801, "rol": "user", "texto": "tengo dos gatos, Max y Luna"},
+                                {"id_turno": 802, "rol": "user", "texto": "no, uno se llama Moka y la otra Cokoa"}])
+    with Dialogo() as d:
+        c = d.c
+        d.decir("tengo dos gatos")
+        d.decir("no, son Moka y Cokoa")   # corrección elíptica: la regla vieja (60 % de la frase sola) la rechazaría
+        r = c.corregir_dato("mis gatos", "Tienes dos gatos llamados Moka y Cokoa")
+        hechos = rag.listar_memoria(limite_hechos=50)["hechos"]
+        prueba("Q-cor-01 corrección elíptica con contexto previo: se reemplaza EN EL SITIO y dice «Cambié X por Y»",
+               r == "Cambié Tienes dos gatos: Max y Luna por Tienes dos gatos llamados Moka y Cokoa."
+               and [h["id"] for h in hechos] == [id_h] and hechos[0]["contenido"] == "Tienes dos gatos llamados Moka y Cokoa", r)
+        prueba("Q-cor-02 el FTS devuelve el texto nuevo y ya no el viejo",
+               rag.buscar_hechos_por_texto("Moka Cokoa") and not rag.buscar_hechos_por_texto("Max Luna"), "")
+        visibles = {x["contenido"] for x in rag.buscar_fts("gatos Moka Cokoa Max Luna", limite=20)}
+        prueba("Q-cor-03 el turno viejo (con el dato equivocado) queda oculto en el historial y el de la corrección NO",
+               not any("Max y Luna" in t for t in visibles) and any("Moka y la otra Cokoa" in t for t in visibles), str(sorted(visibles))[:90])
+        prueba("Q-cor-04 el texto viejo quedó en la lista de olvidos (completo)",
+               any("Max y Luna" in o["texto"] for o in rag.cargar_perfil()["olvidos"]), "")
+        prueba("Q-cor-05 la corrección fija el referente y guarda la acción para deshacer",
+               len(c._referente_vigente()) == 1 and memoria_nueva.memoria_activa.hay_accion_deshacer(), "")
+
+    # Rechazos: el dato no cambia.
+    with Dialogo() as d:
+        c = d.c
+        d.decir("tengo dos gatos")
+        d.decir("no, uno se llama Moka y la otra Cokoa")
+        antes = rag.listar_memoria()["hechos"][0]["contenido"]
+        r1 = c.corregir_dato("mis gatos", "Tienes dos gatos llamados Moka y Cokoa de raza siamesa")
+        r2 = c.corregir_dato("mis gatos", "Tienes dos gatos llamados Moka y Pelusa")
+        r3 = c.corregir_dato("mis gatos", "Tienes tres gatos llamados Moka y Cokoa")
+        prueba("Q-cor-06 el modelo añade «de raza siamesa», inventa «Pelusa» o cambia a «tres»: se rechaza y el hecho no cambia",
+               all(x.startswith("No logré entender") for x in (r1, r2, r3)) and rag.listar_memoria()["hechos"][0]["contenido"] == antes,
+               f"{r1[:30]}|{r2[:30]}|{r3[:30]}")
+        prueba("Q-cor-07 un rechazo no deja acción de deshacer", not memoria_nueva.memoria_activa.hay_accion_deshacer(), "")
+
+
+@con_entorno
+def pruebas_corregir_tipos(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    rag.recordar_dato("nombre", "Benjamin")
+    rag.recordar_dato("trato", "jefe")
+    rag.recordar_dato("regla", "cuando te diga buenos días dime el clima")
+    rag.recordar_dato("preferencia", "me gusta el café con leche")
+    with Dialogo() as d:
+        c = d.c
+        d.decir("no, me llamo Mateo")
+        r = c.corregir_dato("mi nombre", "Mateo")
+        prueba("Q-cor-08 corregir el nombre", rag.cargar_perfil()["identidad"]["nombre"] == "Mateo" and r.startswith("Cambié Benjamin por Mateo"), r)
+        d.decir("mejor llámame capitán")
+        r = c.corregir_dato("mi trato", "capitán")
+        prueba("Q-cor-09 corregir el trato", rag.cargar_perfil()["identidad"]["trato"] == "capitán", r)
+        d.decir("cambia la regla 1: cuando te diga buenos días dime la hora")
+        r = c.corregir_dato("regla 1", "cuando te diga buenos días dime la hora")
+        reglas = rag.cargar_perfil()["reglas_permanentes"]
+        prueba("Q-cor-10 corregir una regla por número (mismo id, una sola regla)",
+               len(reglas) == 1 and reglas[0]["texto"] == "cuando te diga buenos días dime la hora", r)
+        d.decir("no, me gusta el café con crema")
+        r = c.corregir_dato("preferencia 1", "me gusta el café con crema")
+        prueba("Q-cor-11 corregir una preferencia", rag.cargar_perfil()["preferencias"]["personales"][0]["texto"] == "me gusta el café con crema", r)
+        r = c.corregir_dato("regla 1", "cuando te diga buenos días dime el clima de Marte")
+        prueba("Q-cor-12 una corrección de regla con palabras que el usuario no dijo se rechaza",
+               r.startswith("No logré entender") and rag.cargar_perfil()["reglas_permanentes"][0]["texto"].endswith("la hora"), r)
+        r = c.corregir_dato("regla 9", "cuando te diga buenos días dime la hora")
+        prueba("Q-cor-13 un número que no existe no corrige nada", r.startswith("No tengo regla número 9"), r)
+
+
+@con_entorno
+def pruebas_corregir_desambiguar(env: Entorno):
+    ids = poblar_gatos(env)
+    with Dialogo() as d:
+        c = d.c
+        d.decir("no, mis gatos duermen en la cama grande")
+        pregunta = c.corregir_dato("mis gatos", "Tus gatos duermen en la cama grande")
+        prueba("Q-cor-14 con varios candidatos PREGUNTA (no corrige) y dice qué se corregiría",
+               "Número 1" in pregunta and "¿Cuál quieres corregir?" in pregunta and c._dialogo_eleccion["accion"] == "corregir"
+               and len(_hechos_vivos()) == 5, pregunta[:80])
+        r = c._enrutar_dialogo_memoria("la tercera")
+        vivos = _hechos_vivos()
+        prueba("Q-cor-15 «la tercera» aplica la corrección SOLO al tercero y la dice en voz alta",
+               r.startswith("Cambié") and "Tus gatos duermen en la cama grande" in vivos and len(vivos) == 5
+               and sum("gatos" in v for v in vivos) == 3, r[:80])
+        c.corregir_dato("mis gatos", "Tus gatos duermen en la cama grande")
+        r = c._enrutar_dialogo_memoria("todos")
+        prueba("Q-cor-16 corregir exige UN elemento: «todos» no corrige nada y vuelve a preguntar",
+               "un solo número" in r and c._dialogo_eleccion is not None, r)
+        c._dialogo_eleccion = None
+
+        # Parecido débil (un único candidato con cobertura 0,5): confirma antes de tocar nada.
+        d.decir("no, a mis gatos les das croquetas negras por la mañana")
+        r = c.corregir_dato("croquetas negras", "A tus gatos les das croquetas negras por la mañana")
+        prueba("Q-cor-17 parecido débil (un candidato con cobertura 0,5): pregunta «¿Te refieres a esto?» y no cambia nada todavía",
+               r.startswith("¿Te refieres a esto") and c._dialogo_eleccion.get("confirmar") and len(_hechos_vivos()) == 5
+               and "A tus gatos les das croquetas por la mañana" in _hechos_vivos(), r[:80])
+        r_no = c._enrutar_dialogo_memoria("no")
+        prueba("Q-cor-18 «no» a «¿te refieres a esto?» lo deja como está", r_no == "De acuerdo, lo dejo como está." and c._dialogo_eleccion is None
+               and "A tus gatos les das croquetas por la mañana" in _hechos_vivos(), r_no)
+        c.corregir_dato("croquetas negras", "A tus gatos les das croquetas negras por la mañana")
+        r_si = c._enrutar_dialogo_memoria("sí")
+        prueba("Q-cor-18b «sí» a «¿te refieres a esto?» corrige y lo dice en voz alta",
+               r_si.startswith("Cambié") and "A tus gatos les das croquetas negras por la mañana" in _hechos_vivos(), r_si[:80])
+
+
+@con_entorno
+def pruebas_corregir_referente_y_registro(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    with Dialogo() as d:
+        c = d.c
+        r = c.corregir_dato("eso", "mi color favorito es el rojo")
+        prueba("Q-cor-19 «corrige eso» sin referente: pregunta a cuál", r.startswith("¿A cuál te refieres?"), r)
+        d.decir("recuerda que mi color favorito es el verde esmeralda")
+        c.recordar_dato_usuario("dato", "mi color favorito es el verde esmeralda")
+        d.decir("no, mi color favorito es el azul marino")
+        r = c.corregir_dato("eso", "mi color favorito es el azul marino")
+        prueba("Q-cor-20 «corrige eso» tras guardar un dato lo corrige (el referente lo decide el código)",
+               r.startswith("Cambié mi color favorito es el verde esmeralda por mi color favorito es el azul marino"), r)
+    nombres = {h["function"]["name"]: h["function"] for h in c._convertir_herramientas_a_json()}
+    src = (RAIZ / "cerebro.py").read_text(encoding="utf-8")
+    esquema = nombres.get("corregir_dato", {}).get("parameters", {})
+    prueba("Q-cor-21 corregir_dato registrada en los 4 puntos (esquema OpenAI, lista de Gemini, despacho y conjuntos de memoria)",
+           "corregir_dato" in nombres and set(esquema.get("required", [])) == {"referencia", "contenido_nuevo"}
+           and "olvidar_hecho, corregir_dato\n" in src.replace("\r\n", "\n") and 'elif fn == "corregir_dato"' in src
+           and "corregir_dato" in c.HERRAMIENTAS_MEMORIA and "corregir_dato" in c.HERRAMIENTAS_CON_EFECTO, "")
+    prueba("Q-cor-22 los esquemas existentes no cambiaron (recordar_dato_usuario/olvidar_hecho/listar_memoria)",
+           set(nombres["recordar_dato_usuario"]["parameters"]["required"]) == {"tipo", "contenido"}
+           and nombres["olvidar_hecho"]["parameters"]["required"] == ["referencia"]
+           and nombres["listar_memoria"]["parameters"]["properties"] == {}, "")
+    prueba("Q-cor-23 afirmar «lo corregí» sin corregir_dato en el turno se detecta como imitación; con la herramienta, es legítimo",
+           c._detectar_imitacion("cambia eso", "Listo, ya lo corregí.", (), False) is not None
+           and c._detectar_imitacion("cambia eso", "Listo, ya lo corregí.", {"corregir_dato"}, False) is None, "")
+    # Un turno de ReAct con solo corregir_dato entrega su resultado sin otra petición al LLM.
+    llamadas = []
+    orig = c.generar_con_respaldo
+    c.generar_con_respaldo = lambda cont, conf: (llamadas.append(1), c.RespuestaFalsa("Hecho."))[1]
+    try:
+        with Dialogo() as d:
+            d.decir("no, mi color favorito es el rojo")
+            resp = c.RespuestaFalsa("")
+            resp.function_calls = [c.LectorFunctionCall("corregir_dato", {"referencia": "eso", "contenido_nuevo": "mi color favorito es el rojo"})]
+            texto = c._ejecutar_react("no, mi color favorito es el rojo", resp, None)
+    finally:
+        c.generar_con_respaldo = orig
+    prueba("Q-cor-24 ReAct: corregir_dato es herramienta de memoria (su resultado es la respuesta, sin otra petición al LLM)",
+           not llamadas and texto.startswith("¿A cuál te refieres?"), texto[:60])
+
+
+# ====================================================================== reglas limpias (punto 5)
+FRASES_REGLA = [
+    ("Chronnos, eh, pues recuerda que cuando te diga buenos días, o sea, me digas la hora, ¿vale?", "cuando te diga buenos días, me digas la hora"),
+    ("Oye Chronnos recuerda que siempre me hables de tú", "siempre me hables de tú"),
+    ("mmm, de ahora en adelante háblame más despacio, por favor", "háblame más despacio"),
+    ("cuando cuando te pida música ábrela en YouTube", "cuando te pida música ábrela en YouTube"),
+    ("pues quiero que cuando diga hola me saludes por mi nombre, gracias", "cuando diga hola me saludes por mi nombre"),
+    ("eh ehm siempre respóndeme corto", "siempre respóndeme corto"),
+    ("bueno, a ver, ten en cuenta que no quiero spoilers", "no quiero spoilers"),
+    ("a partir de ahora, este, llámame jefe", "llámame jefe"),
+    ("recuerda que prefiero que que el volumen esté bajo", "prefiero que el volumen esté bajo"),
+    ("Chronnos recuerda que mis respuestas sean cortas ¿ok?", "mis respuestas sean cortas"),
+    ("quiero que me avises cuando sean las seis, ¿me entiendes?", "me avises cuando sean las seis"),
+    ("oye, pues, bueno, siempre usa Opera para abrir YouTube", "siempre usa Opera para abrir YouTube"),
+    ("No abras Instagram nunca, ¿sí?", "No abras Instagram nunca"),
+    ("cuando te pida el clima dime también la temperatura gracias", "cuando te pida el clima dime también la temperatura"),
+    ("este archivo siempre ábrelo con el bloc de notas", "este archivo siempre ábrelo con el bloc de notas"),
+    ("mi hermano es bueno en matemáticas, recuérdalo", "mi hermano es bueno en matemáticas, recuérdalo"),
+    ("eh mmm pues siempre dime la hora al empezar", "siempre dime la hora al empezar"),
+    ("Chronnos, ehm, recuerda que odio los anuncios, o sea, quiero que los cierres", "odio los anuncios, quiero que los cierres"),
+    ("siempre que diga buenas noches apaga las luces por favor", "siempre que diga buenas noches apaga las luces"),
+    ("pues bueno recuerda que háblame de usted", "háblame de usted"),
+]
+
+
+@con_entorno
+def pruebas_reglas_limpias(env: Entorno):
+    c = cerebro()
+    malas = [(f, c.limpiar_regla(f), e) for f, e in FRASES_REGLA if c.limpiar_regla(f) != e]
+    prueba("Q-reg-01 20 frases con muletillas del reconocimiento de voz: comparación EXACTA con lo esperado",
+           not malas, f"{len(FRASES_REGLA) - len(malas)}/20; primera mala: {malas[:1]}")
+    prueba("Q-reg-02 «este archivo» (demostrativo) y «bueno» (adjetivo) NO se tratan como muletillas",
+           c.limpiar_regla("este archivo siempre ábrelo con el bloc de notas").startswith("este archivo")
+           and "es bueno en" in c.limpiar_regla("mi hermano es bueno en matemáticas"), "")
+    prueba("Q-reg-03 limpiar es idempotente", all(c.limpiar_regla(c.limpiar_regla(f)) == c.limpiar_regla(f) for f, _ in FRASES_REGLA), "")
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    with Dialogo() as d:
+        d.decir("eh, pues recuerda que cuando te diga buenos días, o sea, dime la hora, ¿vale?")
+        r = c.recordar_dato_usuario("regla", "cuando te diga buenos días dime la hora")
+        guardada = rag.cargar_perfil()["reglas_permanentes"][0]["texto"]
+        prueba("Q-reg-04 el modelo ordena la regla SOLO con palabras del usuario y más corta: se usa; sin muletillas",
+               guardada == "cuando te diga buenos días dime la hora", guardada)
+        prueba("Q-reg-05 la confirmación hablada es CORTA (<= 8 palabras) y NO repite la regla",
+               len(r.split()) <= 8 and "buenos" not in r and r == "Listo, guardé la regla número 1.", r)
+        d.decir("de ahora en adelante háblame más despacio")
+        r2 = c.recordar_dato_usuario("regla", "háblame más despacio y con calma")   # añade «calma»: se descarta
+        prueba("Q-reg-06 si el modelo añade palabras que el usuario no dijo, se guarda la limpieza determinista",
+               rag.cargar_perfil()["reglas_permanentes"][1]["texto"] == "háblame más despacio" and r2.endswith("número 2."), r2)
+        d.decir("no abras Instagram nunca")
+        c.recordar_dato_usuario("regla", "abras Instagram nunca")   # quita el «no»: invertiría la regla
+        prueba("Q-reg-07 una reescritura que quita un «no» NO se acepta (se guarda la frase del usuario)",
+               rag.cargar_perfil()["reglas_permanentes"][2]["texto"] == "no abras Instagram nunca", "")
+        d.decir("eh pues recuerda que cuando te diga buenos días dime la hora")
+        r3 = c.recordar_dato_usuario("regla", "x")
+        prueba("Q-reg-08 la regla repetida (tras limpiar) se detecta como duplicada",
+               r3 == "Ya tenía guardada esa regla." and len(rag.cargar_perfil()["reglas_permanentes"]) == 3, r3)
+        d.decir("eh, me gusta que respondas corto, o sea, sin rodeos")
+        c.recordar_dato_usuario("preferencia", "x")
+        prueba("Q-reg-09 las preferencias también se limpian",
+               rag.cargar_perfil()["preferencias"]["personales"][0]["texto"] == "me gusta que respondas corto, sin rodeos",
+               rag.cargar_perfil()["preferencias"]["personales"][0]["texto"])
+    # Reglas viejas con muletillas: no se reescriben solas.
+    rag.recordar_dato("regla", "eh, pues siempre dime la hora, ¿vale?")
+    with Dialogo() as d:
+        d.decir("recuerda que siempre me digas el clima al empezar")
+        c.recordar_dato_usuario("regla", "x")
+        prueba("Q-reg-10 una regla ya guardada con muletillas NO se reescribe automáticamente",
+               any(x["texto"] == "eh, pues siempre dime la hora, ¿vale?" for x in rag.cargar_perfil()["reglas_permanentes"]), "")
+
+
+@con_entorno
+def pruebas_reglas_ampliar_y_tope(env: Entorno):
+    c = cerebro()
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    with Dialogo() as d:
+        d.decir("recuerda que cuando te diga buenos días me digas la hora")
+        c.recordar_dato_usuario("regla", "x")
+        d.decir("súmale a esa regla que también me digas el clima")
+        r = c.corregir_dato("esa regla", "también me digas el clima", "ampliar")
+        regla = rag.cargar_perfil()["reglas_permanentes"][0]["texto"]
+        prueba("Q-reg-11 «súmale a esa regla...» amplía la regla que se acaba de guardar (no crea otra)",
+               regla == "cuando te diga buenos días me digas la hora; también me digas el clima"
+               and len(rag.cargar_perfil()["reglas_permanentes"]) == 1 and r.startswith("Cambié esa regla: ahora además"), f"{regla} | {r}")
+        d.decir("súmale que también me cuentes un chiste")
+        c.corregir_dato("esa regla", "también me cuentes un chiste de Marte", "ampliar")
+        prueba("Q-reg-12 un añadido con palabras que el usuario no dijo se rechaza y la regla no cambia",
+               rag.cargar_perfil()["reglas_permanentes"][0]["texto"] == regla, "")
+        c._ultimo_referente = None
+        r = c.corregir_dato("eso", "también me cuentes un chiste", "ampliar")
+        prueba("Q-reg-13 sin referente pregunta a cuál regla (no adivina)", r.startswith("¿A cuál te refieres?"), r)
+        # Tope de 300 al ampliar
+        rag.recordar_dato("regla", "regla larga " + "palabra " * 33)
+        d.decir("súmale a la regla 2 que también me avises de todo")
+        r = c.corregir_dato("regla 2", "también me avises de todo", "ampliar")
+        prueba("Q-reg-14 si la regla ampliada pasaría de 300 caracteres: «quedaría muy larga» y no se cambia",
+               "quedaría muy larga" in r and "avises" not in rag.cargar_perfil()["reglas_permanentes"][1]["texto"], r)
+        # Ampliar un dato (hecho) no se permite
+        rag.indexar_hecho("Tienes un perro llamado Rocky", "semantica", 3.0)
+        d.decir("súmale que también tiene un gato")
+        r = c.corregir_dato("perro Rocky", "también tiene un gato", "ampliar")
+        prueba("Q-reg-15 ampliar solo vale para reglas y preferencias", r.startswith("Solo puedo ampliar reglas"), r)
+
+    # Tope de 300 caracteres y 10 reglas, y cuánto crece el prompt.
+    largo300 = "x" * 300
+    ok300 = rag.recordar_dato("regla", "a" + largo300[1:])["ok"]
+    no301 = not rag.recordar_dato("regla", "b" * 301)["ok"]
+    prueba(f"Q-reg-16 el tope de una regla es {rag.MAX_CARACTERES_REGLA}: 300 se guarda y 301 no", ok300 and no301 and rag.MAX_CARACTERES_REGLA == 300, "")
+    for i in range(30):
+        rag.olvidar_elemento("regla", i)   # vaciar
+    def _llenar_reglas(largo: int) -> None:
+        for t in list(rag.cargar_perfil()["reglas_permanentes"]):
+            rag.olvidar_elemento("regla", t["id"])
+        for i in range(rag.MAX_REGLAS):
+            rag.recordar_dato("regla", f"regla {i:02d} " + "z" * (largo - 10))
+    for p in list(rag.cargar_perfil()["preferencias"]["personales"]):
+        rag.olvidar_elemento("preferencia", p["id"])
+    bloque_vacio = len(rag.bloque_perfil_y_reglas())
+    _llenar_reglas(200)
+    bloque200 = len(rag.bloque_perfil_y_reglas())
+    _llenar_reglas(300)
+    bloque300 = len(rag.bloque_perfil_y_reglas())
+    r11 = rag.recordar_dato("regla", "una regla más allá del máximo permitido")
+    sin_recortar = all(f"regla {i:02d} " + "z" * 290 in rag.bloque_perfil_y_reglas() for i in range(rag.MAX_REGLAS))
+    for i in range(rag.MAX_PREFERENCIAS):
+        rag.recordar_dato("preferencia", f"preferencia {i} " + "y" * 120)
+    bloque_con_prefs = len(rag.bloque_perfil_y_reglas())
+    print(f"MEDICIÓN prompt: bloque [USUARIO]+[REGLAS] sin reglas = {bloque_vacio} chars; con 10 reglas de 200 = {bloque200}; "
+          f"con 10 reglas de 300 = {bloque300} (crece {bloque300 - bloque200} chars, ~{(bloque300 - bloque200) // 4} tokens, solo si el usuario llena las 10 al máximo); "
+          f"con 10 de 300 y 20 preferencias largas = {bloque_con_prefs} (tope {rag.TOPE_BLOQUE_USUARIO})")
+    prueba("Q-reg-17 máximo 10 reglas: la 11.ª se rechaza", not r11["ok"] and "máximo" in r11["mensaje"], r11["mensaje"][:50])
+    prueba(f"Q-reg-18 MEDIDO: 10 reglas de 300 caben enteras en el bloque (<= {rag.TOPE_BLOQUE_USUARIO}) y no se recortan; las preferencias respetan el tope",
+           bloque300 <= rag.TOPE_BLOQUE_USUARIO and sin_recortar and bloque_con_prefs <= rag.TOPE_BLOQUE_USUARIO,
+           f"vacío={bloque_vacio}, 10x200={bloque200}, 10x300={bloque300} (+{bloque300 - bloque200}), con prefs={bloque_con_prefs}")
+
+
+# ====================================================================== deshacer (decisión 2)
+@con_entorno
+def pruebas_deshacer(env: Entorno):
+    id_h = _hecho_gatos(env)
+    with Dialogo() as d:
+        c = d.c
+        d.decir("tengo dos gatos")
+        d.decir("no, son Moka y Cokoa")
+        c.corregir_dato("mis gatos", "Tienes dos gatos llamados Moka y Cokoa")
+        r = c._enrutar_dialogo_memoria("Chronnos, deshaz eso")
+        h = rag.listar_memoria()["hechos"]
+        prueba("Q-und-01 «deshaz eso» restaura el texto anterior EN EL SITIO (mismo id)",
+               r.startswith("Listo, volví a dejar: Tienes dos gatos: Max y Luna") and h[0]["id"] == id_h
+               and h[0]["contenido"] == "Tienes dos gatos: Max y Luna", r)
+        prueba("Q-und-02 el texto restaurado vuelve a ser legítimo (sale de olvidos) y el corregido queda olvidado",
+               not any("Max y Luna" in o["texto"] for o in rag.cargar_perfil()["olvidos"])
+               and any("Moka y Cokoa" in o["texto"] for o in rag.cargar_perfil()["olvidos"]), "")
+        r2 = c._enrutar_dialogo_memoria("deshaz eso")
+        prueba("Q-und-03 solo UNA acción: un segundo «deshaz eso» no hace nada", r2 == "No tengo nada reciente que deshacer.", r2)
+
+        # Solo la última de dos correcciones.
+        d.decir("no, son Moka y Cokoa")
+        c.corregir_dato("mis gatos", "Tienes dos gatos llamados Moka y Cokoa")
+        d.decir("no, son Tom y Jerry, tengo dos gatos")
+        c.corregir_dato("mis gatos", "Tienes dos gatos llamados Tom y Jerry")
+        c._enrutar_dialogo_memoria("deshazlo")
+        actual = rag.listar_memoria()["hechos"][0]["contenido"]
+        r3 = c._enrutar_dialogo_memoria("deshaz eso")
+        prueba("Q-und-04 con dos correcciones, «deshaz eso» revierte SOLO la última (queda la primera)",
+               actual == "Tienes dos gatos llamados Moka y Cokoa" and r3 == "No tengo nada reciente que deshacer.", actual)
+
+        # El elemento cambió después: no se pisa.
+        d.decir("no, son Tom y Jerry, tengo dos gatos")
+        c.corregir_dato("mis gatos", "Tienes dos gatos llamados Tom y Jerry")
+        rag.corregir_elemento("hecho", id_h, "Tienes tres gatos")
+        r4 = c._enrutar_dialogo_memoria("deshaz eso")
+        prueba("Q-und-05 si el elemento cambió después, no se pisa: «ya no puedo deshacerlo»",
+               r4 == "Ya no puedo deshacerlo: eso cambió después." and rag.listar_memoria()["hechos"][0]["contenido"] == "Tienes tres gatos", r4)
+
+        # Cerrar la sesión (limpiar_buffer) vacía el deshacer.
+        rag.corregir_elemento("hecho", id_h, "Tienes dos gatos: Max y Luna")
+        d.decir("no, son Moka y Cokoa, tengo dos gatos")
+        c.corregir_dato("mis gatos", "Tienes dos gatos llamados Moka y Cokoa")
+        memoria_nueva.limpiar_buffer()   # lo que hace main.py al cerrar la sesión
+        r5 = c._enrutar_dialogo_memoria("deshaz eso")
+        prueba("Q-und-06 al cerrar la sesión (limpiar_buffer) el buffer de deshacer se vacía",
+               r5 == "No tengo nada reciente que deshacer." and rag.listar_memoria()["hechos"][0]["contenido"].startswith("Tienes dos gatos llamados"), r5)
+        prueba("Q-und-07 una frase parecida pero de otra cosa («deshaz el commit») NO se intercepta (None: va al modelo)",
+               c._enrutar_dialogo_memoria("deshaz el commit") is None and c._enrutar_dialogo_memoria("deshaz todo lo que hicimos hoy") is None, "")
+        prueba("Q-und-08 el buffer de deshacer es solo de RAM: no hay ningún archivo nuevo en .chronnos de la prueba",
+               not any("deshacer" in n.lower() for n in os.listdir(env.dir)), "")
+
+
 def main():
     for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona,
               pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente,
-              pruebas_olvidar_varios, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion):
+              pruebas_olvidar_varios, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
+              pruebas_corregir_dato, pruebas_corregir_tipos, pruebas_corregir_desambiguar,
+              pruebas_corregir_referente_y_registro, pruebas_reglas_limpias, pruebas_reglas_ampliar_y_tope, pruebas_deshacer):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia

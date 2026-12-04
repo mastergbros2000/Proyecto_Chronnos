@@ -108,6 +108,9 @@ class BufferMemoriaCortoPlazo:
         self._descartes_por_recorte: List[int] = []   # turnos descartados en cada recorte que descartó algo
         self._min_turnos_protegidos: int = MIN_TURNOS_PROTEGIDOS
         self._max_caracteres_herramientas: int = MAX_CARACTERES_HERRAMIENTAS
+        # «Deshaz eso»: solo la ÚLTIMA corrección de memoria, solo en RAM y solo durante la sesión abierta. Vive aquí
+        # porque limpiar_buffer() se ejecuta al cerrar la sesión y así se vacía sin tocar main.py.
+        self._accion_deshacer: Optional[Dict[str, Any]] = None
 
     def agregar_turno_usuario(self, texto: str, metadatos: Optional[Dict[str, Any]] = None) -> TurnoConversacional:
         """Registra el mensaje o comando enviado por el usuario."""
@@ -328,6 +331,21 @@ class BufferMemoriaCortoPlazo:
 
             return formato_openai
 
+    def guardar_accion_deshacer(self, accion: Optional[Dict[str, Any]]) -> None:
+        """Guarda (reemplazando la anterior) la última acción reversible, o None para olvidarla."""
+        with self._lock:
+            self._accion_deshacer = dict(accion) if accion else None
+
+    def tomar_accion_deshacer(self) -> Optional[Dict[str, Any]]:
+        """Devuelve y vacía la última acción reversible (un solo uso)."""
+        with self._lock:
+            accion, self._accion_deshacer = self._accion_deshacer, None
+            return accion
+
+    def hay_accion_deshacer(self) -> bool:
+        with self._lock:
+            return self._accion_deshacer is not None
+
     def obtener_ultimos_turnos(self, n: int = 3) -> List[TurnoConversacional]:
         """
         Devuelve una copia de los últimos n turnos conversacionales en RAM de forma thread-safe.
@@ -345,6 +363,7 @@ class BufferMemoriaCortoPlazo:
             self._contador_podas = 0
             self._turnos_descartados = 0
             self._descartes_por_recorte = []
+            self._accion_deshacer = None
             self._ultimo_acceso = datetime.now()
             print(f"[Memoria RAM: Buffer volátil vaciado completamente ({cantidad} turnos liberados)]")
 
@@ -429,3 +448,12 @@ def obtener_ultimos_turnos(n: int = 3) -> List[TurnoConversacional]:
 
 def obtener_resumen_sesion() -> Dict[str, Any]:
     return memoria_activa.obtener_resumen_sesion()
+
+def guardar_accion_deshacer(accion: Optional[Dict[str, Any]]) -> None:
+    memoria_activa.guardar_accion_deshacer(accion)
+
+def tomar_accion_deshacer() -> Optional[Dict[str, Any]]:
+    return memoria_activa.tomar_accion_deshacer()
+
+def hay_accion_deshacer() -> bool:
+    return memoria_activa.hay_accion_deshacer()
