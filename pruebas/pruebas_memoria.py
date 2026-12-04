@@ -707,7 +707,7 @@ def pruebas_listar(env: Entorno):
     texto = c.listar_memoria()
     prueba("listar_memoria dice nombre, reglas, preferencias y datos, NUMERADOS para poder olvidarlos",
            all(s in texto for s in ("Te llamas Benjamín", "Regla 1: cada vez que te pida música", "regla 2: de ahora en adelante",
-                                    "Preferencia 1: me gusta", "Dato 1: El usuario tiene un perro llamado Rocky", "olvida la regla 1")),
+                                    "Preferencia 1: me gusta", "Dato 1: Tienes un perro llamado Rocky", "olvida la regla 1")),
            texto[:70])
     prueba("listar_memoria no usa símbolos que el TTS leería (sin markdown ni viñetas)", not re.search(r"[*#`•]|^\s*-", texto), "")
 

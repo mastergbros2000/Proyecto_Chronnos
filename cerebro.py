@@ -264,6 +264,7 @@ from rag_memoria import (
     olvidar_elementos,
     corregir_elemento,
     verificar_contenido_nuevo,
+    a_segunda_persona,
     MAX_CARACTERES_REGLA,
     MAX_CARACTERES_FRASE,
     buscar_hechos_por_texto,
@@ -560,7 +561,10 @@ def _enrutar_confirmacion_olvido(comando: str) -> str | None:
     return None
 
 def _texto_hablado(tipo: str, texto: str) -> str:
-    """Texto de un elemento tal como se dice en voz alta (sin el punto final)."""
+    """Texto de un elemento tal como se dice en voz alta (sin el punto final). Los hechos antiguos («El usuario tiene...»)
+    se dicen en segunda persona («Tienes...»); en la base no se reescriben."""
+    if tipo == "hecho":
+        texto = a_segunda_persona(texto or "")
     return " ".join((texto or "").split()).rstrip(".")
 
 def _resumen_hablado(tipo: str, texto: str, max_palabras: int = 14) -> str:
@@ -834,7 +838,7 @@ def listar_memoria() -> str:
                                            ("Otros datos que recuerdo", "hechos", "contenido", "dato")):
         if datos[clave]:
             # Hechos de confianza baja (posibles errores del reconocimiento de voz): se dicen, marcados.
-            elementos = ". ".join(f"{etiqueta} {i}: {x[campo].rstrip('.')}"
+            elementos = ". ".join(f"{etiqueta} {i}: {_texto_hablado('hecho' if clave == 'hechos' else clave, x[campo])}"
                                   + (", no confirmado" if x.get("confianza") == "baja" else "")
                                   for i, x in enumerate(datos[clave], 1))
             partes.append(f"{titulo}. {elementos[0].upper()}{elementos[1:]}.")

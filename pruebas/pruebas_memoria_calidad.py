@@ -17,7 +17,7 @@ RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 import memoria as memoria_nueva  # noqa: E402
 import rag_memoria as rag  # noqa: E402
-from pruebas_memoria import Entorno, Reloj, con_entorno, embedding_falso, cerebro  # noqa: E402  (entorno aislado de la rama anterior)
+from pruebas_memoria import Entorno, Reloj, con_entorno, embedding_falso, cerebro, _hecho, _llm_json  # noqa: E402  (entorno aislado de la rama anterior)
 
 RESULTADOS: list[tuple[str, bool, str]] = []
 
@@ -925,12 +925,60 @@ def pruebas_deshacer(env: Entorno):
                not any("deshacer" in n.lower() for n in os.listdir(env.dir)), "")
 
 
+# ====================================================================== sin «El usuario» (punto 6)
+@con_entorno
+def pruebas_sin_el_usuario(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    c = cerebro()
+    antiguos = [a for a, _ in HECHOS_ANTIGUOS]
+    for t in antiguos:
+        rag.indexar_hecho(t, "semantica", 3.0)
+    en_base_antes = sorted(h["contenido"] for h in rag.listar_memoria(limite_hechos=100)["hechos"])
+    habla = c.listar_memoria()
+    prueba("Q-usr-01 listar_memoria con hechos antiguos («El usuario ...») no dice «el usuario»",
+           "el usuario" not in habla.lower() and "Dato 1:" in habla, habla[:110])
+    for nombre in ("", "Benjamin"):
+        bloque = rag._bloque_recuerdos([{"fuente": "hecho", "contenido": a} for a in antiguos])
+        if nombre:
+            rag.recordar_dato("nombre", nombre)
+            bloque = rag._bloque_recuerdos([{"fuente": "hecho", "contenido": a} for a in antiguos])
+        prueba(f"Q-usr-02{'b' if nombre else 'a'} el bloque de recuerdos del prompt de los 25 hechos antiguos no dice «el usuario» "
+               f"({'con nombre' if nombre else 'sin nombre'})", "el usuario" not in bloque.lower() and bloque.count("- [Hecho]") == 25, bloque[:90])
+    prueba("Q-usr-03 con nombre el prompt usa 3.ª persona con el nombre («Benjamin tiene dos gatos»)",
+           "- [Hecho] Benjamin tiene dos gatos: Moka y Cokoa." in bloque, "")
+    prueba("Q-usr-04 el texto GUARDADO de los hechos antiguos no cambia (solo se traduce al mostrar)",
+           sorted(h["contenido"] for h in rag.listar_memoria(limite_hechos=100)["hechos"]) == en_base_antes
+           and all(t.startswith(("El usuario", "Al usuario", "el usuario")) for t in en_base_antes), "")
+    prueba("Q-usr-05 los turnos del historial ([Historial]) no se tocan",
+           "- [Historial] El usuario dijo hola" in rag._bloque_recuerdos([{"fuente": "turno", "contenido": "El usuario dijo hola"}]), "")
+    prueba("Q-usr-06 la plantilla de consolidación pide 2.ª persona y ya no la 3.ª; la instrucción 1 no cambió",
+           "tercera persona" not in rag.PLANTILLA_CONSOLIDACION and "segunda persona" in rag.PLANTILLA_CONSOLIDACION
+           and "Usa SOLO lo que dijo el usuario (líneas [Usuario])" in rag.PLANTILLA_CONSOLIDACION, "")
+    prueba("Q-usr-07 el bloque [USUARIO] del prompt le dice al modelo que no lo llame «el usuario»",
+           "nunca lo llames «el usuario»" in rag.bloque_perfil_y_reglas(), "")
+
+    # Un hecho nuevo del extractor, ya en 2.ª persona, se guarda y se muestra tal cual.
+    rag.notificar_actividad("[Usuario]: tengo dos gatos, Moka y Cokoa" + chr(10) + "[Chronnos]: ¡Qué bien!")
+    turnos = chr(10).join(rag.tomar_turnos_pendientes())
+    llm = _llm_json({"perfil_updates": {}, "hechos": [_hecho("Tienes dos gatos: Moka y Cokoa", "tengo dos gatos, Moka y Cokoa", "alta", 4)]})
+    ok = rag.consolidar_sesion_cognitiva(turnos, llm)
+    textos = [h["contenido"] for h in rag.listar_memoria(limite_hechos=100)["hechos"]]
+    prueba("Q-usr-08 hecho nuevo del extractor en 2.ª persona: se valida contra la evidencia, se guarda y se muestra igual",
+           ok and "Tienes dos gatos: Moka y Cokoa" in textos and "Tienes dos gatos: Moka y Cokoa" in c.listar_memoria(), str(ok))
+    with Dialogo() as d:
+        pregunta = d.c.olvidar_hecho("dato 1")
+        prueba("Q-usr-09 la pregunta de olvidar un hecho antiguo tampoco dice «el usuario»",
+               "el usuario" not in pregunta.lower() and pregunta.startswith("¿Quieres que olvide esto:"), pregunta)
+
+
 def main():
     for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona,
               pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente,
               pruebas_olvidar_varios, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
               pruebas_corregir_dato, pruebas_corregir_tipos, pruebas_corregir_desambiguar,
-              pruebas_corregir_referente_y_registro, pruebas_reglas_limpias, pruebas_reglas_ampliar_y_tope, pruebas_deshacer):
+              pruebas_corregir_referente_y_registro, pruebas_reglas_limpias, pruebas_reglas_ampliar_y_tope, pruebas_deshacer,
+              pruebas_sin_el_usuario):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia

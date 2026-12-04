@@ -806,6 +806,7 @@ def _formatear_bloque_usuario(perfil: Dict[str, Any]) -> str:
         lineas.append("- Nombre: aún no lo sabes; no lo inventes. Si te lo dice, guárdalo con recordar_dato_usuario.")
     if identidad.get("trato"):
         lineas.append(f"- Trato: {identidad['trato']}")
+    lineas.append("- Habla con él en segunda persona (tú) o por su nombre; nunca lo llames «el usuario».")
     if preferencias.get("navegador"):
         lineas.append(f"- Navegador preferido: {preferencias['navegador']}")
     proyectos = perfil.get("proyectos_activos") or []
@@ -1389,13 +1390,27 @@ def olvidar_elementos(elementos: List[tuple]) -> Dict[str, Any]:
     return {"ok": bool(textos), "borrados": len(textos), "no_encontrados": no_encontrados, "textos": textos}
 
 
+def _nombre_del_usuario() -> str:
+    """Nombre guardado en el perfil ('' si no se sabe o el perfil no se puede leer: nunca rompe el prompt)."""
+    try:
+        return str((cargar_perfil().get("identidad") or {}).get("nombre") or "").strip()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as e:
+        print(f"[RAG_MEMORIA] No se pudo leer el nombre para el bloque de recuerdos: {type(e).__name__}: {e}")
+        return ""
+
+
 def _bloque_recuerdos(recuerdos: List[Dict[str, Any]]) -> str:
     if not recuerdos:
         return ""
     lineas = []
+    nombre = _nombre_del_usuario() if any(r.get("fuente", "hecho") == "hecho" for r in recuerdos) else ""
     for r in recuerdos:
-        etiqueta = "[Hecho]" if r.get("fuente", "hecho") == "hecho" else "[Historial]"
-        lineas.append(f"- {etiqueta} {r['contenido']}")
+        es_hecho = r.get("fuente", "hecho") == "hecho"
+        etiqueta = "[Hecho]" if es_hecho else "[Historial]"
+        # Los hechos antiguos dicen «El usuario ...»: al MOSTRARLOS (no en la base) se traducen. Con nombre, 3.ª persona
+        # («Benjamin tiene...»); sin nombre, 2.ª («Tienes...»).
+        contenido = a_tercera_con_nombre(r["contenido"], nombre) if es_hecho else r["contenido"]
+        lineas.append(f"- {etiqueta} {contenido}")
     return "[MEMORIA RELEVANTE (RAG)]:\n" + "\n".join(lineas)
 
 
@@ -1452,7 +1467,7 @@ PLANTILLA_CONSOLIDACION = (
     "4. Si no hay nada duradero, devuelve las listas vacías y los campos en null.\n"
     "Formato exacto:\n"
     '{"perfil_updates": {"identidad.nombre": null, "preferencias.temas_interes": null}, '
-    '"hechos": [{"contenido": "hecho atómico en tercera persona", "categoria": "episodica|semantica|procedimental", '
+    '"hechos": [{"contenido": "hecho atómico en segunda persona, dirigido al usuario (ej.: Tienes dos gatos: Moka y Cokoa)", "categoria": "episodica|semantica|procedimental", '
     '"importancia": 3, "evidencia": "cita literal del usuario", "confianza": "alta|baja"}]}\n\n'
     "CONVERSACIÓN:\n"
 )
