@@ -361,8 +361,11 @@ def pruebas_dialogo_eleccion(env: Entorno):
         prueba("Q-dlg-06 «el 7» (fuera de rango): vuelve a preguntar, el diálogo sigue y no se borra nada",
                "No tengo el 7" in r and c._dialogo_eleccion is not None and c._olvido_pendiente is None and len(_hechos_vivos()) == 4, r)
         r = c._enrutar_dialogo_memoria("las dos primeras")
-        prueba("Q-dlg-07 elegir varias a la vez: de momento se pide uno solo y no se borra nada",
-               "De una en una" in r and c._dialogo_eleccion is not None and len(_hechos_vivos()) == 4, r)
+        prueba("Q-dlg-07 elegir «las dos primeras»: UNA confirmación que dice 2 cosas; aún no se borra nada",
+               "Voy a olvidar 2 cosas" in r and c._dialogo_eleccion is None and len(c._olvido_pendiente["elementos"]) == 2
+               and len(_hechos_vivos()) == 4, r[:70])
+        c._olvido_pendiente = None
+        c.olvidar_hecho("lo de mis gatos")
         r = c._enrutar_dialogo_memoria("pon música de los Beatles en YouTube")
         prueba("Q-dlg-08 una frase que no es una elección cancela el diálogo y sigue su camino normal (None)",
                r is None and c._dialogo_eleccion is None and c._olvido_pendiente is None, str(r))
@@ -453,9 +456,123 @@ def pruebas_referente(env: Entorno):
         prueba("Q-ref-07 «olvida» sin objeto ni referente no adivina: pregunta qué olvidar", r.startswith("¿Qué quieres que olvide?"), r)
 
 
+# ====================================================================== olvidar varios (punto 3)
+def _contar_aplicar_olvidos(env):
+    llamadas = []
+    original = rag.aplicar_olvidos
+    env._poner(rag, "aplicar_olvidos", lambda: (llamadas.append(1), original())[1])
+    return llamadas
+
+
+@con_entorno
+def pruebas_olvidar_varios(env: Entorno):
+    poblar_gatos(env, n_gatos=2)
+    rag.recordar_dato("regla", "siempre saluda a mis gatos por su nombre")
+    rag.recordar_dato("preferencia", "me gusta que hables de mis gatos con cariño")
+    rag.indexar_hecho("El gatillo de la pistola de agua está roto", "semantica", 2.0)   # «gatillo» NO es «gato»
+    llamadas = _contar_aplicar_olvidos(env)
+    with Dialogo() as d:
+        c = d.c
+        pregunta = c.olvidar_hecho("todo lo de mis gatos")
+        pend = c._olvido_pendiente or {}
+        tipos = {t for t, _, _ in pend.get("elementos", [])}
+        prueba("Q-var-01 «olvida todo lo de mis gatos»: UNA pregunta que dice «4 cosas», de 3 tipos, sin borrar",
+               "4 cosas" in pregunta and pregunta.count("Di sí o no") == 1 and tipos == {"regla", "preferencia", "hecho"}
+               and len(pend["elementos"]) == 4 and len(_hechos_vivos()) == 5, pregunta[:90])
+        prueba("Q-var-02 «gatillo» no entra (coincidencia por raíz, no por subcadena)",
+               not any("gatillo" in x for _, _, x in pend["elementos"]), "")
+        r = c._enrutar_dialogo_memoria("sí")
+        vivos = _hechos_vivos()
+        perfil = rag.cargar_perfil()
+        prueba("Q-var-03 «sí» borra las 4 con UNA sola llamada a aplicar_olvidos",
+               r == "Listo, olvidé las 4 cosas." and len(llamadas) == 1 and not perfil["reglas_permanentes"]
+               and not perfil["preferencias"]["personales"] and not any("gatos" in v for v in vivos), f"{r} / {len(llamadas)} llamada(s)")
+        prueba("Q-var-04 lo que no era de gatos sigue (perro, proyecto, gatillo)",
+               len(vivos) == 3 and any("gatillo" in v for v in vivos) and any("Rocky" in v for v in vivos), str(vivos)[:80])
+
+    # no / caducidad / intento sin confirmación
+    rag.recordar_dato("regla", "avísame cuando mis gatos tengan hambre")
+    rag.recordar_dato("preferencia", "me gusta ver fotos de mis gatos")
+    with Dialogo() as d:
+        c = d.c
+        c.olvidar_hecho("todo lo de mis gatos")
+        r = c._enrutar_dialogo_memoria("no")
+        prueba("Q-var-05 «no» no borra ninguna", r == "De acuerdo, no los olvido." and rag.cargar_perfil()["reglas_permanentes"]
+               and rag.cargar_perfil()["preferencias"]["personales"], r)
+        c.olvidar_hecho("todo lo de mis gatos")
+        d.reloj.avanzar(c.TTL_OLVIDO_S + 1)
+        r = c._enrutar_dialogo_memoria("sí")
+        prueba("Q-var-06 «sí» después de 60 s no borra nada", r is None and rag.cargar_perfil()["reglas_permanentes"], str(r))
+        c.olvidar_hecho("todo lo de mis gatos")
+        r = c._ejecutar_olvido_autorizado()   # lo que haría un modelo que intentara confirmar por su cuenta
+        prueba("Q-var-07 el modelo no puede confirmar: sin la frase del usuario no se borra nada",
+               r.startswith("No borré nada") and rag.cargar_perfil()["reglas_permanentes"], r)
+        r = c.olvidar_hecho("todo")
+        prueba("Q-var-08 «olvida todo» sin tema NO borra «todo»: pide el tema", r.startswith("¿Todo sobre qué?") and c._olvido_pendiente is None, r)
+        r = c.olvidar_hecho("todo lo de mis tortugas")
+        prueba("Q-var-09 un tema que no está en la memoria: lo dice y no deja nada pendiente",
+               r.startswith("No encontré nada") and c._olvido_pendiente is None, r)
+        c._olvido_pendiente = None
+
+
+@con_entorno
+def pruebas_olvidar_tope_y_evidencia(env: Entorno):
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    temas = ["comen croquetas", "duermen en el sofá", "van al veterinario", "odian el baño", "aman las cajas", "juegan con lana",
+             "rasguñan el sillón", "persiguen moscas", "miran por la ventana", "cazan ratones", "suben al armario", "maúllan de madrugada"]
+    for t in temas:
+        rag.indexar_hecho(f"Tus gatos {t}", "semantica", 3.0)
+    llamadas = _contar_aplicar_olvidos(env)
+    with Dialogo() as d:
+        c = d.c
+        r = c.olvidar_hecho("todo lo de mis gatos")
+        prueba("Q-var-10 con 12 coincidencias pide afinar y no borra ni deja nada pendiente",
+               "12 cosas" in r and "demasiadas" in r and c._olvido_pendiente is None and len(_hechos_vivos()) == 12 and not llamadas, r[:80])
+
+    # Evidencia: borrar un hecho oculta del historial el turno literal en que el usuario lo dijo.
+    rag.sincronizar_turnos_fts([{"id_turno": 701, "rol": "user", "texto": "mis gatos se llaman Moka y Cokoa, recuérdalo"},
+                                {"id_turno": 702, "rol": "user", "texto": "abre la calculadora por favor"}])
+    id_h, _ = rag.indexar_hecho_detallado("Tus gatos se llaman Moka y Cokoa", "semantica", 4.0, "alta",
+                                          evidencia="mis gatos se llaman Moka y Cokoa, recuérdalo")
+    for t in temas:   # dejar solo 2 coincidencias para que el olvido múltiple sea posible
+        for h in rag.listar_memoria(limite_hechos=50)["hechos"]:
+            if h["contenido"] == f"Tus gatos {t}":
+                rag.olvidar_elemento("hecho", h["id"])
+    rag.indexar_hecho("Tus gatos duermen en el sofá", "semantica", 3.0)
+    with Dialogo() as d:
+        c = d.c
+        c.olvidar_hecho("todo lo de mis gatos")
+        c._enrutar_dialogo_memoria("sí")
+        visibles = {r["contenido"] for r in rag.buscar_fts("gatos Moka Cokoa calculadora", limite=20)}
+        prueba("Q-var-11 tras un olvido múltiple el turno que contenía el dato (evidencia) ya no aparece en el historial",
+               not any("Moka" in t for t in visibles) and any("calculadora" in t for t in visibles), str(sorted(visibles))[:80])
+        c.olvidar_hecho("lo de mis gatos")
+        prueba("Q-var-12 con la memoria ya vacía de gatos no hay nada que olvidar", c._olvido_pendiente is None, "")
+
+
+@con_entorno
+def pruebas_olvidar_desde_eleccion(env: Entorno):
+    poblar_gatos(env)
+    llamadas = _contar_aplicar_olvidos(env)
+    with Dialogo() as d:
+        c = d.c
+        c.olvidar_hecho("lo de mis gatos")
+        r = c._enrutar_dialogo_memoria("todos")
+        prueba("Q-var-13 «todos» en la elección: UNA confirmación que dice 3 cosas", "Voy a olvidar 3 cosas" in r, r[:60])
+        c._enrutar_dialogo_memoria("sí")
+        prueba("Q-var-14 «sí» borra los 3 con una sola pasada (aplicar_olvidos 1 vez)",
+               len(llamadas) == 1 and not any("gatos" in v for v in _hechos_vivos()) and len(_hechos_vivos()) == 2, f"{len(llamadas)} llamada(s)")
+        r = c.olvidar_hecho("todo lo de mi perro Rocky")
+        prueba("Q-var-15 una sola coincidencia en «todo lo de X»: confirmación normal de un elemento",
+               "olvide esto: Tienes un perro llamado Rocky" in r, r)
+        c._olvido_pendiente = None
+
+
 def main():
     for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona,
-              pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente):
+              pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente,
+              pruebas_olvidar_varios, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia

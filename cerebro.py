@@ -253,6 +253,7 @@ from rag_memoria import (
     recordar_dato,
     listar_memoria as _rag_listar_memoria,
     olvidar_elemento,
+    olvidar_elementos,
     buscar_hechos_por_texto,
     cobertura_en_texto,
     registrar_uso_herramienta,
@@ -382,6 +383,8 @@ _turno_usuario_n = 0                    # cuenta los turnos del usuario (lo avan
 MAX_CANDIDATOS_DICHOS = 4               # la voz no soporta listas largas: >4 -> se dicen 3 y «N más»
 UMBRAL_CANDIDATO = 0.5                  # cobertura mínima para ser candidato
 MARGEN_CLARO = 0.25                     # diferencia mínima entre el 1.º y el 2.º para considerar claro al 1.º
+MAX_OLVIDO_MULTIPLE = 8                 # «olvida todo lo de X»: con más coincidencias se pide afinar (no se borra)
+UMBRAL_MULTIPLE = 0.75                  # cobertura mínima de cada elemento para entrar en un olvido múltiple
 MAX_TURNOS_REFERENTE = 2                # «eso» solo se resuelve si el referente es de <= 2 turnos atrás...
 TTL_REFERENTE_S = 120.0                 # ...y de <= 120 s
 _NUMEROS_PALABRA = {"uno": 1, "una": 1, "primera": 1, "primero": 1, "dos": 2, "segunda": 2, "segundo": 2, "tres": 3,
@@ -426,6 +429,12 @@ def _ejecutar_olvido_autorizado() -> str:
         return "No borré nada: el usuario no lo confirmó."
     _olvido_pendiente = None
     try:
+        if pendiente.get("elementos"):   # olvido múltiple: una sola confirmación, una sola pasada sobre el historial
+            res_m = olvidar_elementos([(t, i) for t, i, _ in pendiente["elementos"]])
+            _invalidar_referente()
+            if not res_m["ok"]:
+                return "Eso ya no estaba en mi memoria."
+            return (f"Listo, olvidé las {res_m['borrados']} cosas." if res_m["borrados"] > 1 else "Listo, ya lo olvidé.")
         res = olvidar_elemento(pendiente["tipo"], pendiente["id"])
     except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as e:
         print(f"[Memoria: error al olvidar {pendiente}: {type(e).__name__}: {e}]")
@@ -452,7 +461,7 @@ def _enrutar_confirmacion_olvido(comando: str) -> str | None:
         return _ejecutar_olvido_autorizado()
     _olvido_pendiente = None
     if decision == "no":
-        return "De acuerdo, no lo olvido."
+        return "De acuerdo, no los olvido." if pendiente.get("elementos") else "De acuerdo, no lo olvido."
     print("[Memoria: la respuesta no fue sí ni no; se cancela el olvido pendiente]")
     return None
 
@@ -614,13 +623,41 @@ def _iniciar_eleccion(accion: str, candidatos: list, texto_nuevo: str | None = N
     return f"Encontré varias coincidencias. {partes}{cola} ¿Cuál quieres {verbo}? Dime el número."
 
 def _pedir_confirmacion_olvido(elegidos: list) -> str:
-    """Deja el olvido pendiente de un elemento y pregunta (solo la frase real del usuario lo autoriza)."""
+    """Deja el olvido pendiente (uno o varios elementos) y pregunta UNA vez, diciendo cuántos son. Solo la frase real
+    del usuario lo autoriza."""
     global _olvido_pendiente, _dialogo_eleccion
     _dialogo_eleccion = None
-    tipo, id_elemento, texto = elegidos[0]
-    _olvido_pendiente = {"tipo": tipo, "id": id_elemento, "texto": texto, "creado": _reloj_olvido()}
     _fijar_referente(elegidos)
-    return f"¿Quieres que olvide esto: {_texto_hablado(tipo, texto)}? Di sí o no."
+    if len(elegidos) == 1:
+        tipo, id_elemento, texto = elegidos[0]
+        _olvido_pendiente = {"tipo": tipo, "id": id_elemento, "texto": texto, "creado": _reloj_olvido()}
+        return f"¿Quieres que olvide esto: {_texto_hablado(tipo, texto)}? Di sí o no."
+    _olvido_pendiente = {"tipo": "multiple", "id": None, "texto": "", "elementos": list(elegidos), "creado": _reloj_olvido()}
+    muestra = "; ".join(_resumen_hablado(t, x) for t, _, x in elegidos[:3])
+    return (f"Voy a olvidar {len(elegidos)} cosas, entre ellas: {muestra}. "
+            f"¿Quieres que las olvide todas? Di sí o no.")
+
+_PALABRAS_TODO = frozenset({"todo", "todos", "todas", "toda"})
+
+def _resolver_multiples(referencia: str) -> tuple[list, str]:
+    """«olvida todo lo de mis gatos»: TODOS los elementos (de cualquier tipo) cuyo texto contiene el tema (por raíces,
+    no por subcadena: «gato» no coincide con «gatillo»). Devuelve (elementos, mensaje si no se puede). Nunca borra
+    «todo»: sin un tema pide uno; con más de MAX_OLVIDO_MULTIPLE coincidencias pide afinar."""
+    datos = _rag_listar_memoria()
+    util = " ".join(p for p in _palabras_normalizadas(referencia)
+                    if p not in _PALABRAS_DE_ORDEN_OLVIDO and p not in _PALABRAS_TODO)
+    if not any(len(p) >= 4 for p in util.split()):
+        return [], "¿Todo sobre qué? Dime el tema, por ejemplo: olvida todo lo de mis gatos."
+    candidatos = _candidatos_memoria(datos)
+    ids_hechos = {x[1] for x in candidatos if x[0] == "hecho"}
+    candidatos += [("hecho", h["id"], h["contenido"]) for h in buscar_hechos_por_texto(util, limite=20) if h["id"] not in ids_hechos]
+    coinciden = [x for x in candidatos if _cobertura_en_frase(util, x[2]) >= UMBRAL_MULTIPLE]
+    if not coinciden:
+        return [], "No encontré nada sobre eso en mi memoria."
+    if len(coinciden) > MAX_OLVIDO_MULTIPLE:
+        return [], (f"Encontré {len(coinciden)} cosas sobre eso, son demasiadas para olvidarlas juntas. "
+                    "Dime más detalle y las acoto.")
+    return coinciden, ""
 
 def _enrutar_eleccion(comando: str) -> str | None:
     """Respuesta del usuario a «¿cuál?». Elección válida -> continúa la acción; «no/cancela» -> cancela; número
@@ -655,10 +692,7 @@ def _continuar_con_elegidos(d: dict, elegidos: list) -> str:
     """Sigue la acción que originó la elección con lo que el usuario escogió."""
     global _dialogo_eleccion
     if d["accion"] == "olvidar":
-        if len(elegidos) == 1:
-            return _pedir_confirmacion_olvido(elegidos)
-        _dialogo_eleccion = d   # varios a la vez: aún no (commit siguiente); se vuelve a preguntar
-        return "De una en una, por favor: dime un solo número."
+        return _pedir_confirmacion_olvido(elegidos)
     return "No pude continuar con eso."
 
 def _enrutar_dialogo_memoria(comando: str) -> str | None:
@@ -703,7 +737,12 @@ def olvidar_hecho(referencia: str) -> str:
     global _olvido_pendiente, _dialogo_eleccion
     ref = (referencia or "").strip() or _limpiar_frase_usuario(_frase_usuario_actual)
     try:
-        candidatos, claro, mensaje = _resolver_candidatos(ref)
+        multiple = bool(_PALABRAS_TODO & set(_palabras_normalizadas(ref)))
+        if multiple:
+            candidatos, mensaje = _resolver_multiples(ref)
+            claro = len(candidatos) >= 1   # una sola confirmación, diga cuántas son
+        else:
+            candidatos, claro, mensaje = _resolver_candidatos(ref)
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as e:
         print(f"[Memoria: error al buscar qué olvidar: {type(e).__name__}: {e}]")
         return "No pude revisar mi memoria en este momento."

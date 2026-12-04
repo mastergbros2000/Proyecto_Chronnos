@@ -1215,7 +1215,7 @@ def _borrar_hecho_con_evidencia(id_hecho: int) -> Optional[tuple]:
     return descifrar_texto(fila["contenido"]), (descifrar_texto(fila["evidencia"]) if fila["evidencia"] else None)
 
 
-def olvidar_elemento(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:
+def _olvidar_sin_aplicar(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:
     """Borra de verdad un elemento ya CONFIRMADO por el usuario. `tipo`: regla | preferencia | hecho | nombre | trato.
     Reglas, preferencias y hechos pasan además a la lista de olvidos (texto completo) para que el historial no los
     vuelva a traer. Devuelve {'ok': bool, 'texto': str}."""
@@ -1253,8 +1253,33 @@ def olvidar_elemento(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:
         return {"ok": False, "texto": ""}
     if texto is None:
         return {"ok": False, "texto": ""}
-    aplicar_olvidos()
     return {"ok": True, "texto": texto}
+
+
+def olvidar_elemento(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:
+    """Borra de verdad un elemento ya CONFIRMADO por el usuario (ver _olvidar_sin_aplicar) y oculta del historial los
+    turnos que contenían su texto completo. Devuelve {'ok': bool, 'texto': str}."""
+    resultado = _olvidar_sin_aplicar(tipo, id_elemento)
+    if resultado["ok"]:
+        aplicar_olvidos()
+    return resultado
+
+
+def olvidar_elementos(elementos: List[tuple]) -> Dict[str, Any]:
+    """Borra varios elementos ya CONFIRMADOS por el usuario con UNA sola confirmación y UNA sola pasada de
+    aplicar_olvidos() (recorrer el índice una vez, no una por elemento). `elementos`: [(tipo, id), ...].
+    Devuelve {'ok': bool (se borró alguno), 'borrados': int, 'no_encontrados': int, 'textos': [str]}."""
+    textos: List[str] = []
+    no_encontrados = 0
+    for tipo, id_elemento in elementos:
+        res = _olvidar_sin_aplicar(tipo, id_elemento)
+        if res["ok"]:
+            textos.append(res["texto"])
+        else:
+            no_encontrados += 1
+    if textos:
+        aplicar_olvidos()
+    return {"ok": bool(textos), "borrados": len(textos), "no_encontrados": no_encontrados, "textos": textos}
 
 
 def _bloque_recuerdos(recuerdos: List[Dict[str, Any]]) -> str:
