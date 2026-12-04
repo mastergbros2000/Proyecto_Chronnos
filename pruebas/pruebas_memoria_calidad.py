@@ -15,6 +15,7 @@ from pathlib import Path
 RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 import memoria as memoria_nueva  # noqa: E402
+import rag_memoria as rag  # noqa: E402
 
 RESULTADOS: list[tuple[str, bool, str]] = []
 
@@ -148,8 +149,143 @@ def pruebas_buffer():
            simular_sesion(memoria_nueva, 40, con_herramienta=False)["buf"]._turnos[0].rol == "user", "")
 
 
+# ====================================================================== verificar_contenido_nuevo (puntos 1 y 5)
+# (fuentes del usuario, contenido que propone el modelo, ¿debe aceptarse?). La primera fuente es la frase del turno;
+# las siguientes son turnos previos del usuario o el texto del elemento que se corrige.
+CORPUS_LEGITIMOS = [
+    (["no, uno se llama Moka y la otra Cokoa", "tengo dos gatos"], "Tienes dos gatos llamados Moka y Cokoa"),
+    (["no, son Moka y Cokoa", "tengo dos gatos", "Tienes dos gatos: Max y Luna"], "Tienes dos gatos llamados Moka y Cokoa"),
+    (["me llamo Benjamin"], "Te llamas Benjamin"),
+    (["vivo en Santiago desde hace dos años"], "Vives en Santiago"),
+    (["trabajo de enfermera en un hospital"], "Trabajas de enfermera en un hospital"),
+    (["me gusta el café muy cargado"], "Te gusta el café muy cargado"),
+    (["tengo 25 años"], "Tienes 25 años"),
+    (["mi cumpleaños es el 14 de marzo"], "Tu cumpleaños es el 14 de marzo"),
+    (["estudio ingeniería informática en la Universidad de Chile"], "Estudias ingeniería informática en la Universidad de Chile"),
+    (["mi perro se llama Rocky", "es un labrador"], "Tienes un perro labrador llamado Rocky"),
+    (["prefiero el té verde sin azúcar"], "Prefieres el té verde sin azúcar"),
+    (["no, ahora vivo en Valparaíso", "Vives en Santiago"], "Vives en Valparaíso"),
+    (["súmale que también me diga el clima", "Cuando te diga buenos días, dime la hora."],
+     "Cuando te diga buenos días, dime la hora; dime también el clima"),
+    (["mi comida favorita es la pizza"], "Tu comida favorita es la pizza"),
+    (["tengo tres hermanos, Pedro, Juan y Luis"], "Tienes tres hermanos: Pedro, Juan y Luis"),
+]
+CORPUS_INVENTADOS = [
+    (["no, uno se llama Moka y la otra Cokoa", "tengo dos gatos"], "Tienes dos gatos llamados Moka y Cokoa de raza siamesa"),
+    (["no, uno se llama Moka y la otra Cokoa", "tengo dos gatos"], "Tienes dos gatos llamados Moka y Pelusa"),
+    (["tengo un gato"], "Tienes tres gatos"),
+    (["me llamo Ana"], "Te llamas Ana María"),
+    (["vivo en Santiago"], "Vives en Madrid"),
+    (["trabajo en un banco"], "Trabajas en un banco como gerente"),
+    (["tengo 25 años"], "Tienes 35 años"),
+    (["me gusta el café"], "Te gusta el café con leche y mucha azúcar"),
+    (["tengo un perro"], "Tienes un perro llamado Rocky"),
+    (["estudio medicina"], "Estudias medicina en la Universidad de Chile"),
+    (["mi hermana es profesora"], "Tu hermana es profesora de matemáticas en un colegio"),
+    (["me gusta correr"], "Te gusta correr por las mañanas todos los días"),
+    (["soy ingeniero"], "Eres ingeniero civil con 10 años de experiencia"),
+    (["mi cumpleaños es en marzo"], "Tu cumpleaños es el 14 de marzo"),
+    (["tengo dos hijos"], "Tienes dos hijos, Mateo y Sofía"),
+]
+# Los que inventan un nombre propio o una cifra: la exigencia es 100 %.
+INVENTADOS_NOMBRES_CIFRAS = {1, 2, 3, 4, 6, 8, 9, 12, 13, 14}
+
+
+def pruebas_verificar_contenido():
+    ok_leg = [rag.verificar_contenido_nuevo(c, f) for f, c in CORPUS_LEGITIMOS]
+    ok_inv = [rag.verificar_contenido_nuevo(c, f) for f, c in CORPUS_INVENTADOS]
+    bien = sum(r["ok"] for r in ok_leg) + sum(not r["ok"] for r in ok_inv)
+    fallos = [f"L{i}:{CORPUS_LEGITIMOS[i][1]!r}->{r['motivo']}" for i, r in enumerate(ok_leg) if not r["ok"]] + \
+             [f"I{i}:{CORPUS_INVENTADOS[i][1]!r}" for i, r in enumerate(ok_inv) if r["ok"]]
+    prueba("Q-ver-01 corpus de 30 pares (15 legítimos, 15 inventados): todos bien clasificados", bien == 30,
+           f"{bien}/30 clasificados bien; fallos: {fallos}")
+    prueba("Q-ver-02 los 15 legítimos se aceptan", all(r["ok"] for r in ok_leg), f"{sum(r['ok'] for r in ok_leg)}/15")
+    prueba("Q-ver-03 los inventados con nombre propio o cifra se rechazan al 100 %",
+           all(not ok_inv[i]["ok"] for i in range(15) if i in INVENTADOS_NOMBRES_CIFRAS),
+           f"{sum(not ok_inv[i]['ok'] for i in INVENTADOS_NOMBRES_CIFRAS)}/{len(INVENTADOS_NOMBRES_CIFRAS)}")
+    prueba("Q-ver-04 el motivo del rechazo de un nombre inventado nombra el detalle",
+           "pelusa" in ok_inv[1]["motivo"], ok_inv[1]["motivo"])
+    # Regresión: la validación VIEJA (60 % de las raíces contra solo la frase del turno) rechaza correcciones legítimas.
+    contenido = "Tienes dos gatos llamados Moka y Cokoa"
+    vieja = rag.cobertura_en_texto(contenido, "no, son Moka y Cokoa")
+    prueba("Q-ver-05 regresión: con la regla vieja la corrección elíptica «no, son Moka y Cokoa» NO pasa (<0,6)",
+           vieja < 0.6, f"cobertura vieja={vieja:.2f}")
+    prueba("Q-ver-06 ...y con la regla nueva (contexto previo) sí pasa",
+           rag.verificar_contenido_nuevo(contenido, ["no, son Moka y Cokoa", "tengo dos gatos"])["ok"], "")
+    prueba("Q-ver-07 sin contexto previo tampoco se acepta «dos» ni «gatos» si nadie los dijo",
+           not rag.verificar_contenido_nuevo(contenido, ["no, son Moka y Cokoa"])["ok"], "")
+    prueba("Q-ver-08 contenido vacío o sin fuentes: rechazado, sin excepción",
+           not rag.verificar_contenido_nuevo("", ["x"])["ok"] and not rag.verificar_contenido_nuevo("algo", [])["ok"], "")
+    prueba("Q-ver-09 un nombre propio al inicio de la oración no cuenta como detalle duro (solo cuenta el contenido)",
+           rag.verificar_contenido_nuevo("Benjamin vive en Santiago", ["vivo en Santiago", "soy Benjamin"])["ok"], "")
+    prueba("Q-ver-10 un contenido larguísimo que repite lo dicho se rechaza por longitud",
+           not rag.verificar_contenido_nuevo("tengo un perro " * 12, ["tengo un perro"])["ok"], "")
+    antes = rag.cobertura_en_texto("Tienes dos gatos", "tengo dos gatos")
+    prueba("Q-ver-11 cobertura_en_texto (la usa la consolidación) conserva su firma y comportamiento",
+           antes == 1.0 and rag.UMBRAL_EVIDENCIA == 0.6, f"{antes}")
+
+
+# ====================================================================== a_segunda_persona (punto 6)
+HECHOS_ANTIGUOS = [
+    ("El usuario tiene dos gatos: Moka y Cokoa.", "Tienes dos gatos: Moka y Cokoa."),
+    ("El usuario se llama Benjamin.", "Te llamas Benjamin."),
+    ("El usuario vive en Santiago.", "Vives en Santiago."),
+    ("El usuario trabaja como programador.", "Trabajas como programador."),
+    ("El usuario estudia ingeniería.", "Estudias ingeniería."),
+    ("El usuario prefiere el café sin azúcar.", "Prefieres el café sin azúcar."),
+    ("Al usuario le gusta el rock.", "Te gusta el rock."),
+    ("Al usuario le gustan los gatos.", "Te gustan los gatos."),
+    ("El usuario es ingeniero.", "Eres ingeniero."),
+    ("El usuario está aprendiendo inglés.", "Estás aprendiendo inglés."),
+    ("El usuario quiere comprar una moto.", "Quieres comprar una moto."),
+    ("El usuario usa Opera GX como navegador.", "Usas Opera GX como navegador."),
+    ("El usuario juega videojuegos por la noche.", "Juegas videojuegos por la noche."),
+    ("El usuario no tiene hermanos.", "No tienes hermanos."),
+    ("El usuario también tiene un perro.", "También tienes un perro."),
+    ("El usuario tenía un gato.", "Tenías un gato."),
+    ("El usuario nació en 1999.", "Naciste en 1999."),
+    ("El usuario necesita estudiar para un examen.", "Necesitas estudiar para un examen."),
+    ("El usuario se dedica a la música.", "Te dedicas a la música."),
+    ("El usuario se mudó a Valparaíso.", "Te mudaste a Valparaíso."),
+    ("El usuario hace ejercicio cada mañana.", "Haces ejercicio cada mañana."),
+    ("El usuario sabe tocar la guitarra.", "Sabes tocar la guitarra."),
+    ("El usuario puede leer en inglés.", "Puedes leer en inglés."),
+    ("El usuario odia madrugar.", "Odias madrugar."),
+    ("el usuario se interesa por la astronomía", "Te interesas por la astronomía"),
+]
+
+
+def pruebas_segunda_persona():
+    malos = [(a, rag.a_segunda_persona(a), esperado) for a, esperado in HECHOS_ANTIGUOS if rag.a_segunda_persona(a) != esperado]
+    prueba("Q-2p-01 los 25 hechos antiguos se conjugan bien a 2.ª persona", not malos, f"{len(HECHOS_ANTIGUOS) - len(malos)}/25; {malos[:2]}")
+    prueba("Q-2p-02 ninguno contiene «el usuario» (sin distinguir mayúsculas)",
+           all("el usuario" not in rag.a_segunda_persona(a).lower() and "al usuario" not in rag.a_segunda_persona(a).lower()
+               for a, _ in HECHOS_ANTIGUOS), "")
+    desconocido = "El usuario colecciona estampillas."
+    prueba("Q-2p-03 verbo desconocido sin nombre: «Sobre ti:» sin conjugar",
+           rag.a_segunda_persona(desconocido) == "Sobre ti: colecciona estampillas.", rag.a_segunda_persona(desconocido))
+    prueba("Q-2p-04 verbo desconocido con nombre: «<nombre> <resto>» (3.ª persona correcta)",
+           rag.a_segunda_persona(desconocido, "Benjamin") == "Benjamin colecciona estampillas.", rag.a_segunda_persona(desconocido, "Benjamin"))
+    sub = "El usuario escucha música mientras trabaja."
+    prueba("Q-2p-05 subordinadas que no se pueden conjugar con seguridad: no se conjuga a medias",
+           rag.a_segunda_persona(sub) == "Sobre ti: escucha música mientras trabaja.", rag.a_segunda_persona(sub))
+    prueba("Q-2p-06 hechos nuevos (ya en 2.ª persona) y frases sin «usuario» no cambian",
+           rag.a_segunda_persona("Tienes dos gatos: Moka y Cokoa.") == "Tienes dos gatos: Moka y Cokoa."
+           and rag.a_segunda_persona("Max y Luna son sus gatos.") == "Max y Luna son sus gatos.", "")
+    prueba("Q-2p-07 «usuario» dentro de la frase se sustituye sin conjugar",
+           "usuario" not in rag.a_segunda_persona("El perro del usuario se llama Max.").lower(),
+           rag.a_segunda_persona("El perro del usuario se llama Max."))
+    prueba("Q-2p-08 con nombre, el prompt usa 3.ª persona con el nombre («Benjamin tiene dos gatos»)",
+           rag.a_tercera_con_nombre("El usuario tiene dos gatos.", "Benjamin") == "Benjamin tiene dos gatos."
+           and rag.a_tercera_con_nombre("Al usuario le gusta el rock.", "Benjamin") == "A Benjamin le gusta el rock.", "")
+    prueba("Q-2p-09 sin nombre, el prompt cae a 2.ª persona",
+           rag.a_tercera_con_nombre("El usuario tiene dos gatos.", "") == "Tienes dos gatos.", "")
+    prueba("Q-2p-10 es pura: no modifica el texto original ni lanza con entradas raras",
+           rag.a_segunda_persona("") == "" and rag.a_segunda_persona(None) == "" and rag.a_segunda_persona("usuario") != "", "")
+
+
 def main():
-    for f in (pruebas_buffer,):
+    for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia
