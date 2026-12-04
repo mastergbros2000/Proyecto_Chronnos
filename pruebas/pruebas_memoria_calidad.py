@@ -1142,6 +1142,47 @@ def pruebas_modo_memoria_turno_completo(env: Entorno):
         c2._modo_memoria_turno = False
 
 
+# ====================================================================== transversal de extremo a extremo
+@con_entorno
+def pruebas_transversal(env: Entorno):
+    """gatos -> consolidación -> corrección -> qué recuerdas -> olvidar todo -> sí -> vacío tras «reiniciar». LLM simulado."""
+    import subprocess
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    with Dialogo() as d:
+        c = d.c
+        d.decir("tengo dos gatos, Moka y Cokoa")
+        rag.notificar_actividad("[Usuario]: tengo dos gatos, Moka y Cokoa" + chr(10) + "[Chronnos]: ¡Qué bien!")
+        turnos = chr(10).join(rag.tomar_turnos_pendientes())
+        llm = _llm_json({"perfil_updates": {}, "hechos": [_hecho("Tienes dos gatos: Moka y Cokoa", "tengo dos gatos, Moka y Cokoa", "alta", 4)]})
+        ok = rag.consolidar_sesion_cognitiva(turnos, llm)
+        prueba("Q-e2e-01 la consolidación guarda el hecho de los gatos", ok and "Moka y Cokoa" in c.listar_memoria(), str(ok))
+        d.decir("corrige lo de mis gatos, tengo tres gatos: Moka, Cokoa y Nube")
+        r = c.corregir_dato("mis gatos", "Tienes tres gatos: Moka, Cokoa y Nube")
+        prueba("Q-e2e-02 corregir un único candidato claro se aplica y dice «Cambié X por Y»",
+               "Cambié" in r and "Nube" in c.listar_memoria() and "dos gatos" not in c.listar_memoria(), r[:100])
+        d.decir("qué recuerdas de mí")
+        habla = c.listar_memoria()
+        prueba("Q-e2e-03 «qué recuerdas» lista el dato corregido, sin «el usuario»", "tres gatos" in habla and "el usuario" not in habla.lower(), habla[:100])
+        d.decir("olvida todo lo de mis gatos")
+        pregunta = c.olvidar_hecho("todo lo de mis gatos")
+        prueba("Q-e2e-04 olvidar pide UNA confirmación y aún no borra", "¿" in pregunta and "tres gatos" in c.listar_memoria(), pregunta[:100])
+        d.decir("sí")
+        r_si = c._enrutar_dialogo_memoria("sí")
+        prueba("Q-e2e-05 el «sí» real del usuario ejecuta el borrado", r_si is not None and "tres gatos" not in c.listar_memoria(), str(r_si)[:100])
+        rag._inicializar_almacen()   # reinicio simulado: se vuelve a abrir el almacén
+        vacio = [h for h in rag.listar_memoria(limite_hechos=100)["hechos"] if "gato" in h["contenido"].lower()]
+        busqueda = rag.buscar_fts("gatos Moka Cokoa Nube", 5)
+        prueba("Q-e2e-06 tras reiniciar no queda nada de los gatos ni en la lista ni en la búsqueda",
+               not vacio and not any("gato" in str(x).lower() for x in busqueda), f"{len(vacio)} / {len(busqueda)}")
+    raiz = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run(["git", "ls-files"], cwd=raiz, capture_output=True, text=True, encoding="utf-8")
+    versionados = r.stdout.splitlines()
+    malos = [f for f in versionados if f.startswith(".chronnos/") or f.endswith((".enc", ".db", ".dpapi")) or ".corrupto_" in f
+             or os.path.basename(f) == ".env"]
+    prueba("Q-e2e-07 git no versiona .chronnos, .enc, .db, .corrupto_*.json ni claves", r.returncode == 0 and not malos, str(malos[:3]))
+
+
 def main():
     for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona,
               pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente,
@@ -1149,7 +1190,7 @@ def main():
               pruebas_corregir_dato, pruebas_corregir_tipos, pruebas_corregir_desambiguar,
               pruebas_corregir_referente_y_registro, pruebas_reglas_limpias, pruebas_reglas_ampliar_y_tope, pruebas_deshacer,
               pruebas_sin_el_usuario, pruebas_modo_memoria_clasificador, pruebas_modo_memoria_herramientas,
-              pruebas_modo_memoria_turno_completo):
+              pruebas_modo_memoria_turno_completo, pruebas_transversal):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia
