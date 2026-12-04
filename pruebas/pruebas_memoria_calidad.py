@@ -16,6 +16,7 @@ RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 import memoria as memoria_nueva  # noqa: E402
 import rag_memoria as rag  # noqa: E402
+from pruebas_memoria import Entorno, Reloj, con_entorno, embedding_falso, cerebro  # noqa: E402  (entorno aislado de la rama anterior)
 
 RESULTADOS: list[tuple[str, bool, str]] = []
 
@@ -284,8 +285,177 @@ def pruebas_segunda_persona():
            rag.a_segunda_persona("") == "" and rag.a_segunda_persona(None) == "" and rag.a_segunda_persona("usuario") != "", "")
 
 
+# ====================================================================== diálogo de memoria (puntos 2 y 4)
+_ESTADO_CEREBRO = ("_reloj_olvido", "_olvido_pendiente", "_olvido_autorizado_ts", "_dialogo_eleccion", "_ultimo_referente",
+                   "_turno_usuario_n", "_frase_usuario_actual")
+
+
+class Dialogo:
+    """Reloj simulado y estado de diálogo de cerebro limpio; restaura todo al salir."""
+    def __enter__(self):
+        self.c = cerebro()
+        self.reloj = Reloj()
+        self.antes = {k: getattr(self.c, k) for k in _ESTADO_CEREBRO}
+        self.c._reloj_olvido, self.c._olvido_pendiente, self.c._olvido_autorizado_ts = self.reloj, None, 0.0
+        self.c._dialogo_eleccion, self.c._ultimo_referente, self.c._turno_usuario_n = None, None, 0
+        return self
+
+    def __exit__(self, *exc):
+        for k, v in self.antes.items():
+            setattr(self.c, k, v)
+
+
+def poblar_gatos(env: Entorno, n_gatos: int = 3) -> list[int]:
+    """Memoria con n_gatos hechos de gatos y dos hechos que no tienen nada que ver. Devuelve los ids de los de gatos."""
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    textos = ["Tus gatos se llaman Max y Luna", "A tus gatos les das croquetas por la mañana", "Tus gatos duermen en el sofá",
+              "Tus gatos van al veterinario en marzo", "Tus gatos odian el baño", "Tus gatos aman la caja de cartón"][:n_gatos]
+    ids = [rag.indexar_hecho(t, "semantica", 4.0 - i * 0.1) for i, t in enumerate(textos)]
+    rag.indexar_hecho("Tienes un perro llamado Rocky", "semantica", 3.0)
+    rag.indexar_hecho("Tu proyecto se llama Juego de Águila", "semantica", 3.0)
+    return ids
+
+
+def _hechos_vivos() -> list[str]:
+    return [h["contenido"] for h in rag.listar_memoria(limite_hechos=50)["hechos"]]
+
+
+@con_entorno
+def pruebas_dialogo_eleccion(env: Entorno):
+    ids = poblar_gatos(env)
+    with Dialogo() as d:
+        c = d.c
+        prueba("Q-dlg-01 el enrutador único conserva el nombre histórico _enrutar_olvido_pendiente",
+               c._enrutar_olvido_pendiente is c._enrutar_dialogo_memoria, "")
+        pregunta = c.olvidar_hecho("lo de mis gatos")
+        prueba("Q-dlg-02 «olvida lo de mis gatos» con 3 coincidencias: lista numerada, guarda el estado y NO borra",
+               "Número 1" in pregunta and "Número 3" in pregunta and "Max y Luna" in pregunta and c._dialogo_eleccion is not None
+               and c._olvido_pendiente is None and len(_hechos_vivos()) == 5, pregunta[:90])
+        numeracion = [x[2] for x in c._dialogo_eleccion["candidatos"]]
+
+        casos = [("la primera", 0), ("la segunda", 1), ("el 3", 2), ("el tres", 2), ("la última", 2), ("Chronnos, el dos", 1)]
+        bien = []
+        for frase, idx in casos:
+            c.olvidar_hecho("lo de mis gatos")
+            r = c._enrutar_dialogo_memoria(frase)
+            bien.append(r is not None and f"olvide esto: {numeracion[idx]}" in r and c._olvido_pendiente is not None
+                        and c._olvido_pendiente["texto"] == numeracion[idx])
+            c._olvido_pendiente = None
+        prueba("Q-dlg-03 «la primera / la segunda / el 3 / el tres / la última / el dos» resuelven el candidato correcto",
+               all(bien), f"{sum(bien)}/{len(bien)}")
+
+        c.olvidar_hecho("lo de mis gatos")
+        r = c._enrutar_dialogo_memoria("la primera")
+        r2 = c._enrutar_dialogo_memoria("sí")
+        vivos = _hechos_vivos()
+        prueba("Q-dlg-04 elegir y confirmar «sí» borra SOLO ese hecho (los otros gatos siguen)",
+               r2 == "Listo, ya lo olvidé." and numeracion[0] not in vivos and numeracion[1] in vivos and numeracion[2] in vivos,
+               f"{len(vivos)} vivos")
+
+        # «ese» con varios candidatos no se adivina; «el 7» no borra y vuelve a preguntar.
+        c.olvidar_hecho("lo de mis gatos")
+        r = c._enrutar_dialogo_memoria("ese")
+        prueba("Q-dlg-05 «ese» con varios candidatos: vuelve a preguntar y el diálogo sigue", "Dime el número" in r and c._dialogo_eleccion is not None, r)
+        r = c._enrutar_dialogo_memoria("el 7")
+        prueba("Q-dlg-06 «el 7» (fuera de rango): vuelve a preguntar, el diálogo sigue y no se borra nada",
+               "No tengo el 7" in r and c._dialogo_eleccion is not None and c._olvido_pendiente is None and len(_hechos_vivos()) == 4, r)
+        r = c._enrutar_dialogo_memoria("las dos primeras")
+        prueba("Q-dlg-07 elegir varias a la vez: de momento se pide uno solo y no se borra nada",
+               "De una en una" in r and c._dialogo_eleccion is not None and len(_hechos_vivos()) == 4, r)
+        r = c._enrutar_dialogo_memoria("pon música de los Beatles en YouTube")
+        prueba("Q-dlg-08 una frase que no es una elección cancela el diálogo y sigue su camino normal (None)",
+               r is None and c._dialogo_eleccion is None and c._olvido_pendiente is None, str(r))
+        c.olvidar_hecho("lo de mis gatos")
+        r = c._enrutar_dialogo_memoria("no")
+        prueba("Q-dlg-09 «no» cancela la elección", r == "De acuerdo, lo dejo como está." and c._dialogo_eleccion is None, r)
+        c.olvidar_hecho("lo de mis gatos")
+        d.reloj.avanzar(c.TTL_OLVIDO_S + 1)
+        r = c._enrutar_dialogo_memoria("la primera")
+        prueba("Q-dlg-10 pasados 60 s sin respuesta la elección caduca: «la primera» tardía no hace nada",
+               r is None and c._dialogo_eleccion is None and c._olvido_pendiente is None and len(_hechos_vivos()) == 4, str(r))
+
+        # La numeración dicha en voz alta no cambia aunque la memoria cambie en medio.
+        c.olvidar_hecho("lo de mis gatos")
+        dichos = [x[2] for x in c._dialogo_eleccion["candidatos"]]
+        rag.olvidar_elemento("hecho", c._dialogo_eleccion["candidatos"][0][1])
+        r = c._enrutar_dialogo_memoria("el 2")
+        prueba("Q-dlg-11 la numeración que el usuario OYÓ no se recalcula: «el 2» sigue siendo el 2 dicho",
+               f"olvide esto: {dichos[1]}" in r, r[:80])
+        c._olvido_pendiente = None
+
+        # «ese» cuando solo queda un candidato sí se resuelve.
+        c._dialogo_eleccion = {"accion": "olvidar", "candidatos": [c._candidatos_memoria(rag.listar_memoria())[-1]],
+                               "texto_nuevo": None, "modo": None, "creado": d.reloj()}
+        r = c._enrutar_dialogo_memoria("ese")
+        prueba("Q-dlg-12 «ese» con un único candidato lo resuelve", r is not None and "olvide esto" in r, r)
+        c._olvido_pendiente = None
+
+
+@con_entorno
+def pruebas_dialogo_muchos_candidatos(env: Entorno):
+    poblar_gatos(env, n_gatos=6)
+    with Dialogo() as d:
+        c = d.c
+        pregunta = c.olvidar_hecho("lo de mis gatos")
+        prueba("Q-dlg-13 con 6 coincidencias se dicen 3 y «Y 3 más»; la lista guardada es la dicha",
+               "Número 3" in pregunta and "Número 4" not in pregunta and "Y 3 más" in pregunta
+               and len(c._dialogo_eleccion["candidatos"]) == 3, pregunta[-90:])
+        prueba("Q-dlg-14 la lista numerada dicha tiene como máximo 4 elementos",
+               len(c._dialogo_eleccion["candidatos"]) <= c.MAX_CANDIDATOS_DICHOS, "")
+        prueba("Q-dlg-15 un candidato claro (supera al segundo por >= 0,25) NO pregunta: confirma directo",
+               "olvide esto: Tienes un perro llamado Rocky" in c.olvidar_hecho("lo de mi perro Rocky")
+               and c._dialogo_eleccion is None, "")
+
+
+@con_entorno
+def pruebas_referente(env: Entorno):
+    poblar_gatos(env)
+    with Dialogo() as d:
+        c = d.c
+        r = c.olvidar_hecho("eso")
+        prueba("Q-ref-01 «olvida eso» sin referente: pregunta y no toca nada",
+               r.startswith("¿A cuál te refieres?") and c._olvido_pendiente is None and len(_hechos_vivos()) == 5, r)
+        c._frase_usuario_actual = "recuerda que mi color favorito es el verde esmeralda"
+        c.recordar_dato_usuario("dato", "mi color favorito es el verde esmeralda")
+        r = c.olvidar_hecho("eso")
+        prueba("Q-ref-02 tras guardar UN dato, «olvida eso» lo resuelve (el código decide el referente)",
+               "olvide esto: mi color favorito es el verde esmeralda" in r and c._olvido_pendiente is not None, r)
+        c._olvido_pendiente = None
+        c.listar_memoria()
+        r = c.olvidar_hecho("ese")
+        prueba("Q-ref-03 tras listar_memoria (varios elementos) «olvida ese» pregunta cuál",
+               r.startswith("¿A cuál te refieres?") and c._olvido_pendiente is None, r)
+        c._frase_usuario_actual = "recuerda que me gusta el helado de pistacho"
+        c.recordar_dato_usuario("dato", "me gusta el helado de pistacho")
+        d.reloj.avanzar(c.TTL_REFERENTE_S + 1)
+        r = c.olvidar_hecho("eso")
+        prueba("Q-ref-04 referente caducado por tiempo (>120 s): pregunta", r.startswith("¿A cuál te refieres?"), r)
+        c.recordar_dato_usuario("dato", "me gusta el helado de pistacho")
+        c._turno_usuario_n += c.MAX_TURNOS_REFERENTE + 1
+        r = c.olvidar_hecho("eso")
+        prueba("Q-ref-05 referente caducado por turnos (> 2 turnos del usuario): pregunta", r.startswith("¿A cuál te refieres?"), r)
+        c.recordar_dato_usuario("dato", "me gusta el helado de pistacho")
+        llamadas = []
+        orig = c.generar_con_respaldo
+        c.generar_con_respaldo = lambda cont, conf: (llamadas.append(1), c.RespuestaFalsa("Son las tres."))[1]
+        try:
+            resp = c.RespuestaFalsa("")
+            resp.function_calls = [c.LectorFunctionCall("obtener_fecha_y_hora_actual", {})]
+            c._ejecutar_react("qué hora es", resp, None)
+        finally:
+            c.generar_con_respaldo = orig
+        r = c.olvidar_hecho("eso")
+        prueba("Q-ref-06 tras una acción que no es de memoria «eso» ya no es de la memoria: pregunta",
+               r.startswith("¿A cuál te refieres?") and c._olvido_pendiente is None, r)
+        c._frase_usuario_actual = "olvida"
+        r = c.olvidar_hecho("")
+        prueba("Q-ref-07 «olvida» sin objeto ni referente no adivina: pregunta qué olvidar", r.startswith("¿Qué quieres que olvide?"), r)
+
+
 def main():
-    for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona):
+    for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona,
+              pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia

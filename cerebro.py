@@ -356,7 +356,10 @@ def recordar_dato_usuario(tipo: str, contenido: str) -> str:
     else:
         texto = (contenido or "").strip()
     try:
-        return recordar_dato(tipo_l, texto)["mensaje"]
+        resultado = recordar_dato(tipo_l, texto)
+        if resultado.get("ok"):
+            _referente_tras_guardar(tipo_l, texto)
+        return resultado["mensaje"]
     except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as e:
         print(f"[Memoria: error al guardar {tipo_l}: {type(e).__name__}: {e}]")
         return "No lo guardé: hubo un error al escribir en la memoria."
@@ -371,6 +374,16 @@ _AUTORIZACION_OLVIDO_TTL_S = 5.0
 _reloj_olvido = time.time           # inyectable en pruebas
 _olvido_pendiente: dict | None = None   # {"tipo", "id", "texto", "creado"}
 _olvido_autorizado_ts = 0.0
+# Rama fix/memoria-calidad: diálogo de memoria. _olvido_pendiente (arriba) es la CONFIRMACIÓN sí/no; _dialogo_eleccion es la
+# ELECCIÓN entre varios candidatos («la primera», «el 3»). Nunca están activos a la vez. Ambos caducan a los 60 s.
+_dialogo_eleccion: dict | None = None   # {"accion", "candidatos": [(tipo, id, texto)], "texto_nuevo", "modo", "creado"}
+_ultimo_referente: dict | None = None   # {"elementos": [(tipo, id, texto)], "creado", "turno"}: de qué se acaba de hablar
+_turno_usuario_n = 0                    # cuenta los turnos del usuario (lo avanza procesar_respuesta)
+MAX_CANDIDATOS_DICHOS = 4               # la voz no soporta listas largas: >4 -> se dicen 3 y «N más»
+UMBRAL_CANDIDATO = 0.5                  # cobertura mínima para ser candidato
+MARGEN_CLARO = 0.25                     # diferencia mínima entre el 1.º y el 2.º para considerar claro al 1.º
+MAX_TURNOS_REFERENTE = 2                # «eso» solo se resuelve si el referente es de <= 2 turnos atrás...
+TTL_REFERENTE_S = 120.0                 # ...y de <= 120 s
 _NUMEROS_PALABRA = {"uno": 1, "una": 1, "primera": 1, "primero": 1, "dos": 2, "segunda": 2, "segundo": 2, "tres": 3,
                     "tercera": 3, "tercero": 3, "cuatro": 4, "cinco": 5, "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10}
 _RE_REFERENCIA_NUMERO = re.compile(
@@ -421,7 +434,7 @@ def _ejecutar_olvido_autorizado() -> str:
         return "Eso ya no estaba en mi memoria."
     return "Listo, ya lo olvidé."
 
-def _enrutar_olvido_pendiente(comando: str) -> str | None:
+def _enrutar_confirmacion_olvido(comando: str) -> str | None:
     """Con un olvido pendiente, la frase siguiente del usuario se resuelve aquí, ANTES del LLM:
     sí -> se autoriza y se borra; no -> se cancela; otra cosa (o pasado el TTL) -> se cancela y la frase sigue su
     camino normal (devuelve None). Sin pendiente devuelve None."""
@@ -443,6 +456,50 @@ def _enrutar_olvido_pendiente(comando: str) -> str | None:
     print("[Memoria: la respuesta no fue sí ni no; se cancela el olvido pendiente]")
     return None
 
+def _texto_hablado(tipo: str, texto: str) -> str:
+    """Texto de un elemento tal como se dice en voz alta (sin el punto final)."""
+    return " ".join((texto or "").split()).rstrip(".")
+
+def _resumen_hablado(tipo: str, texto: str, max_palabras: int = 14) -> str:
+    """Versión corta de un elemento para listas habladas de candidatos."""
+    palabras = _texto_hablado(tipo, texto).split(" ")
+    return " ".join(palabras[:max_palabras]) + ("…" if len(palabras) > max_palabras else "")
+
+def _fijar_referente(elementos) -> None:
+    """Recuerda de qué se acaba de hablar (lo decide el CÓDIGO, no el modelo) para resolver «eso/ese»."""
+    global _ultimo_referente
+    _ultimo_referente = ({"elementos": list(elementos), "creado": _reloj_olvido(), "turno": _turno_usuario_n}
+                         if elementos else None)
+
+def _invalidar_referente() -> None:
+    """Una acción que no es de memoria rompe el hilo: «eso» ya no se refiere a un elemento de la memoria."""
+    global _ultimo_referente
+    _ultimo_referente = None
+
+def _referente_vigente() -> list:
+    r = _ultimo_referente
+    if not r or _reloj_olvido() - r["creado"] > TTL_REFERENTE_S or _turno_usuario_n - r["turno"] > MAX_TURNOS_REFERENTE:
+        return []
+    return list(r["elementos"])
+
+def _referente_tras_guardar(tipo: str, texto: str) -> None:
+    """Tras guardar algo, ese elemento (uno solo) es el referente de un «eso» inmediato."""
+    try:
+        datos = _rag_listar_memoria()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as e:
+        print(f"[Memoria: no se pudo fijar el referente tras guardar ({type(e).__name__}: {e})]")
+        return
+    if tipo in ("nombre", "trato"):
+        if datos.get(tipo):
+            _fijar_referente([(tipo, None, datos[tipo])])
+        return
+    tipo_c = {"dato": "hecho"}.get(tipo, tipo)
+    buscado = " ".join(_palabras_normalizadas(texto))
+    for x in reversed(_candidatos_memoria(datos)):
+        if x[0] == tipo_c and " ".join(_palabras_normalizadas(x[2])) == buscado:
+            _fijar_referente([x])
+            return
+
 def _candidatos_memoria(datos: dict) -> list[tuple[str, object, str]]:
     """(tipo, id, texto) de todo lo que se puede olvidar, en el MISMO orden que lee listar_memoria."""
     c = [("regla", r["id"], r["texto"]) for r in datos["reglas"]]
@@ -450,9 +507,14 @@ def _candidatos_memoria(datos: dict) -> list[tuple[str, object, str]]:
     c += [("hecho", h["id"], h["contenido"]) for h in datos["hechos"]]
     return c
 
-def _resolver_referencia_olvido(referencia: str) -> tuple[tuple | None, str]:
-    """Encuentra qué quiere olvidar el usuario: por número de la lista («regla 2», «dato tres»), por nombre/trato o
-    por la mejor coincidencia de texto. Devuelve ((tipo, id, texto) | None, mensaje si no se pudo)."""
+_PALABRAS_DEICTICAS = frozenset({"eso", "ese", "esa", "esto", "este", "esta", "aquello", "aquel", "aquella", "lo", "la", "mismo", "misma"})
+
+def _resolver_candidatos(referencia: str) -> tuple[list, bool, str]:
+    """Encuentra qué elementos de la memoria nombra el usuario. Devuelve (candidatos, claro, mensaje):
+      - claro=True y 1 candidato: se sabe cuál es (número de la lista, nombre/trato, «eso» con referente único, o una
+        coincidencia que supera a la segunda por MARGEN_CLARO);
+      - claro=False y varios: hay que preguntar cuál (mejor primero);
+      - sin candidatos: `mensaje` dice por qué (no adivina nunca)."""
     datos = _rag_listar_memoria()
     norm = " ".join(_palabras_normalizadas(referencia))
     m = _RE_REFERENCIA_NUMERO.search(_sin_tildes(referencia.lower()))
@@ -461,15 +523,21 @@ def _resolver_referencia_olvido(referencia: str) -> tuple[tuple | None, str]:
         n = int(m.group(2)) if m.group(2).isdigit() else _NUMEROS_PALABRA[m.group(2).lower()]
         lista = [x for x in _candidatos_memoria(datos) if x[0] == tipo]
         if 1 <= n <= len(lista):
-            return lista[n - 1], ""
-        return None, f"No tengo {m.group(1).lower()} número {n}. Pregúntame qué recuerdo de ti para ver la lista."
+            return [lista[n - 1]], True, ""
+        return [], False, f"No tengo {m.group(1).lower()} número {n}. Pregúntame qué recuerdo de ti para ver la lista."
     if re.search(r"\b(?:mi nombre|como me llamo)\b", norm) and datos["nombre"]:
-        return ("nombre", None, datos["nombre"]), ""
+        return [("nombre", None, datos["nombre"])], True, ""
     if re.search(r"\b(?:el trato|como me tratas)\b", norm) and datos["trato"]:
-        return ("trato", None, datos["trato"]), ""
+        return [("trato", None, datos["trato"])], True, ""
     util = " ".join(p for p in norm.split() if p not in _PALABRAS_DE_ORDEN_OLVIDO)
     if not util:
-        return None, "¿Qué quieres que olvide? Dímelo con tus palabras o por su número de la lista."
+        return [], False, "¿Qué quieres que olvide? Dímelo con tus palabras o por su número de la lista."
+    if all(p in _PALABRAS_DEICTICAS for p in util.split()):
+        # «eso/ese»: solo con un referente ÚNICO y reciente. Nunca se adivina.
+        referente = _referente_vigente()
+        if len(referente) == 1:
+            return referente, True, ""
+        return [], False, "¿A cuál te refieres? Dime el número o con tus palabras."
     candidatos = _candidatos_memoria(datos)
     ids_hechos = {x[1] for x in candidatos if x[0] == "hecho"}
     candidatos += [("hecho", h["id"], h["contenido"]) for h in buscar_hechos_por_texto(util) if h["id"] not in ids_hechos]
@@ -478,12 +546,129 @@ def _resolver_referencia_olvido(referencia: str) -> tuple[tuple | None, str]:
     elif re.search(r"\bpreferencia", norm):
         candidatos = [x for x in candidatos if x[0] == "preferencia"] or candidatos
     puntuados = sorted(((_cobertura_en_frase(util, x[2]), i, x) for i, x in enumerate(candidatos)), key=lambda t: (-t[0], t[1]))
-    if not puntuados or puntuados[0][0] < 0.5:
-        return None, "No encontré eso en mi memoria. Pregúntame qué recuerdo de ti y dime el número de lo que quieres olvidar."
-    if len(puntuados) > 1 and puntuados[1][0] == puntuados[0][0]:
-        return None, (f"Hay más de una coincidencia: {puntuados[0][2][2]}, o {puntuados[1][2][2]}. "
+    buenos = [t for t in puntuados if t[0] >= UMBRAL_CANDIDATO]
+    if not buenos:
+        return [], False, "No encontré eso en mi memoria. Pregúntame qué recuerdo de ti y dime el número de lo que quieres olvidar."
+    if len(buenos) == 1 or buenos[0][0] - buenos[1][0] >= MARGEN_CLARO:
+        return [buenos[0][2]], True, ""
+    return [t[2] for t in buenos if t[0] >= buenos[0][0] - MARGEN_CLARO], False, ""
+
+def _resolver_referencia_olvido(referencia: str) -> tuple[tuple | None, str]:
+    """Compatibilidad: un único elemento claro o (None, mensaje). Con varias coincidencias no adivina."""
+    candidatos, claro, mensaje = _resolver_candidatos(referencia)
+    if claro:
+        return candidatos[0], ""
+    if len(candidatos) > 1:
+        return None, (f"Hay más de una coincidencia: {candidatos[0][2]}, o {candidatos[1][2]}. "
                       "Dime cuál, por ejemplo con su número de la lista.")
-    return puntuados[0][2], ""
+    return None, mensaje
+
+_ORDINALES_PRIMEROS = re.compile(r"\b(\w+)\s+(?:primeras|primeros)\b")
+_RE_TODOS = re.compile(r"\b(?:todos|todas|ambos|ambas)\b")
+_RE_LOS_N = re.compile(r"\b(?:los|las)\s+(dos|tres|cuatro)\b")
+
+def _interpretar_eleccion(texto: str, n: int) -> tuple[str | None, list[int]]:
+    """Cómo responde el usuario a «¿cuál de estos?». Devuelve (tipo, números 1..n):
+    'indices' | 'cancelar' | 'fuera' (número fuera de rango) | 'ambiguo' («ese» con varios) | None (no es una elección)."""
+    palabras = _palabras_normalizadas(_limpiar_frase_usuario(texto))
+    if not palabras or len(palabras) > 8:
+        return None, []
+    frase = " ".join(palabras)
+    if any(p in _NO_OLVIDO or p in ("ninguno", "ninguna") for p in palabras):
+        return "cancelar", []
+    if re.search(r"\b(?:ultima|ultimo)\b", frase):
+        return "indices", [n]
+    m = _ORDINALES_PRIMEROS.search(frase)
+    if m and (m.group(1).isdigit() or m.group(1) in _NUMEROS_PALABRA):
+        k = int(m.group(1)) if m.group(1).isdigit() else _NUMEROS_PALABRA[m.group(1)]
+        return ("indices", list(range(1, k + 1))) if 1 <= k <= n else ("fuera", [k])
+    if _RE_TODOS.search(frase):
+        return "indices", list(range(1, n + 1))
+    m = _RE_LOS_N.search(frase)
+    if m:
+        k = {"dos": 2, "tres": 3, "cuatro": 4}[m.group(1)]
+        return ("indices", list(range(1, k + 1))) if k <= n else ("fuera", [k])
+    numeros: list[int] = []
+    for p in palabras:
+        valor = int(p) if p.isdigit() else _NUMEROS_PALABRA.get(p)
+        if valor is not None and valor not in numeros:
+            numeros.append(valor)
+    if numeros:
+        fuera = [v for v in numeros if not 1 <= v <= n]
+        return ("fuera", fuera) if fuera else ("indices", numeros)
+    if any(p in _PALABRAS_DEICTICAS - {"lo", "la"} for p in palabras):
+        return ("indices", [1]) if n == 1 else ("ambiguo", [])
+    return None, []
+
+def _iniciar_eleccion(accion: str, candidatos: list, texto_nuevo: str | None = None, modo: str | None = None) -> str:
+    """Pregunta cuál de varios candidatos y guarda ESA lista numerada (es la que el usuario oyó: no se recalcula)."""
+    global _dialogo_eleccion, _olvido_pendiente
+    dichos = candidatos if len(candidatos) <= MAX_CANDIDATOS_DICHOS else candidatos[:MAX_CANDIDATOS_DICHOS - 1]
+    resto = len(candidatos) - len(dichos)
+    _olvido_pendiente = None
+    _dialogo_eleccion = {"accion": accion, "candidatos": list(dichos), "texto_nuevo": texto_nuevo, "modo": modo,
+                         "creado": _reloj_olvido()}
+    verbo = {"olvidar": "olvidar", "corregir": "corregir", "ampliar": "ampliar"}.get(accion, "elegir")
+    partes = " ".join(f"Número {i}: {_resumen_hablado(t, x)}." for i, (t, _, x) in enumerate(dichos, 1))
+    cola = f" Y {resto} más; dime más detalle para afinar." if resto else ""
+    return f"Encontré varias coincidencias. {partes}{cola} ¿Cuál quieres {verbo}? Dime el número."
+
+def _pedir_confirmacion_olvido(elegidos: list) -> str:
+    """Deja el olvido pendiente de un elemento y pregunta (solo la frase real del usuario lo autoriza)."""
+    global _olvido_pendiente, _dialogo_eleccion
+    _dialogo_eleccion = None
+    tipo, id_elemento, texto = elegidos[0]
+    _olvido_pendiente = {"tipo": tipo, "id": id_elemento, "texto": texto, "creado": _reloj_olvido()}
+    _fijar_referente(elegidos)
+    return f"¿Quieres que olvide esto: {_texto_hablado(tipo, texto)}? Di sí o no."
+
+def _enrutar_eleccion(comando: str) -> str | None:
+    """Respuesta del usuario a «¿cuál?». Elección válida -> continúa la acción; «no/cancela» -> cancela; número
+    fuera de rango -> vuelve a preguntar SIN hacer nada; cualquier otra frase -> cancela el diálogo y la frase sigue su
+    camino normal (None): el diálogo nunca se queda colgado."""
+    global _dialogo_eleccion
+    d = _dialogo_eleccion
+    if d is None:
+        return None
+    if _reloj_olvido() - d["creado"] > TTL_OLVIDO_S:
+        print("[Memoria: la elección pendiente caducó sin respuesta; no se hace nada]")
+        _dialogo_eleccion = None
+        return None
+    n = len(d["candidatos"])
+    tipo, numeros = _interpretar_eleccion(comando, n)
+    if tipo is None:
+        print("[Memoria: la respuesta no era una elección; se cancela el diálogo]")
+        _dialogo_eleccion = None
+        return None
+    if tipo == "cancelar":
+        _dialogo_eleccion = None
+        return "De acuerdo, lo dejo como está."
+    if tipo == "fuera":
+        return f"No tengo el {numeros[0]}. Dime un número del 1 al {n}."
+    if tipo == "ambiguo":
+        return f"¿Cuál de las {n}? Dime el número."
+    elegidos = [d["candidatos"][i - 1] for i in numeros]
+    _dialogo_eleccion = None
+    return _continuar_con_elegidos(d, elegidos)
+
+def _continuar_con_elegidos(d: dict, elegidos: list) -> str:
+    """Sigue la acción que originó la elección con lo que el usuario escogió."""
+    global _dialogo_eleccion
+    if d["accion"] == "olvidar":
+        if len(elegidos) == 1:
+            return _pedir_confirmacion_olvido(elegidos)
+        _dialogo_eleccion = d   # varios a la vez: aún no (commit siguiente); se vuelve a preguntar
+        return "De una en una, por favor: dime un solo número."
+    return "No pude continuar con eso."
+
+def _enrutar_dialogo_memoria(comando: str) -> str | None:
+    """Único enrutador del diálogo de memoria, ANTES del LLM: elección entre candidatos o confirmación de olvido.
+    La decisión la toma siempre la frase REAL del usuario, clasificada por código; el modelo no puede confirmar nada."""
+    if _dialogo_eleccion is not None:
+        return _enrutar_eleccion(comando)
+    return _enrutar_confirmacion_olvido(comando)
+
+_enrutar_olvido_pendiente = _enrutar_dialogo_memoria   # nombre histórico (main.py y las pruebas lo usan)
 
 def listar_memoria() -> str:
     """Dice lo que Chronnos recuerda del usuario: su nombre, sus reglas permanentes, sus preferencias y otros datos guardados, numerados para poder olvidarlos. Úsala cuando el usuario pregunte qué recuerdas o qué sabes de él."""
@@ -510,23 +695,25 @@ def listar_memoria() -> str:
         partes.append(f"Y tengo {datos['total_hechos'] - len(datos['hechos'])} datos más guardados.")
     if not partes:
         return "Todavía no tengo nada guardado sobre ti."
+    _fijar_referente(_candidatos_memoria(datos))   # varios elementos: un «eso» posterior preguntará cuál
     return " ".join(partes) + " Si quieres que olvide algo, dime por ejemplo: olvida la regla 1."
 
 def olvidar_hecho(referencia: str) -> str:
     """Pide olvidar algo de la memoria de Chronnos. 'referencia': lo que el usuario quiere que olvides, con sus palabras o por su número en la lista ('regla 2', 'dato 3', 'mi nombre'). NO borra nada por sí sola: el sistema le pregunta al usuario si lo confirma y solo su respuesta lo borra."""
-    global _olvido_pendiente
+    global _olvido_pendiente, _dialogo_eleccion
     ref = (referencia or "").strip() or _limpiar_frase_usuario(_frase_usuario_actual)
     try:
-        elegido, mensaje = _resolver_referencia_olvido(ref)
+        candidatos, claro, mensaje = _resolver_candidatos(ref)
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as e:
         print(f"[Memoria: error al buscar qué olvidar: {type(e).__name__}: {e}]")
         return "No pude revisar mi memoria en este momento."
-    if elegido is None:
-        _olvido_pendiente = None
+    _olvido_pendiente = None
+    _dialogo_eleccion = None
+    if not candidatos:
         return mensaje
-    tipo, id_elemento, texto = elegido
-    _olvido_pendiente = {"tipo": tipo, "id": id_elemento, "texto": texto, "creado": _reloj_olvido()}
-    return f"¿Quieres que olvide esto: {texto.rstrip('.')}? Di sí o no."
+    if claro:
+        return _pedir_confirmacion_olvido(candidatos)
+    return _iniciar_eleccion("olvidar", candidatos)
 
 class RespuestaFalsa:
     def __init__(self, mensaje):
@@ -1392,6 +1579,8 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
                 herramientas_ok.add(fc.name)
             # Registrar el resultado de la herramienta en memoria a corto plazo
             agregar_resultado_herramienta(fc.name, res_accion, args=args)
+            if fc.name not in HERRAMIENTAS_MEMORIA:
+                _invalidar_referente()   # otra acción rompe el hilo: «eso» ya no es de la memoria
             _registrar_ruta_accion(fc.name, args, res_accion)
             # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación.
             # Las de memoria no: no son un hábito y la consolidación no debe re-extraer de sus resultados.
@@ -1467,6 +1656,8 @@ def procesar_respuesta(comando):
     _bloque_memoria_turno = ""   # los recuerdos del turno anterior no deben colarse en este (p. ej. ruta de visión)
     # Registrar el turno del usuario en la memoria viva de corto plazo
     agregar_turno_usuario(comando)
+    global _turno_usuario_n
+    _turno_usuario_n += 1
     comando_limpio = comando.lower()
 
     # Caché volátil (12s) para consultas repetitivas de estado inmediato (hora, fecha, clima)
@@ -1493,7 +1684,7 @@ def procesar_respuesta(comando):
         return res_guardado
 
     # Olvido pendiente de confirmación: la respuesta del usuario se clasifica por código, nunca la decide el LLM.
-    res_olvido = _enrutar_olvido_pendiente(comando)
+    res_olvido = _enrutar_dialogo_memoria(comando)
     if res_olvido is not None:
         agregar_turno_asistente(res_olvido)
         return res_olvido
