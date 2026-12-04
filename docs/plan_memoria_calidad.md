@@ -225,3 +225,17 @@ Orden recomendado por riesgo: el buffer (1) primero porque es el más independie
 3. Las cifras del buffer (expulsiones por vuelta, antes y después) están **medidas** y en el informe; lo no medido va como descripción cualitativa.
 4. Benjamin hace las 7 pruebas por voz de la sección 4 y las anota en el informe.
 5. Informe en `docs/informes/` y commit **antes** de cualquier merge a `main`.
+
+---
+
+## 8. Decisiones del usuario (Benjamin, 2026-12-04)
+
+Estas decisiones resuelven las preguntas abiertas de las secciones 2.3, 2.5, 2.7, 2.8 y 6 (R-1). Donde contradicen el texto anterior, **prevalecen estas**.
+
+1. **`corregir_dato` sin confirmación previa solo con un candidato claro** (margen ≥ 0,25 entre el primero y el segundo), y **siempre dice en voz alta «Cambié X por Y»** (X = texto anterior, Y = texto nuevo). Con varios candidatos o poca similitud **pregunta** (diálogo de elección).
+2. **«Deshaz eso» solo deshace la última acción**, dentro de la sesión abierta. El buffer de deshacer **se vacía al cerrar** la sesión (no se persiste).
+3. **Tope de reglas: de 200 a 300 caracteres, máximo 10 reglas.** Se **mide cuánto crece el prompt** con 10 reglas de 300 caracteres y se informa.
+4. **El commit del buffer de RAM va primero o segundo** (se mantiene como commit 1 del orden de la sección 5).
+5. **Si el modelo pide una herramienta bloqueada en un turno de memoria, se pregunta al usuario** en vez de ignorarla (sustituye al «devuelve no ejecutada» silencioso de 2.8.2).
+
+**Restricciones de ejecución:** al final de cada commit se ejecutan las tres suites con `--nivel 1` y `PYTHONUTF8=1`. No se ejecuta nivel 2 ni nada que gaste cuota real de Gemini.
