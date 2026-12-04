@@ -817,6 +817,9 @@ def _enrutar_dialogo_memoria(comando: str) -> str | None:
     respuesta = _enrutar_eleccion(comando) if _dialogo_eleccion is not None else _enrutar_confirmacion_olvido(comando)
     if respuesta is not None:
         return respuesta
+    respuesta = _enrutar_accion_bloqueada(comando)
+    if respuesta is not None:
+        return respuesta
     return _enrutar_deshacer(comando)
 
 _enrutar_olvido_pendiente = _enrutar_dialogo_memoria   # nombre histórico (main.py y las pruebas lo usan)
@@ -971,7 +974,15 @@ class RespuestaFalsa:
         self.text = mensaje
         self.function_calls = None
 
-def _convertir_herramientas_a_json():
+def _convertir_herramientas_a_json(solo=None):
+    """Herramientas en formato OpenAI (todos los proveedores salvo Gemini). `solo`: nombres a ofrecer (None = todas; en
+    un turno de memoria, solo las de memoria; con un guardado pendiente se añade la confirmación de cierre)."""
+    todas = _todas_las_herramientas_json()
+    if solo is None and _modo_memoria_turno:
+        solo = set(HERRAMIENTAS_MEMORIA) | ({"resolver_confirmacion_cierre"} if estado_guardado_pendiente() is not None else set())
+    return todas if solo is None else [h for h in todas if h["function"]["name"] in solo]
+
+def _todas_las_herramientas_json():
     """Registra todas las herramientas en formato compatible con OpenAI."""
     return [
         {"type": "function", "function": {"name": "abrir_aplicacion", "description": "Abre programas locales de Windows (Bloc de notas, Calculadora, Paint, Terminal).", "parameters": {"type": "object", "properties": {"aplicacion": {"type": "string"}}, "required": ["aplicacion"]}}},
@@ -1712,9 +1723,12 @@ def _detectar_imitacion(comando: str, texto: str, herramientas_ok, hay_pendiente
     if _RE_CONSULTA_PASADA.search(_sin_tildes((comando or "").lower())):
         return None
     t = texto.lower()
+    herramientas_ok = set(herramientas_ok)
+    if _modo_memoria_turno:
+        herramientas_ok.discard("navegar_a_url")   # «te abrí tu memoria» no es verdad aunque se hubiera abierto una web
     for patron, respaldo in _AFIRMACIONES_ACCION:
         m = patron.search(t)
-        if m and not (set(herramientas_ok) & respaldo):
+        if m and not (herramientas_ok & respaldo):
             return f"afirma «{m.group(0)}» sin una herramienta que lo respalde"
     return None
 
@@ -1805,10 +1819,14 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
         ejecutadas_respuesta = set()
         repeticion_fallida = ""   # resultado de una llamada ya fallida que el modelo quiso repetir
         resultados_iteracion: list[str] = []   # resultados de ESTA respuesta del modelo (respuesta directa de memoria)
+        bloqueadas: list = []   # acciones pedidas por el modelo en un turno de memoria (no se ejecutan: se pregunta)
         print(f"\n[Arnés ReAct: Iteración {iteracion}/{MAX_ITERACIONES_REACT}]")
         if DIAGNOSTICO_REACT:
             print(f"[ReAct diag] iteración {iteracion}: {len(respuesta_actual.function_calls)} llamada(s) en esta respuesta")
         for fc in respuesta_actual.function_calls:
+            if not _herramienta_permitida_en_turno(fc.name):
+                bloqueadas.append(fc)   # segunda barrera: algunos proveedores ignoran la lista de herramientas
+                continue
             args = fc.args if isinstance(fc.args, dict) else {}
             clave_dup = _clave_llamada(fc.name, args)
             if clave_dup in fallos_turno:
@@ -1855,6 +1873,11 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
                                    .replace("REQUIERE_NOMBRE_GUARDADO:", "").strip())
                 agregar_turno_asistente(pregunta_cierre, herramientas=pasos_resumen)
                 return pregunta_cierre
+
+        if bloqueadas:
+            texto_bloqueo = " ".join([r.strip() for r in resultados_iteracion if r.strip()] + [_preguntar_accion_bloqueada(bloqueadas[0])])
+            agregar_turno_asistente(texto_bloqueo, herramientas=pasos_resumen)
+            return texto_bloqueo
 
         # Orden de apagado/reposo: se corta el ciclo ReAct; main.py ejecuta el flujo (voz propia).
         if _orden_sistema_pendiente:
@@ -1907,9 +1930,122 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
     return texto_respuesta
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Modo memoria (rama fix/memoria-calidad, punto 8). Cuando el usuario habla de SU MEMORIA («edita mi memoria», «qué
+# recuerdas de mí», «cambia la regla 2»), ese turno solo ofrece las herramientas de memoria: con las ~40 herramientas
+# a la vista, el modelo llegó a abrir el navegador. Lo decide un clasificador por código ANTES del LLM; el modo dura UN
+# turno. Segunda barrera: _ejecutar_react no ejecuta nada que no sea de memoria en ese turno (algunos proveedores
+# ignoran la lista de herramientas). Si el modelo pide algo bloqueado, se PREGUNTA al usuario.
+# ---------------------------------------------------------------------------------------------------------------
+_modo_memoria_turno = False
+_accion_bloqueada = None   # {"nombre", "args", "creado"}: la acción que el modelo pidió en un turno de memoria
+_RE_NO_ES_DE_MEMORIA = r"(?!\s+(?:ram|usb|flash|virtual|de video|grafica|externa|interna|del equipo|del pc|del sistema|del ordenador))"
+_RE_VERBO_MEMORIA = (r"(?:edita|editar|cambia|cambiar|corrige|corregir|actualiza|actualizar|modifica|modificar|borra|borrar|elimina|"
+                     r"eliminar|limpia|limpiar|vacia|vaciar|resetea|abre|abrir|muestra|mostrar|muestrame|ensename|ver|revisa|revisar|"
+                     r"dime|lee|leeme|leer|lista|listame|consulta|consultar|accede)")
+_NUM_REGLA = r"(?:\d+|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)"
+_PATRONES_MEMORIA = [re.compile(p) for p in (
+    rf"\b{_RE_VERBO_MEMORIA}\s+(?:\w+\s+){{0,2}}(?:mi|tu)\s+memoria\b{_RE_NO_ES_DE_MEMORIA}",
+    r"\b(?:que|lo que)\s+(?:recuerdas|sabes|guardas|recuerda|sabe)\s+(?:de|sobre|acerca de)\s+mi\b",
+    r"\b(?:mis|mi)\s+(?:reglas?|preferencias?|datos guardados|datos personales)\b",
+    r"\bque\s+(?:reglas|preferencias|datos)\s+(?:tengo|tienes)\s+guardad",
+    rf"\b(?:olvida|olvidar|borra|borrar|cambia|cambiar|corrige|corregir|edita|editar|actualiza|actualizar|elimina|eliminar|quita|quitar|amplia|ampliar)"
+    rf"\s+(?:\w+\s+){{0,2}}(?:regla|preferencia|dato)\s+(?:numero\s+)?{_NUM_REGLA}\b",
+    r"^(?:\w+\s+)?(?:olvida|olvidar|olvidalo|olvidala|olvidame)\b",
+    r"\b(?:borra|borrar|elimina|eliminar|quita|quitar)\s+(?:todo\s+)?lo\s+(?:de|que)\s+(?:mi|mis|te\s+dije|te\s+conte)\b",
+    r"\b(?:sumale|agregale|anadele|ponle|amplia|ampliar)\s+(?:a\s+)?(?:esa|esta|la)\s+(?:regla|preferencia)\b",
+    r"\b(?:cambia|corrige|actualiza|edita|modifica)\s+(?:mi|el)\s+(?:nombre|trato)\b",
+)]
+_RE_CORRECCION_ELIPTICA = re.compile(r"^(?:no|mejor|corrijo|perdon)\b")
+_RE_CORREGIR_ESO = re.compile(r"^(?:corrige|cambia|edita|actualiza|modifica)\s+(?:eso|ese|esa|lo)\b")
+_RE_ABRIR_MEMORIA_AMBIGUA = re.compile(rf"\b(?:abre|abrir|abreme|muestra|mostrar|muestrame|ve a|ir a)\s+(?:\w+\s+){{0,1}}(?:la|el)\s+memoria\b{_RE_NO_ES_DE_MEMORIA}")
+_DESCRIPCION_ACCION = {
+    "navegar_a_url": "abrir una página web", "escribir_y_buscar_web": "buscar en internet", "hacer_clic_web": "hacer clic en una web",
+    "abrir_aplicacion": "abrir una aplicación", "buscar_y_reproducir_youtube": "poner un video", "buscar_mercadolibre": "buscar en Mercado Libre",
+    "crear_o_modificar_archivo": "escribir un archivo", "cerrar_ventana": "cerrar una ventana",
+    "cerrar_ventana_especifica": "cerrar una ventana", "cerrar_grupo_ventanas": "cerrar ventanas", "escribir_texto": "escribir un texto",
+    "presionar_tecla": "pulsar una tecla", "leer_archivo_local": "leer un archivo", "buscar_archivo_en_disco": "buscar un archivo",
+}
+
+def _es_intencion_memoria(comando: str) -> bool:
+    """¿El usuario habla de administrar SU memoria (qué recuerdas, editar/borrar/corregir/ampliar lo guardado)? Es
+    conservador: exige vocabulario propio de la memoria (no basta «borra» o «abre»); ante la duda, False (el turno
+    conserva todas las herramientas)."""
+    n = " ".join(_palabras_normalizadas(_limpiar_frase_usuario(comando)))
+    if not n:
+        return False
+    if any(p.search(n) for p in _PATRONES_MEMORIA):
+        return True
+    if _referente_vigente() and (_RE_CORRECCION_ELIPTICA.match(n) or _RE_CORREGIR_ESO.match(n)):
+        return True   # «no, son Moka y Cokoa» justo después de hablar de un dato de la memoria
+    return False
+
+def _es_apertura_ambigua_memoria(comando: str) -> bool:
+    """«abre la memoria»: puede ser lo que Chronnos recuerda o un programa/pestaña del equipo. Solo es ambigua si no hay
+    ninguna ventana abierta con «memoria» en el título (entonces es evidente a qué se refiere)."""
+    n = " ".join(_palabras_normalizadas(_limpiar_frase_usuario(comando)))
+    if not _RE_ABRIR_MEMORIA_AMBIGUA.search(n):
+        return False
+    return "memoria" not in _sin_tildes(_obtener_resumen_ventanas().lower())
+
+def _herramienta_permitida_en_turno(nombre: str) -> bool:
+    """En un turno de memoria solo se ejecutan herramientas de memoria (y la confirmación de guardado si hay una pendiente)."""
+    if not _modo_memoria_turno:
+        return True
+    return nombre in HERRAMIENTAS_MEMORIA or (nombre == "resolver_confirmacion_cierre" and estado_guardado_pendiente() is not None)
+
+def _preguntar_accion_bloqueada(fc) -> str:
+    """El modelo pidió otra acción en un turno de memoria: no se ejecuta; se deja pendiente y se PREGUNTA (solo el «sí»
+    real del usuario la ejecuta)."""
+    global _accion_bloqueada
+    _accion_bloqueada = {"nombre": fc.name, "args": dict(fc.args) if isinstance(fc.args, dict) else {}, "creado": _reloj_olvido()}
+    print(f"[Modo memoria: se bloquea {fc.name}; se pregunta al usuario]")
+    return (f"Hablabas de mi memoria, así que no ejecuté la acción de "
+            f"{_DESCRIPCION_ACCION.get(fc.name, fc.name.replace('_', ' '))}. ¿Querías que la hiciera? Di sí o no.")
+
+def _enrutar_accion_bloqueada(comando: str) -> str | None:
+    """Respuesta del usuario a «¿querías que la hiciera?». Sí -> se ejecuta SOLO esa acción; no -> se descarta; otra
+    frase (o pasados 60 s) -> se descarta y la frase sigue su camino normal."""
+    global _accion_bloqueada
+    pendiente, _accion_bloqueada = _accion_bloqueada, None
+    if pendiente is None or _reloj_olvido() - pendiente["creado"] > TTL_OLVIDO_S:
+        return None
+    decision = _clasificar_si_no(comando)
+    if decision == "si":
+        resultado, _ = _ejecutar_herramienta_individual(pendiente["nombre"], pendiente["args"])
+        agregar_resultado_herramienta(pendiente["nombre"], resultado, args=pendiente["args"])
+        return resultado
+    if decision == "no":
+        return "De acuerdo, no hago nada."
+    return None
+
+def _herramientas_gemini() -> list:
+    """Herramientas que se ofrecen a Gemini en este turno: todas, o solo las de memoria en un turno de memoria."""
+    if _modo_memoria_turno:
+        solo = [recordar_dato_usuario, listar_memoria, olvidar_hecho, corregir_dato]
+        if estado_guardado_pendiente() is not None:
+            solo.append(_herramienta_resolver_confirmacion_cierre)
+        return solo
+    return [
+        abrir_aplicacion, escribir_texto, presionar_tecla, cerrar_ventana,
+        listar_ventanas_activas, obtener_ventana_activa,
+        cerrar_ventana_especifica, cerrar_grupo_ventanas,
+        _herramienta_resolver_confirmacion_cierre, obtener_especificaciones_hardware,
+        consultar_estado_pc, subir_volumen, bajar_volumen, silenciar_audio, pausar_multimedia,
+        buscar_y_reproducir_youtube, buscar_mercadolibre,
+        navegar_a_url, hacer_clic_web, escribir_y_buscar_web,
+        cerrar_pestanas_secundarias, leer_pagina_actual,
+        buscar_archivo_en_disco, explorar_carpeta, explorar_archivo_comprimido,
+        leer_archivo_local, crear_o_modificar_archivo, comparar_archivos_locales,
+        obtener_fecha_y_hora_actual, obtener_ubicacion_actual, consultar_clima, establecer_temporizador,
+        agendar_evento, consultar_agenda, capturar_pantalla,
+        apagar_chronnos, entrar_en_reposo, recordar_dato_usuario, listar_memoria, olvidar_hecho, corregir_dato
+    ]
+
 def procesar_respuesta(comando):
-    global _frase_usuario_actual, _bloque_memoria_turno
+    global _frase_usuario_actual, _bloque_memoria_turno, _modo_memoria_turno
     _frase_usuario_actual = comando or ""
+    _modo_memoria_turno = False   # el modo memoria dura UN turno (se decide más abajo, antes del LLM)
     _bloque_memoria_turno = ""   # los recuerdos del turno anterior no deben colarse en este (p. ej. ruta de visión)
     # Registrar el turno del usuario en la memoria viva de corto plazo
     agregar_turno_usuario(comando)
@@ -1945,6 +2081,14 @@ def procesar_respuesta(comando):
     if res_olvido is not None:
         agregar_turno_asistente(res_olvido)
         return res_olvido
+
+    # Hablar de la memoria no ejecuta otras acciones: el turno solo ofrece herramientas de memoria. «Abre la memoria»
+    # sin ninguna ventana que lo aclare es ambigua: se pregunta en vez de abrir algo.
+    _modo_memoria_turno = _es_intencion_memoria(comando)
+    if not _modo_memoria_turno and _es_apertura_ambigua_memoria(comando):
+        pregunta_memoria = "¿Te refieres a lo que recuerdo de ti o a abrir algo en el equipo?"
+        agregar_turno_asistente(pregunta_memoria)
+        return pregunta_memoria
 
     # «¿Dónde guardaste ese archivo?»: se responde desde el registro, sin LLM (un modelo pequeño llegó a decir
     # «no tengo registro» teniendo el dato en el historial).
@@ -2001,21 +2145,7 @@ def procesar_respuesta(comando):
         configuracion_herramientas = types.GenerateContentConfig(
             system_instruction=prompt_sistema_completo,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            tools=[
-                abrir_aplicacion, escribir_texto, presionar_tecla, cerrar_ventana,
-                listar_ventanas_activas, obtener_ventana_activa,
-                cerrar_ventana_especifica, cerrar_grupo_ventanas,
-                _herramienta_resolver_confirmacion_cierre, obtener_especificaciones_hardware,
-                consultar_estado_pc, subir_volumen, bajar_volumen, silenciar_audio, pausar_multimedia,
-                buscar_y_reproducir_youtube, buscar_mercadolibre,
-                navegar_a_url, hacer_clic_web, escribir_y_buscar_web,
-                cerrar_pestanas_secundarias, leer_pagina_actual,
-                buscar_archivo_en_disco, explorar_carpeta, explorar_archivo_comprimido,
-                leer_archivo_local, crear_o_modificar_archivo, comparar_archivos_locales,
-                obtener_fecha_y_hora_actual, obtener_ubicacion_actual, consultar_clima, establecer_temporizador,
-                agendar_evento, consultar_agenda, capturar_pantalla,
-                apagar_chronnos, entrar_en_reposo, recordar_dato_usuario, listar_memoria, olvidar_hecho, corregir_dato
-            ]
+            tools=_herramientas_gemini()
         )
         
     respuesta = None

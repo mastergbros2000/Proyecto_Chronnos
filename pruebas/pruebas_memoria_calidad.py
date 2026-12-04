@@ -17,7 +17,7 @@ RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ))
 import memoria as memoria_nueva  # noqa: E402
 import rag_memoria as rag  # noqa: E402
-from pruebas_memoria import Entorno, Reloj, con_entorno, embedding_falso, cerebro, _hecho, _llm_json  # noqa: E402  (entorno aislado de la rama anterior)
+from pruebas_memoria import Entorno, Reloj, con_entorno, embedding_falso, cerebro, _hecho, _llm_json, _CerebroAislado  # noqa: E402  (entorno aislado de la rama anterior)
 
 RESULTADOS: list[tuple[str, bool, str]] = []
 
@@ -972,13 +972,184 @@ def pruebas_sin_el_usuario(env: Entorno):
                "el usuario" not in pregunta.lower() and pregunta.startswith("¿Quieres que olvide esto:"), pregunta)
 
 
+# ====================================================================== hablar de la memoria no ejecuta otras acciones (punto 8)
+DEBEN_ACTIVAR = [
+    "edita mi memoria", "abre mi memoria", "qué recuerdas de mí", "qué sabes de mí", "muéstrame tu memoria", "cambia la regla 2",
+    "corrige la regla 1", "borra lo de mis gatos", "olvida lo de mis gatos", "olvida todo lo de mi perro", "olvida eso", "olvídalo",
+    "elimina la preferencia 3", "súmale a esa regla que también diga hola", "agrégale a la regla 2 el clima", "léeme mis reglas",
+    "dime mis preferencias", "qué reglas tengo guardadas", "cambia mi nombre a Mateo", "corrige mi nombre", "revisa mi memoria",
+    "quiero ver mi memoria", "lista mis preferencias", "qué guardas de mí", "Chronnos, borra mi regla 2",
+]
+NO_DEBEN_ACTIVAR = [
+    "borra el archivo notas", "abre la calculadora", "busca recetas de gatos", "qué hora es", "abre mi carpeta de documentos",
+    "borra la carpeta temporal", "cambia el volumen", "edita el archivo notas.txt", "abre YouTube", "pon música de los Beatles",
+    "recuerda que mañana tengo dentista", "cuánta memoria RAM tengo", "muéstrame el uso de memoria del equipo",
+    "abre el administrador de tareas", "cierra la ventana", "qué clima hace hoy", "lee el archivo informe.pdf",
+    "no olvides apagar la luz", "borra mi historial del navegador", "borra todo lo de la carpeta descargas", "qué sabes hacer",
+    "qué sabes de física cuántica", "actualiza el sistema", "edita mi currículum", "muestra mi memoria ram",
+]
+HERR_MEMORIA = {"recordar_dato_usuario", "listar_memoria", "olvidar_hecho", "corregir_dato"}
+
+
+@con_entorno
+def pruebas_modo_memoria_clasificador(env: Entorno):
+    with Dialogo() as d:
+        c = d.c
+        mal_pos = [f for f in DEBEN_ACTIVAR if not c._es_intencion_memoria(f)]
+        mal_neg = [f for f in NO_DEBEN_ACTIVAR if c._es_intencion_memoria(f)]
+        total = len(DEBEN_ACTIVAR) + len(NO_DEBEN_ACTIVAR)
+        bien = total - len(mal_pos) - len(mal_neg)
+        prueba(f"Q-mem-01 clasificador: {len(DEBEN_ACTIVAR)} frases que SÍ activan el modo memoria y {len(NO_DEBEN_ACTIVAR)} que NO: {total}/{total}",
+               not mal_pos and not mal_neg, f"{bien}/{total}; sí-activan falladas: {mal_pos}; no-activan falladas: {mal_neg}")
+        prueba("Q-mem-02 sin referente reciente, «no, son Moka y Cokoa» NO activa el modo memoria; con referente (tras guardar un dato) sí",
+               not c._es_intencion_memoria("no, son Moka y Cokoa"), "")
+        c._fijar_referente([("hecho", 1, "Tienes dos gatos")])
+        prueba("Q-mem-03 ...con un dato recién tratado, la corrección elíptica activa el modo memoria",
+               c._es_intencion_memoria("no, son Moka y Cokoa") and c._es_intencion_memoria("corrige eso"), "")
+        c._ultimo_referente = None
+        prueba("Q-mem-04 «abre la memoria» sin ventana que lo aclare es ambigua; «abre la memoria USB» no",
+               c._es_apertura_ambigua_memoria("abre la memoria") is True and not c._es_apertura_ambigua_memoria("abre la memoria USB"), "")
+        orig = c._obtener_resumen_ventanas
+        c._obtener_resumen_ventanas = lambda: "'Memoria - Administrador de tareas' (proceso: taskmgr.exe)"
+        try:
+            prueba("Q-mem-05 con una ventana «Memoria» abierta, «abre la memoria» ya no es ambigua",
+                   not c._es_apertura_ambigua_memoria("abre la memoria"), "")
+        finally:
+            c._obtener_resumen_ventanas = orig
+
+
+@con_entorno
+def pruebas_modo_memoria_herramientas(env: Entorno):
+    from types import SimpleNamespace
+    c = cerebro()
+    nombres_gemini = lambda: {f.__name__ for f in c._herramientas_gemini()}   # noqa: E731
+    nombres_json = lambda: {h["function"]["name"] for h in c._convertir_herramientas_a_json()}   # noqa: E731
+    with Dialogo() as d:
+        completa_g, completa_j = nombres_gemini(), nombres_json()
+        prueba("Q-mem-06 sin modo memoria la lista COMPLETA sigue intacta (Gemini y OpenAI-compatibles)",
+               len(completa_g) > 35 and "navegar_a_url" in completa_g and len(completa_j) > 35 and "navegar_a_url" in completa_j
+               and HERR_MEMORIA <= completa_g and HERR_MEMORIA <= completa_j, f"{len(completa_g)}/{len(completa_j)}")
+        c._modo_memoria_turno = True
+        try:
+            prueba("Q-mem-07 en modo memoria Gemini solo recibe las 4 herramientas de memoria",
+                   nombres_gemini() == HERR_MEMORIA, str(sorted(nombres_gemini())))
+            prueba("Q-mem-08 en modo memoria los demás proveedores (esquema OpenAI) solo reciben las 4 de memoria",
+                   nombres_json() == HERR_MEMORIA, str(sorted(nombres_json())))
+            orig = c.estado_guardado_pendiente
+            c.estado_guardado_pendiente = lambda: "confirmar"
+            try:
+                prueba("Q-mem-09 con un guardado pendiente, resolver_confirmacion_cierre sigue disponible (no se bloquea el cierre)",
+                       nombres_gemini() == HERR_MEMORIA | {"resolver_confirmacion_cierre"}
+                       and nombres_json() == HERR_MEMORIA | {"resolver_confirmacion_cierre"}, "")
+            finally:
+                c.estado_guardado_pendiente = orig
+            # Los proveedores reales de la cascada arman su lista con _convertir_herramientas_a_json(): lo capturamos.
+            vistos = {}
+
+            def falso(nombre):
+                def create(**kw):
+                    vistos[nombre] = {t["function"]["name"] for t in kw.get("tools", [])}
+                    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None))])
+                return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+            cohere = SimpleNamespace(chat=lambda **kw: (vistos.__setitem__("cohere", {t["function"]["name"] for t in kw.get("tools", [])}),
+                                                        SimpleNamespace(message=SimpleNamespace(content=[SimpleNamespace(text="ok")], tool_calls=None)))[1])
+            originales = {n: getattr(c, n) for n in ("client_sambanova", "client_openrouter", "client_github", "client_cohere")}
+            c.client_sambanova, c.client_openrouter, c.client_github, c.client_cohere = (
+                falso("sambanova"), falso("openrouter"), falso("github"), cohere)
+            try:
+                for f, m in ((c.llamar_api_sambanova, "m"), (c.llamar_api_openrouter, "m"), (c.llamar_api_github, "m"), (c.llamar_api_cohere, "m")):
+                    f(["edita mi memoria"], object(), m)
+            finally:
+                for n, v in originales.items():
+                    setattr(c, n, v)
+            prueba("Q-mem-10 SambaNova, OpenRouter, GitHub Models y Cohere (los que reciben tools) reciben SOLO las de memoria en ese turno",
+                   len(vistos) == 4 and all(v == HERR_MEMORIA for v in vistos.values()), str({k: len(v) for k, v in vistos.items()}))
+        finally:
+            c._modo_memoria_turno = False
+        prueba("Q-mem-11 al terminar el modo, la lista vuelve a ser completa", nombres_gemini() == completa_g and nombres_json() == completa_j, "")
+
+
+@con_entorno
+def pruebas_modo_memoria_turno_completo(env: Entorno):
+    """Turno entero por procesar_respuesta con el LLM simulado pidiendo abrir el navegador cuando se habla de la memoria."""
+    from types import SimpleNamespace
+    import contextlib
+    import io
+    env._poner(rag, "_calcular_embedding", embedding_falso)
+    rag._inicializar_almacen()
+    with _CerebroAislado() as ca, Dialogo() as d, contextlib.redirect_stdout(io.StringIO()):
+        c = ca.c
+        capturas, navegador = [], []
+        pide = {"nombre": "navegar_a_url"}   # lo que el modelo simulado intenta hacer
+
+        def stream(**kw):
+            capturas.append(kw)
+            frase = c._frase_usuario_actual.lower()
+            if "memoria" not in frase and "google" not in frase:   # solo pide la acción cuando la frase la motiva
+                return iter([SimpleNamespace(text="Entendido.", function_calls=[])])
+            fc = c.LectorFunctionCall(pide["nombre"], {"url": "https://www.google.com/search?q=mi+memoria"})
+            return iter([SimpleNamespace(text="", function_calls=[fc])])
+        c.client_gemini = SimpleNamespace(models=SimpleNamespace(generate_content_stream=stream, generate_content=lambda **kw: None))
+        orig = (c.navegar_a_url, c.generar_con_respaldo)
+        c.navegar_a_url = lambda url: (navegador.append(url), "Navegación completada.")[1]
+        c.generar_con_respaldo = lambda cont, conf: c.RespuestaFalsa("Listo, abrí la página.")
+        try:
+            r = c.procesar_respuesta("edita mi memoria")
+            herramientas_turno = {getattr(f, "__name__", "") for f in capturas[0]["config"].tools}
+            prueba("Q-mem-12 «edita mi memoria»: Gemini solo recibe herramientas de memoria y el navegador NO se abre (0 llamadas)",
+                   herramientas_turno == HERR_MEMORIA and not navegador, f"{sorted(herramientas_turno)} / navegador={len(navegador)}")
+            prueba("Q-mem-13 el modelo pidió abrir una web de todos modos: no se ejecuta y se PREGUNTA al usuario (no se ignora)",
+                   isinstance(r, str) and "Hablabas de mi memoria" in r and "abrir una página web" in r and r.endswith("Di sí o no.")
+                   and c._accion_bloqueada is not None, str(r)[:100])
+            r_no = c.procesar_respuesta("no")
+            prueba("Q-mem-14 «no» descarta la acción bloqueada: el navegador sigue sin abrirse", r_no == "De acuerdo, no hago nada." and not navegador, str(r_no))
+            c.procesar_respuesta("edita mi memoria")
+            r_si = c.procesar_respuesta("sí")
+            prueba("Q-mem-15 «sí» (frase real del usuario) ejecuta SOLO esa acción: el navegador se abre 1 vez",
+                   len(navegador) == 1 and "Navegación completada" in str(r_si), f"navegador={len(navegador)} r={str(r_si)[:50]}")
+            c.procesar_respuesta("edita mi memoria")
+            r_otra = c.procesar_respuesta("cuéntame un chiste")
+            prueba("Q-mem-16 otra frase en vez de sí/no descarta la acción pendiente (no queda colgada) y el navegador no se abre más",
+                   c._accion_bloqueada is None and len(navegador) == 1, f"navegador={len(navegador)}")
+            d.reloj.avanzar(0)
+            c.procesar_respuesta("edita mi memoria")
+            d.reloj.avanzar(c.TTL_OLVIDO_S + 1)
+            c.procesar_respuesta("sí")
+            prueba("Q-mem-17 un «sí» pasados 60 s no ejecuta la acción bloqueada", len(navegador) == 1, f"navegador={len(navegador)}")
+            # Sin hablar de la memoria el comportamiento es el de siempre: toda la lista y el navegador SÍ se usa.
+            capturas.clear()
+            c.procesar_respuesta("abre google")
+            todas = {getattr(f, "__name__", "") for f in capturas[0]["config"].tools}
+            prueba("Q-mem-18 regresión: un turno normal ofrece todas las herramientas y ejecuta navegar_a_url", len(todas) > 35 and len(navegador) == 2,
+                   f"{len(todas)} herramientas, navegador={len(navegador)}")
+            prueba("Q-mem-19 el modo memoria dura UN turno (el siguiente vuelve a evaluarse)", c._modo_memoria_turno is False, "")
+            r_amb = c.procesar_respuesta("abre la memoria")
+            prueba("Q-mem-20 «abre la memoria» ambigua: pregunta a qué se refiere y no abre nada",
+                   r_amb == "¿Te refieres a lo que recuerdo de ti o a abrir algo en el equipo?" and len(navegador) == 2, str(r_amb))
+            # La segunda barrera también vale si el modelo mezcla una herramienta de memoria con otra que no lo es.
+            pide["nombre"] = "abrir_aplicacion"
+        finally:
+            c.navegar_a_url, c.generar_con_respaldo = orig
+    c2 = cerebro()
+    prueba("Q-mem-21 «te abrí tu memoria» sin herramienta de memoria es imitación; con navegar_a_url en modo memoria tampoco la respalda",
+           c2._detectar_imitacion("edita mi memoria", "Listo, te abrí tu memoria.", (), False) is not None
+           and c2._detectar_imitacion("abre google", "Listo, abrí la página.", {"navegar_a_url"}, False) is None, "")
+    c2._modo_memoria_turno = True
+    try:
+        prueba("Q-mem-22 en modo memoria, navegar_a_url ya no respalda «abrí»",
+               c2._detectar_imitacion("edita mi memoria", "Listo, abrí la página.", {"navegar_a_url"}, False) is not None, "")
+    finally:
+        c2._modo_memoria_turno = False
+
+
 def main():
     for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona,
               pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente,
               pruebas_olvidar_varios, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
               pruebas_corregir_dato, pruebas_corregir_tipos, pruebas_corregir_desambiguar,
               pruebas_corregir_referente_y_registro, pruebas_reglas_limpias, pruebas_reglas_ampliar_y_tope, pruebas_deshacer,
-              pruebas_sin_el_usuario):
+              pruebas_sin_el_usuario, pruebas_modo_memoria_clasificador, pruebas_modo_memoria_herramientas,
+              pruebas_modo_memoria_turno_completo):
         try:
             f()
         except Exception as e:   # se reporta como FALLA, nunca se silencia
