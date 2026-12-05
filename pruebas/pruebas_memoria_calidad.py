@@ -656,6 +656,45 @@ def pruebas_numeracion_estable(env: Entorno):
 
 
 @con_entorno
+def pruebas_captura_vacia_con_pendiente(env: Entorno):
+    poblar_gatos(env, n_gatos=3)
+    with Dialogo() as d:
+        c = d.c
+        env._poner(c, "estado_guardado_pendiente", lambda: None)
+        prueba("Q-vac-01 sin nada pendiente, una captura vacía (None, «» o «  ») entra en reposo",
+               all(c.decidir_captura_vacia(t, False) == "reposo" for t in (None, "", "  ")), "")
+        prueba("Q-vac-02 con texto, sigue", c.decidir_captura_vacia("sí", False) == "seguir", "")
+        c.olvidar_hecho("lo de mi perro Rocky")
+        creado = c._olvido_pendiente["creado"]
+        prueba("Q-vac-03 olvido pendiente + captura vacía: la 1.ª vez vuelve a escuchar (None y «»)",
+               c.decidir_captura_vacia(None, False) == "reintentar" and c.decidir_captura_vacia("", False) == "reintentar", "")
+        prueba("Q-vac-04 la 2.ª captura vacía seguida sí entra en reposo (solo se reintenta una vez)",
+               c.decidir_captura_vacia(None, True) == "reposo", "")
+        d.reloj.avanzar(30)
+        conservo_hora = c._olvido_pendiente["creado"] == creado
+        r = c._enrutar_dialogo_memoria("sí")
+        prueba("Q-vac-05 tras reintentar, el «sí» a los 30 s sigue confirmando (el TTL no se renovó: misma hora de creación)",
+               r == "Listo, ya lo olvidé." and conservo_hora, r)
+        c.olvidar_hecho("lo de mi perro Rocky")
+        d.reloj.avanzar(c.TTL_OLVIDO_S + 1)
+        prueba("Q-vac-06 pasados 60 s el reintento NO se concede (el TTL no se renueva): reposo",
+               c.decidir_captura_vacia(None, False) == "reposo", "")
+        c._olvido_pendiente = None
+        c.olvidar_hecho("lo de mis gatos")
+        prueba("Q-vac-07 elección pendiente: reintenta", c._dialogo_eleccion is not None and c.decidir_captura_vacia(None, False) == "reintentar", "")
+        c._dialogo_eleccion = None
+        c._accion_bloqueada = {"nombre": "abrir_aplicacion", "args": {}, "creado": d.reloj()}
+        try:
+            prueba("Q-vac-08 acción bloqueada pendiente: reintenta", c.decidir_captura_vacia("", False) == "reintentar", "")
+        finally:
+            c._accion_bloqueada = None
+        env._poner(c, "estado_guardado_pendiente", lambda: "guardar")
+        prueba("Q-vac-09 guardado de ventana pendiente: reintenta", c.decidir_captura_vacia(None, False) == "reintentar", "")
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "main.py"), encoding="utf-8").read()
+    prueba("Q-vac-10 main.py usa decidir_captura_vacia en el bucle de escucha", "decidir_captura_vacia(comando, reintento_vacio)" in src, "")
+
+
+@con_entorno
 def pruebas_olvidar_tope_y_evidencia(env: Entorno):
     env._poner(rag, "_calcular_embedding", embedding_falso)
     rag._inicializar_almacen()
@@ -1318,7 +1357,7 @@ def main():
     for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona,
               pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente,
               pruebas_olvidar_varios, pruebas_olvidar_categoria, pruebas_olvidar_lista_numeros,
-              pruebas_numeracion_estable, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
+              pruebas_numeracion_estable, pruebas_captura_vacia_con_pendiente, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
               pruebas_corregir_dato, pruebas_corregir_tipos, pruebas_corregir_desambiguar,
               pruebas_corregir_referente_y_registro, pruebas_reglas_limpias, pruebas_reglas_ampliar_y_tope, pruebas_deshacer,
               pruebas_sin_el_usuario, pruebas_modo_memoria_clasificador, pruebas_modo_memoria_herramientas,

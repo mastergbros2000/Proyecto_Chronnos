@@ -849,6 +849,21 @@ def _enrutar_dialogo_memoria(comando: str) -> str | None:
 
 _enrutar_olvido_pendiente = _enrutar_dialogo_memoria   # nombre histórico (main.py y las pruebas lo usan)
 
+def hay_confirmacion_pendiente() -> bool:
+    """True si hay algo esperando la respuesta del usuario y aún no caducó (TTL de 60 s, que NO se renueva): un olvido,
+    una elección, una acción bloqueada por el modo memoria o un guardado de ventana."""
+    ahora = _reloj_olvido()
+    if any(e is not None and ahora - e["creado"] <= TTL_OLVIDO_S for e in (_olvido_pendiente, _dialogo_eleccion, _accion_bloqueada)):
+        return True
+    return estado_guardado_pendiente() is not None
+
+def decidir_captura_vacia(texto: str | None, ya_reintentado: bool) -> str:
+    """Qué hace el bucle de main.py cuando la captura de voz llega vacía (None o sin texto): 'seguir' (hay texto),
+    'reintentar' (hay una confirmación pendiente y es la 1.ª vez: vuelve a escuchar, sin tocar el TTL) o 'reposo'."""
+    if texto is not None and texto.strip():
+        return "seguir"
+    return "reintentar" if (hay_confirmacion_pendiente() and not ya_reintentado) else "reposo"
+
 def listar_memoria() -> str:
     """Dice lo que Chronnos recuerda del usuario: su nombre, sus reglas permanentes, sus preferencias y otros datos guardados, numerados para poder olvidarlos. Úsala cuando el usuario pregunte qué recuerdas o qué sabes de él."""
     try:

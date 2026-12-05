@@ -58,3 +58,13 @@ Nivel 2 no se ejecutó (decisión del usuario). `py_compile` de lo tocado: corre
 - Medir el clasificador del modo memoria con frases reales de voz.
 - No se ha probado con cuota real de Gemini ni con micrófono.
 - Merge a `main` tras la revisión de Benjamin.
+
+## Ampliación 2026-12-04: olvidar por categoría y por listas, y reintento de escucha
+Cuatro mejoras, un commit cada una (pruebas en `pruebas/pruebas_memoria_calidad.py`, solo nivel 1, sin Gemini real):
+1. **«Olvida todas las reglas / preferencias / datos»** (`_resolver_todos_de_categoria`): candidatos = toda la categoría (sin tope); UNA confirmación que dice cuántas son y lee solo las 3 primeras. «Todas las reglas de mis gatos» lleva tema y sigue el camino por tema.
+2. **Listas de números** (`_resolver_lista_numeros`): «la regla uno, dos y tres», «reglas 1, 2, 3», «las reglas 1 y 3» → una confirmación. Si un número no existe no se resuelve ninguno y no se borra nada. Si el modelo solo pasa «regla 1», se usa la lista de la frase real del usuario.
+3. **Numeración estable**: todos los números se resuelven contra UNA lectura de la memoria antes de borrar y el borrado es por id, así que no hay renumeración entre pasos (también en la elección «uno, dos»). Solo pruebas nuevas: el código del punto 2 ya lo garantiza.
+4. **Captura vacía con confirmación pendiente** (`decidir_captura_vacia`, usada en `main.py`): con un olvido, elección, acción bloqueada o guardado pendiente, la 1.ª captura vacía (`None` o sin texto) vuelve a escuchar; la 2.ª seguida entra en reposo. El TTL de 60 s no se renueva.
+
+**Medido:** 4 suites `--nivel 1`: cuota 65/65, guardado 229/229, memoria 157/157, memoria_calidad 194/196. Las 2 fallas (Q-mem-04, Q-mem-20, «abre la memoria») ya fallaban antes de estos cambios (161 pruebas, 159 OK); no se investigaron aquí.
+**Prueba de voz para Benjamin:** di «olvida todas las reglas» y calla; debe volver a escuchar una vez, y un «sí» posterior dentro de 60 s borra.

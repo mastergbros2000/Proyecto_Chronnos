@@ -14,7 +14,7 @@ from audio import (
     reproducir_chime_activacion, 
     reproducir_chime_ejecucion
 )
-from cerebro import procesar_respuesta, generar_stream_oraciones, interrupcion_stream, consumir_orden_sistema
+from cerebro import procesar_respuesta, generar_stream_oraciones, interrupcion_stream, consumir_orden_sistema, decidir_captura_vacia
 from control_sistema import cancelar_pendiente_por_orden
 from agenda_y_tiempo import registrar_callback_voz, cargar_y_reprogramar_recordatorios_existentes
 from navegador_web import cerrar_navegador
@@ -197,10 +197,17 @@ try:
                 except Exception:
                     pass
                 
+                reintento_vacio = False   # con una confirmación pendiente, una captura vacía se reintenta UNA vez
                 while True:
                     comando = escuchar(silencioso=False)
-                    
-                    if comando is None:
+                    decision_captura = decidir_captura_vacia(comando, reintento_vacio)
+                    if decision_captura == "reintentar":
+                        reintento_vacio = True
+                        print("[Sistema: captura vacía con una confirmación pendiente; vuelvo a escuchar una vez]")
+                        continue
+                    reintento_vacio = False
+
+                    if decision_captura == "reposo":
                         cancelar_pendiente_por_orden()   # un guardado pendiente no debe quedar atrapado al reposar
                         hablar("Entrando en reposo.")
                         break
