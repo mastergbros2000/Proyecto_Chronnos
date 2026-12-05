@@ -81,7 +81,11 @@ from agenda_y_tiempo import (
 from vision import capturar_imagen, capturar_pantalla, cargar_imagen_segura, inspeccionar_imagen_local
 # Fase 4 (Parte 1): Memoria a Corto Plazo Volátil en RAM
 from memoria import (
+    obtener_ultimos_turnos,
     memoria_activa,
+    guardar_accion_deshacer,
+    tomar_accion_deshacer,
+    hay_accion_deshacer,
     agregar_turno_usuario,
     agregar_turno_asistente,
     agregar_resultado_herramienta,
@@ -209,6 +213,10 @@ PROMPT_SISTEMA_BASE = (
     "10. Si el usuario pregunta qué recuerdas o qué sabes de él, usa 'listar_memoria'. Si pide olvidar o borrar algo de "
     "tu memoria, usa 'olvidar_hecho': el sistema le pide confirmación y solo su respuesta lo borra. Nunca afirmes que "
     "olvidaste o borraste un recuerdo: eso lo confirma el sistema.\n"
+    "11. Si el usuario CORRIGE o AMPLÍA algo que ya recordabas («no, son Moka y Cokoa», «cambia la regla 2», «súmale a esa "
+    "regla que...»), usa 'corregir_dato' (con modo 'ampliar' para añadir a una regla); NO uses 'recordar_dato_usuario', "
+    "que añadiría un dato nuevo y dejaría el viejo. En 'contenido_nuevo' pon SOLO lo que el usuario dijo, sin inventar "
+    "nombres ni cifras. Di al usuario lo que devuelva la herramienta.\n"
 )
 
 # Órdenes de ciclo de vida solicitadas por el LLM; main.py las consume tras procesar_respuesta().
@@ -253,6 +261,12 @@ from rag_memoria import (
     recordar_dato,
     listar_memoria as _rag_listar_memoria,
     olvidar_elemento,
+    olvidar_elementos,
+    corregir_elemento,
+    verificar_contenido_nuevo,
+    a_segunda_persona,
+    MAX_CARACTERES_REGLA,
+    MAX_CARACTERES_FRASE,
     buscar_hechos_por_texto,
     cobertura_en_texto,
     registrar_uso_herramienta,
@@ -338,25 +352,109 @@ def _palabras_normalizadas(texto: str) -> list[str]:
 # Fracción de las raíces del contenido presentes en la frase real (misma función que valida la consolidación).
 _cobertura_en_frase = cobertura_en_texto
 
+# Rama fix/memoria-calidad (punto 5): reglas y preferencias sin muletillas del reconocimiento de voz. Determinista: no se
+# toca el significado, solo se quita lo que no es parte de la regla.
+_RE_MARCADOR_INICIAL = re.compile(
+    r"^\s*(?:(?:siempre\s+)?recuerda(?:me)?\s+que|recu[eé]rdame\s+que|ten\s+en\s+cuenta\s+que|quiero\s+que|"
+    r"de\s+ahora\s+en\s+adelante|a\s+partir\s+de\s+ahora|anota\s+que|apunta\s+que)\b[\s,:;]*", re.IGNORECASE)
+_RE_MULETILLA_INICIAL = re.compile(r"^\s*(?:eh+|ehm+|mm+|hmm+|em+|pues|bueno|o\s+sea|a\s+ver|vale|ok|okey)\b[\s,;:]*", re.IGNORECASE)
+_RE_MULETILLA_FINAL = re.compile(
+    r"[\s,;]*(?:[¿?]\s*(?:vale|ok|okey|sí|si|no|me\s+entiendes|te\s+parece|verdad)\s*\?|por\s+favor|gracias|"
+    r"(?:vale|ok|okey|me\s+entiendes))[\s.!?]*$", re.IGNORECASE)
+_RE_MULETILLA_LIBRE = re.compile(r"(?<!\w)(?:eh+|ehm+|mm+h?|hmm+|emm+)(?!\w)", re.IGNORECASE)
+_SEGMENTOS_RELLENO = frozenset({"eh", "ehh", "ehm", "mm", "mmm", "pues", "bueno", "este", "o sea", "a ver", "sabes", "digo",
+                                "vale", "ok", "okey", "oye"})
+_RE_REPETICION = re.compile(r"\b(\w+)(?:\s+\1\b)+", re.IGNORECASE)
+
+def limpiar_regla(frase: str) -> str:
+    """Regla/preferencia lista para guardar a partir de la frase REAL del usuario: sin la palabra de activación, sin
+    muletillas (iniciales, intermedias entre comas y finales), sin marcadores de petición («recuerda que», «de ahora en
+    adelante»), sin palabras repetidas por tartamudeo. No capitaliza ni añade punto (el texto lo lee un modelo)."""
+    texto = " ".join((frase or "").split())
+    for _ in range(6):   # los quitadores se encadenan («Chronnos, eh, pues, recuerda que...»)
+        anterior = texto
+        texto = _limpiar_frase_usuario(texto)
+        texto = _RE_MULETILLA_INICIAL.sub("", texto, count=1)
+        texto = _RE_MARCADOR_INICIAL.sub("", texto, count=1)
+        if texto == anterior:
+            break
+    for _ in range(4):
+        sin_cola = _RE_MULETILLA_FINAL.sub("", texto, count=1)
+        if sin_cola == texto:
+            break
+        texto = sin_cola
+    texto = _RE_MULETILLA_LIBRE.sub(" ", texto)
+    # Segmentos de relleno entre comas («..., o sea, ...», «..., pues, ...»): se quitan enteros.
+    partes = re.split(r"([,;])", texto)
+    salida: list[str] = []
+    for i in range(0, len(partes), 2):
+        segmento = partes[i].strip()
+        separador = partes[i + 1] if i + 1 < len(partes) else ""
+        if " ".join(_palabras_normalizadas(segmento)) in _SEGMENTOS_RELLENO:
+            continue
+        salida.append(segmento + separador)
+    texto = " ".join(salida)
+    texto = _RE_REPETICION.sub(r"\1", texto)
+    texto = re.sub(r"\s+([,;.])", r"\1", texto)
+    texto = re.sub(r"([,;]\s*){2,}", ", ", texto)
+    return texto.strip(" ,;:.¿?¡!")
+
+def _fuentes_del_usuario(frase: str, extra: tuple = ()) -> list[str]:
+    """Lo que el usuario dijo de verdad: su frase de este turno y sus 2 turnos anteriores (para correcciones elípticas
+    como «no, son Moka y Cokoa»), más los textos adicionales que se pasen (p. ej. el elemento que se corrige)."""
+    try:
+        usuario = [t.texto for t in obtener_ultimos_turnos(20) if t.rol == "user"]
+    except (AttributeError, TypeError) as e:
+        print(f"[Memoria: no se pudieron leer los turnos previos ({type(e).__name__}: {e})]")
+        usuario = []
+    if usuario and usuario[-1] == frase:
+        usuario = usuario[:-1]
+    previos = [_limpiar_frase_usuario(t) for t in reversed(usuario[-2:])]
+    return [f for f in [_limpiar_frase_usuario(frase)] + previos + [e for e in extra if e] if f]
+
+def _reescritura_valida(contenido: str, frase: str) -> bool:
+    """El modelo puede proponer una versión ordenada de la regla SOLO si cada palabra suya está en la frase del usuario
+    (las cortas, como «no», tal cual; las largas, por raíz): reordenar sí, añadir o quitar una negación no."""
+    palabras = _palabras_normalizadas(contenido)
+    if not palabras:
+        return False
+    frase_palabras = set(_palabras_normalizadas(frase))
+    if (frase_palabras & _NEGADORES_GUARDADO) - set(palabras):   # quitar un «no»/«nunca» invertiría la regla
+        return False
+    raices_frase = {_raiz_palabra(p) for p in frase_palabras if len(p) >= 4}
+    return all((p in frase_palabras) if len(p) < 4 else (_raiz_palabra(p) in raices_frase) for p in palabras)
+
+def _raiz_palabra(p: str) -> str:
+    return p[:4] if len(p) >= 5 else p[:3]
+
 def recordar_dato_usuario(tipo: str, contenido: str) -> str:
     """Guarda AL INSTANTE algo que el usuario quiere que recuerdes siempre. 'tipo': 'nombre' (cómo se llama el usuario), 'trato' (cómo quiere que lo llames), 'preferencia' (un gusto o preferencia personal), 'regla' (regla permanente como «cada vez que te pida X, haz Y» o «de ahora en adelante...») o 'dato' (otro dato personal duradero). 'contenido': el nombre, el trato o el dato en una frase corta; para 'regla' y 'preferencia' el sistema guarda la frase exacta que dijo el usuario."""
     tipo_l = (tipo or "").strip().lower()
     frase = _frase_usuario_actual or ""
     if tipo_l in ("regla", "preferencia"):
-        texto = _limpiar_frase_usuario(frase)
+        texto = limpiar_regla(frase)
         if len(re.findall(r"\w+", texto)) < MIN_PALABRAS_FRASE_LITERAL:
             print(f"[Memoria: no se guarda la {tipo_l}: la frase del usuario no la contiene ({frase!r})]")
             return f"No lo guardé: no escuché la {tipo_l} completa en lo que dijiste. Dímela en una sola frase."
+        # El modelo puede ordenarla mejor, pero solo con palabras que el usuario dijo y sin alargarla.
+        propuesta = limpiar_regla(contenido or "")
+        if (tipo_l == "regla" and propuesta and len(propuesta) <= len(texto)
+                and len(re.findall(r"\w+", propuesta)) >= MIN_PALABRAS_FRASE_LITERAL
+                and _reescritura_valida(propuesta, frase)):
+            texto = propuesta
     elif tipo_l in ("nombre", "trato", "dato"):
         texto = (contenido or "").strip()
-        cobertura = _cobertura_en_frase(texto, frase)
-        if cobertura < UMBRAL_COBERTURA_FRASE:
-            print(f"[Memoria: se rechaza {tipo_l}={texto!r}: solo {cobertura:.0%} coincide con la frase {frase!r}]")
+        veredicto = verificar_contenido_nuevo(texto, _fuentes_del_usuario(frase))
+        if not veredicto["ok"]:
+            print(f"[Memoria: se rechaza {tipo_l}={texto!r}: {veredicto['motivo']} (frase {frase!r})]")
             return "No lo guardé: no coincide con lo que dijiste. Repítemelo con tus palabras."
     else:
         texto = (contenido or "").strip()
     try:
-        return recordar_dato(tipo_l, texto)["mensaje"]
+        resultado = recordar_dato(tipo_l, texto)
+        if resultado.get("ok"):
+            _referente_tras_guardar(tipo_l, texto)
+        return resultado["mensaje"]
     except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as e:
         print(f"[Memoria: error al guardar {tipo_l}: {type(e).__name__}: {e}]")
         return "No lo guardé: hubo un error al escribir en la memoria."
@@ -371,25 +469,52 @@ _AUTORIZACION_OLVIDO_TTL_S = 5.0
 _reloj_olvido = time.time           # inyectable en pruebas
 _olvido_pendiente: dict | None = None   # {"tipo", "id", "texto", "creado"}
 _olvido_autorizado_ts = 0.0
+# Rama fix/memoria-calidad: diálogo de memoria. _olvido_pendiente (arriba) es la CONFIRMACIÓN sí/no; _dialogo_eleccion es la
+# ELECCIÓN entre varios candidatos («la primera», «el 3»). Nunca están activos a la vez. Ambos caducan a los 60 s.
+_dialogo_eleccion: dict | None = None   # {"accion", "candidatos": [(tipo, id, texto)], "texto_nuevo", "modo", "creado"}
+_ultimo_referente: dict | None = None   # {"elementos": [(tipo, id, texto)], "creado", "turno"}: de qué se acaba de hablar
+_turno_usuario_n = 0                    # cuenta los turnos del usuario (lo avanza procesar_respuesta)
+MAX_CANDIDATOS_DICHOS = 4               # la voz no soporta listas largas: >4 -> se dicen 3 y «N más»
+UMBRAL_CANDIDATO = 0.5                  # cobertura mínima para ser candidato
+MARGEN_CLARO = 0.25                     # diferencia mínima entre el 1.º y el 2.º para considerar claro al 1.º
+MAX_OLVIDO_MULTIPLE = 8                 # «olvida todo lo de X»: con más coincidencias se pide afinar (no se borra)
+UMBRAL_MULTIPLE = 0.75                  # cobertura mínima de cada elemento para entrar en un olvido múltiple
+MAX_TURNOS_REFERENTE = 2                # «eso» solo se resuelve si el referente es de <= 2 turnos atrás...
+TTL_REFERENTE_S = 120.0                 # ...y de <= 120 s
 _NUMEROS_PALABRA = {"uno": 1, "una": 1, "primera": 1, "primero": 1, "dos": 2, "segunda": 2, "segundo": 2, "tres": 3,
                     "tercera": 3, "tercero": 3, "cuatro": 4, "cinco": 5, "seis": 6, "siete": 7, "ocho": 8, "nueve": 9, "diez": 10}
 _RE_REFERENCIA_NUMERO = re.compile(
     r"\b(regla|preferencia|dato|hecho)\s+(?:n[uú]mero\s+)?(\d+|" + "|".join(_NUMEROS_PALABRA) + r")\b", re.IGNORECASE)
 _PALABRAS_DE_ORDEN_OLVIDO = {"olvida", "olvidar", "olvidalo", "olvidala", "olvides", "borra", "borrar", "borralo", "elimina",
-                             "eliminar", "quita", "quitar", "regla", "preferencia", "dato", "hecho", "recuerdo", "memoria"}
-_SI_OLVIDO = {"si", "claro", "confirmo", "dale", "hazlo", "olvidalo", "olvidala", "borralo", "borrala", "adelante",
+                             "eliminar", "quita", "quitar", "regla", "preferencia", "dato", "hecho", "recuerdo", "memoria",
+                             "corrige", "corregir", "cambia", "cambiar", "actualiza", "edita", "amplia", "ampliar", "suma", "sumale"}
+_SI_OLVIDO = {"si", "claro", "confirmo", "dale", "hazlo", "olvidalo", "olvidala", "olvidalos", "olvidalas", "borralo", "borrala",
+              "borralos", "borralas", "eliminalo", "eliminala", "eliminalos", "eliminalas", "adelante",
               "exacto", "correcto", "ok", "vale", "afirmativo"}
+MSG_NO_ESCUCHE = "No te escuché. ¿Sí o no?"
 _NO_OLVIDO = {"no", "cancela", "cancelar", "cancelalo", "dejalo", "dejala", "espera", "nunca", "nada"}
 
+# Lista CERRADA: la confirmación solo vale si TODAS las palabras son afirmativos (o cortesía). Un verbo contrario («guárdalos»,
+# típico de «bórralos» mal oído por el STT) nunca confirma un borrado: se vuelve a preguntar.
+_RELLENO_SI = {"por", "favor", "supuesto", "gracias"}
+_CONTRARIO_OLVIDO = {"guarda", "guardalo", "guardalos", "guardala", "guardalas", "guardar", "conserva", "conservalo", "conservalos",
+                     "conservala", "conservalas", "manten", "mantenlo", "mantenlos", "mantenla", "mantenlas", "mantener"}
+MSG_SEGURO_BORRAR = "¿Seguro que quieres borrarlo? Di sí o no."
+
 def _clasificar_si_no(texto: str) -> str | None:
-    """'si' | 'no' | None (otra cosa). Frase corta (≤5 palabras sin la palabra de activación). Ante cualquier señal de
-    negación gana el 'no': ante la duda NUNCA se borra."""
+    """'si' | 'no' | 'contrario' | None (otra cosa). Frase corta (≤5 palabras sin la palabra de activación). Ante cualquier
+    señal de negación gana el 'no'; un verbo contrario (guarda, conserva, mantén) da 'contrario'; 'si' solo si TODAS las
+    palabras están en la lista cerrada (repeticiones como «sí sí» incluidas): ante la duda NUNCA se borra."""
     palabras = _palabras_normalizadas(_limpiar_frase_usuario(texto))
+    if not palabras:   # «ok» / «vale» solos: la limpieza los toma por relleno inicial; aquí SON la respuesta
+        palabras = [p for p in _palabras_normalizadas(texto) if p not in _VARIANTES_ACTIVACION]
     if not palabras or len(palabras) > 5:
         return None
     if any(p in _NO_OLVIDO for p in palabras) or "mejor no" in " ".join(palabras):
         return "no"
-    if any(p in _SI_OLVIDO for p in palabras) or " ".join(palabras) in ("por supuesto", "si por favor"):
+    if any(p in _CONTRARIO_OLVIDO for p in palabras):
+        return "contrario"
+    if all(p in _SI_OLVIDO or p in _RELLENO_SI for p in palabras) and any(p in _SI_OLVIDO for p in palabras):
         return "si"
     return None
 
@@ -413,6 +538,12 @@ def _ejecutar_olvido_autorizado() -> str:
         return "No borré nada: el usuario no lo confirmó."
     _olvido_pendiente = None
     try:
+        if pendiente.get("elementos"):   # olvido múltiple: una sola confirmación, una sola pasada sobre el historial
+            res_m = olvidar_elementos([(t, i) for t, i, _ in pendiente["elementos"]])
+            _invalidar_referente()
+            if not res_m["ok"]:
+                return "Eso ya no estaba en mi memoria."
+            return (f"Listo, olvidé las {res_m['borrados']} cosas." if res_m["borrados"] > 1 else "Listo, ya lo olvidé.")
         res = olvidar_elemento(pendiente["tipo"], pendiente["id"])
     except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as e:
         print(f"[Memoria: error al olvidar {pendiente}: {type(e).__name__}: {e}]")
@@ -421,7 +552,7 @@ def _ejecutar_olvido_autorizado() -> str:
         return "Eso ya no estaba en mi memoria."
     return "Listo, ya lo olvidé."
 
-def _enrutar_olvido_pendiente(comando: str) -> str | None:
+def _enrutar_confirmacion_olvido(comando: str) -> str | None:
     """Con un olvido pendiente, la frase siguiente del usuario se resuelve aquí, ANTES del LLM:
     sí -> se autoriza y se borra; no -> se cancela; otra cosa (o pasado el TTL) -> se cancela y la frase sigue su
     camino normal (devuelve None). Sin pendiente devuelve None."""
@@ -437,11 +568,67 @@ def _enrutar_olvido_pendiente(comando: str) -> str | None:
     if decision == "si":
         autorizar_olvido_por_usuario()   # única fuente de autorización: la frase real del usuario
         return _ejecutar_olvido_autorizado()
-    _olvido_pendiente = None
     if decision == "no":
-        return "De acuerdo, no lo olvido."
+        _olvido_pendiente = None
+        return "De acuerdo, no los olvido." if pendiente.get("elementos") else "De acuerdo, no lo olvido."
+    if decision == "contrario":   # «sí guárdalos»: no se borra; el pendiente sigue vivo
+        return MSG_SEGURO_BORRAR
+    if len(_palabras_normalizadas(_limpiar_frase_usuario(comando))) <= 2 and not pendiente.get("reintento"):
+        # Frase de 1-2 palabras que no es sí ni no (típico del reconocimiento de voz mal oído): se repregunta UNA vez, con el
+        # mismo pendiente y su TTL original. Una frase larga es otra orden: cancela y sigue su camino.
+        pendiente["reintento"] = True
+        _olvido_pendiente = pendiente
+        return MSG_NO_ESCUCHE
+    _olvido_pendiente = None
     print("[Memoria: la respuesta no fue sí ni no; se cancela el olvido pendiente]")
     return None
+
+def _texto_hablado(tipo: str, texto: str) -> str:
+    """Texto de un elemento tal como se dice en voz alta (sin el punto final). Los hechos antiguos («El usuario tiene...»)
+    se dicen en segunda persona («Tienes...»); en la base no se reescriben."""
+    if tipo == "hecho":
+        texto = a_segunda_persona(texto or "")
+    return " ".join((texto or "").split()).rstrip(".")
+
+def _resumen_hablado(tipo: str, texto: str, max_palabras: int = 14) -> str:
+    """Versión corta de un elemento para listas habladas de candidatos."""
+    palabras = _texto_hablado(tipo, texto).split(" ")
+    return " ".join(palabras[:max_palabras]) + ("…" if len(palabras) > max_palabras else "")
+
+def _fijar_referente(elementos) -> None:
+    """Recuerda de qué se acaba de hablar (lo decide el CÓDIGO, no el modelo) para resolver «eso/ese»."""
+    global _ultimo_referente
+    _ultimo_referente = ({"elementos": list(elementos), "creado": _reloj_olvido(), "turno": _turno_usuario_n}
+                         if elementos else None)
+
+def _invalidar_referente() -> None:
+    """Una acción que no es de memoria rompe el hilo: «eso» ya no se refiere a un elemento de la memoria."""
+    global _ultimo_referente
+    _ultimo_referente = None
+
+def _referente_vigente() -> list:
+    r = _ultimo_referente
+    if not r or _reloj_olvido() - r["creado"] > TTL_REFERENTE_S or _turno_usuario_n - r["turno"] > MAX_TURNOS_REFERENTE:
+        return []
+    return list(r["elementos"])
+
+def _referente_tras_guardar(tipo: str, texto: str) -> None:
+    """Tras guardar algo, ese elemento (uno solo) es el referente de un «eso» inmediato."""
+    try:
+        datos = _rag_listar_memoria()
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as e:
+        print(f"[Memoria: no se pudo fijar el referente tras guardar ({type(e).__name__}: {e})]")
+        return
+    if tipo in ("nombre", "trato"):
+        if datos.get(tipo):
+            _fijar_referente([(tipo, None, datos[tipo])])
+        return
+    tipo_c = {"dato": "hecho"}.get(tipo, tipo)
+    buscado = " ".join(_palabras_normalizadas(texto))
+    for x in reversed(_candidatos_memoria(datos)):
+        if x[0] == tipo_c and " ".join(_palabras_normalizadas(x[2])) == buscado:
+            _fijar_referente([x])
+            return
 
 def _candidatos_memoria(datos: dict) -> list[tuple[str, object, str]]:
     """(tipo, id, texto) de todo lo que se puede olvidar, en el MISMO orden que lee listar_memoria."""
@@ -450,9 +637,18 @@ def _candidatos_memoria(datos: dict) -> list[tuple[str, object, str]]:
     c += [("hecho", h["id"], h["contenido"]) for h in datos["hechos"]]
     return c
 
-def _resolver_referencia_olvido(referencia: str) -> tuple[tuple | None, str]:
-    """Encuentra qué quiere olvidar el usuario: por número de la lista («regla 2», «dato tres»), por nombre/trato o
-    por la mejor coincidencia de texto. Devuelve ((tipo, id, texto) | None, mensaje si no se pudo)."""
+_PALABRAS_DEICTICAS = frozenset({"eso", "ese", "esa", "esto", "este", "esta", "aquello", "aquel", "aquella", "lo", "la", "mismo", "misma"})
+
+def _resolver_candidatos(referencia: str) -> tuple[list, bool, str]:
+    """Como _resolver_candidatos_puntuado, sin el puntaje."""
+    return _resolver_candidatos_puntuado(referencia)[:3]
+
+def _resolver_candidatos_puntuado(referencia: str) -> tuple[list, bool, str, float]:
+    """Encuentra qué elementos de la memoria nombra el usuario. Devuelve (candidatos, claro, mensaje, puntaje del mejor):
+      - claro=True y 1 candidato: se sabe cuál es (número de la lista, nombre/trato, «eso» con referente único, o una
+        coincidencia que supera a la segunda por MARGEN_CLARO);
+      - claro=False y varios: hay que preguntar cuál (mejor primero);
+      - sin candidatos: `mensaje` dice por qué (no adivina nunca)."""
     datos = _rag_listar_memoria()
     norm = " ".join(_palabras_normalizadas(referencia))
     m = _RE_REFERENCIA_NUMERO.search(_sin_tildes(referencia.lower()))
@@ -461,15 +657,25 @@ def _resolver_referencia_olvido(referencia: str) -> tuple[tuple | None, str]:
         n = int(m.group(2)) if m.group(2).isdigit() else _NUMEROS_PALABRA[m.group(2).lower()]
         lista = [x for x in _candidatos_memoria(datos) if x[0] == tipo]
         if 1 <= n <= len(lista):
-            return lista[n - 1], ""
-        return None, f"No tengo {m.group(1).lower()} número {n}. Pregúntame qué recuerdo de ti para ver la lista."
+            return [lista[n - 1]], True, "", 1.0
+        return [], False, f"No tengo {m.group(1).lower()} número {n}. Pregúntame qué recuerdo de ti para ver la lista.", 0.0
     if re.search(r"\b(?:mi nombre|como me llamo)\b", norm) and datos["nombre"]:
-        return ("nombre", None, datos["nombre"]), ""
-    if re.search(r"\b(?:el trato|como me tratas)\b", norm) and datos["trato"]:
-        return ("trato", None, datos["trato"]), ""
+        return [("nombre", None, datos["nombre"])], True, "", 1.0
+    if re.search(r"\b(?:el trato|mi trato|como me tratas)\b", norm) and datos["trato"]:
+        return [("trato", None, datos["trato"])], True, "", 1.0
     util = " ".join(p for p in norm.split() if p not in _PALABRAS_DE_ORDEN_OLVIDO)
     if not util:
-        return None, "¿Qué quieres que olvide? Dímelo con tus palabras o por su número de la lista."
+        return [], False, "¿Qué quieres que olvide? Dímelo con tus palabras o por su número de la lista.", 0.0
+    if all(p in _PALABRAS_DEICTICAS for p in util.split()):
+        # «eso/ese»: solo con un referente ÚNICO y reciente. Nunca se adivina.
+        referente = _referente_vigente()
+        if len(referente) == 1:
+            return referente, True, "", 1.0
+        return [], False, "¿A cuál te refieres? Dime el número o con tus palabras.", 0.0
+    util_tema = " ".join(_tema_util_olvido(util.split()))
+    if not util_tema:
+        return [], False, MSG_PEDIR_TEMA_OLVIDO, 0.0   # solo relleno: no se busca nada
+    util = util_tema
     candidatos = _candidatos_memoria(datos)
     ids_hechos = {x[1] for x in candidatos if x[0] == "hecho"}
     candidatos += [("hecho", h["id"], h["contenido"]) for h in buscar_hechos_por_texto(util) if h["id"] not in ids_hechos]
@@ -478,12 +684,226 @@ def _resolver_referencia_olvido(referencia: str) -> tuple[tuple | None, str]:
     elif re.search(r"\bpreferencia", norm):
         candidatos = [x for x in candidatos if x[0] == "preferencia"] or candidatos
     puntuados = sorted(((_cobertura_en_frase(util, x[2]), i, x) for i, x in enumerate(candidatos)), key=lambda t: (-t[0], t[1]))
-    if not puntuados or puntuados[0][0] < 0.5:
-        return None, "No encontré eso en mi memoria. Pregúntame qué recuerdo de ti y dime el número de lo que quieres olvidar."
-    if len(puntuados) > 1 and puntuados[1][0] == puntuados[0][0]:
-        return None, (f"Hay más de una coincidencia: {puntuados[0][2][2]}, o {puntuados[1][2][2]}. "
+    buenos = [t for t in puntuados if t[0] >= UMBRAL_CANDIDATO]
+    if not buenos:
+        return [], False, "No encontré eso en mi memoria. Pregúntame qué recuerdo de ti y dime el número de lo que quieres olvidar.", 0.0
+    if len(buenos) == 1 or buenos[0][0] - buenos[1][0] >= MARGEN_CLARO:
+        return [buenos[0][2]], True, "", buenos[0][0]
+    return [t[2] for t in buenos if t[0] >= buenos[0][0] - MARGEN_CLARO], False, "", buenos[0][0]
+
+def _resolver_referencia_olvido(referencia: str) -> tuple[tuple | None, str]:
+    """Compatibilidad: un único elemento claro o (None, mensaje). Con varias coincidencias no adivina."""
+    candidatos, claro, mensaje = _resolver_candidatos(referencia)
+    if claro:
+        return candidatos[0], ""
+    if len(candidatos) > 1:
+        return None, (f"Hay más de una coincidencia: {candidatos[0][2]}, o {candidatos[1][2]}. "
                       "Dime cuál, por ejemplo con su número de la lista.")
-    return puntuados[0][2], ""
+    return None, mensaje
+
+_ORDINALES_PRIMEROS = re.compile(r"\b(\w+)\s+(?:primeras|primeros)\b")
+_RE_TODOS = re.compile(r"\b(?:todos|todas|ambos|ambas)\b")
+_RE_LOS_N = re.compile(r"\b(?:los|las)\s+(dos|tres|cuatro)\b")
+
+def _interpretar_eleccion(texto: str, n: int) -> tuple[str | None, list[int]]:
+    """Cómo responde el usuario a «¿cuál de estos?». Devuelve (tipo, números 1..n):
+    'indices' | 'cancelar' | 'fuera' (número fuera de rango) | 'ambiguo' («ese» con varios) | None (no es una elección)."""
+    palabras = _palabras_normalizadas(_limpiar_frase_usuario(texto))
+    if not palabras or len(palabras) > 8:
+        return None, []
+    frase = " ".join(palabras)
+    if any(p in _NO_OLVIDO or p in ("ninguno", "ninguna") for p in palabras):
+        return "cancelar", []
+    if re.search(r"\b(?:ultima|ultimo)\b", frase):
+        return "indices", [n]
+    m = _ORDINALES_PRIMEROS.search(frase)
+    if m and (m.group(1).isdigit() or m.group(1) in _NUMEROS_PALABRA):
+        k = int(m.group(1)) if m.group(1).isdigit() else _NUMEROS_PALABRA[m.group(1)]
+        return ("indices", list(range(1, k + 1))) if 1 <= k <= n else ("fuera", [k])
+    if _RE_TODOS.search(frase):
+        return "indices", list(range(1, n + 1))
+    m = _RE_LOS_N.search(frase)
+    if m:
+        k = {"dos": 2, "tres": 3, "cuatro": 4}[m.group(1)]
+        return ("indices", list(range(1, k + 1))) if k <= n else ("fuera", [k])
+    numeros: list[int] = []
+    for p in palabras:
+        valor = int(p) if p.isdigit() else _NUMEROS_PALABRA.get(p)
+        if valor is not None and valor not in numeros:
+            numeros.append(valor)
+    if numeros:
+        fuera = [v for v in numeros if not 1 <= v <= n]
+        return ("fuera", fuera) if fuera else ("indices", numeros)
+    if any(p in _PALABRAS_DEICTICAS - {"lo", "la"} for p in palabras):
+        return ("indices", [1]) if n == 1 else ("ambiguo", [])
+    return None, []
+
+def _iniciar_eleccion(accion: str, candidatos: list, texto_nuevo: str | None = None, modo: str | None = None) -> str:
+    """Pregunta cuál de varios candidatos y guarda ESA lista numerada (es la que el usuario oyó: no se recalcula)."""
+    global _dialogo_eleccion, _olvido_pendiente
+    dichos = candidatos if len(candidatos) <= MAX_CANDIDATOS_DICHOS else candidatos[:MAX_CANDIDATOS_DICHOS - 1]
+    resto = len(candidatos) - len(dichos)
+    _olvido_pendiente = None
+    _dialogo_eleccion = {"accion": accion, "candidatos": list(dichos), "texto_nuevo": texto_nuevo, "modo": modo,
+                         "creado": _reloj_olvido()}
+    verbo = {"olvidar": "olvidar", "corregir": "corregir", "ampliar": "ampliar"}.get(accion, "elegir")
+    partes = " ".join(f"Número {i}: {_resumen_hablado(t, x)}." for i, (t, _, x) in enumerate(dichos, 1))
+    cola = f" Y {resto} más; dime más detalle para afinar." if resto else ""
+    return f"Encontré varias coincidencias. {partes}{cola} ¿Cuál quieres {verbo}? Dime el número."
+
+def _pedir_confirmacion_olvido(elegidos: list) -> str:
+    """Deja el olvido pendiente (uno o varios elementos) y pregunta UNA vez, diciendo cuántos son. Solo la frase real
+    del usuario lo autoriza."""
+    global _olvido_pendiente, _dialogo_eleccion
+    _dialogo_eleccion = None
+    _fijar_referente(elegidos)
+    if len(elegidos) == 1:
+        tipo, id_elemento, texto = elegidos[0]
+        _olvido_pendiente = {"tipo": tipo, "id": id_elemento, "texto": texto, "creado": _reloj_olvido()}
+        return f"¿Quieres que olvide esto: {_texto_hablado(tipo, texto)}? Di sí o no."
+    _olvido_pendiente = {"tipo": "multiple", "id": None, "texto": "", "elementos": list(elegidos), "creado": _reloj_olvido()}
+    muestra = "; ".join(_resumen_hablado(t, x) for t, _, x in elegidos[:3])
+    return (f"Voy a olvidar {len(elegidos)} cosas, entre ellas: {muestra}. "
+            f"¿Quieres que las olvide todas? Di sí o no.")
+
+_PALABRAS_TODO = frozenset({"todo", "todos", "todas", "toda"})
+# Palabras que no son un tema («elimina toda la información que tiene sobre» cortada por el micrófono): se ignoran al
+# buscar qué olvidar; si no queda nada, se pregunta el tema en vez de buscar coincidencias con relleno.
+_PALABRAS_GENERICAS_TEMA = frozenset({
+    "informacion", "info", "sobre", "acerca", "sabes", "sabe", "sabias", "tiene", "tienes", "tengo", "guardas", "guardado",
+    "mi", "mis", "ti", "tu", "tus", "me", "te", "se", "datos", "dato", "cosas", "cosa", "todo", "toda", "todos", "todas",
+    "lo", "la", "los", "las", "el", "un", "una", "que", "de", "del", "en", "con", "y", "a", "al", "por", "favor",
+    "recuerdas", "recuerdo", "algo", "nada", "eso", "esto"}) | _PALABRAS_TODO
+MSG_PEDIR_TEMA_OLVIDO = "¿Sobre qué tema quieres que olvide?"
+
+def _tema_util_olvido(palabras) -> list[str]:
+    """Palabras que quedan tras quitar órdenes de olvidar y palabras genéricas; vacío = no hay tema."""
+    return [p for p in palabras if p not in _PALABRAS_DE_ORDEN_OLVIDO and p not in _PALABRAS_GENERICAS_TEMA
+            and p not in ("reglas", "preferencias", "datos", "hechos")]
+
+# Categoría con o sin «todos/todas» y con o sin artículo, singular o plural: «todas las preferencias», «las preferencias»,
+# «la preferencia», «los datos». Números («regla 2») y temas («reglas de mis gatos») no entran: sobra una palabra.
+_RE_TODOS_CATEGORIA = re.compile(r"\b(?:(?:todos|todas|toda|todo)\s+)?(?:(?:los|las|el|la|mis|tus|sus)\s+)?(regla|preferencia|dato|hecho)s?\b")
+_RELLENO_TODOS_CATEGORIA = frozenset({"los", "las", "mis", "tus", "el", "la", "de", "que", "me", "te", "por", "favor", "quiero",
+                                      "puedes", "podrias", "necesito", "quisiera", "ahora", "chronnos", "oye", "gracias", "y", "ya", "pues", "entonces", "bien"})
+_NOMBRE_CATEGORIA = {"regla": ("reglas", "regla"), "preferencia": ("preferencias", "preferencia"), "hecho": ("datos", "dato")}
+
+def _resolver_todos_de_categoria(referencia: str) -> tuple[list, str] | None:
+    """«olvida todas las reglas / preferencias / datos»: los candidatos son TODOS los de esa categoría (sin tope: la única
+    confirmación dice cuántos son y lee solo los 3 primeros). None si la frase no es de ese tipo (p. ej. «todas las reglas
+    de mis gatos» lleva un tema y sigue el camino normal)."""
+    frase = " ".join(_palabras_normalizadas(_limpiar_frase_usuario(referencia)))
+    m = _RE_TODOS_CATEGORIA.search(frase)
+    if not m:
+        return None
+    resto = (frase[:m.start()] + " " + frase[m.end():]).split()
+    if any(p not in _PALABRAS_DE_ORDEN_OLVIDO and p not in _RELLENO_TODOS_CATEGORIA and p not in _PALABRAS_TODO for p in resto):
+        return None
+    tipo = {"dato": "hecho"}.get(m.group(1), m.group(1))
+    elementos = [x for x in _candidatos_memoria(_rag_listar_memoria(limite_hechos=100000)) if x[0] == tipo]
+    if not elementos:
+        return [], f"No tengo {'ninguna ' + tipo if tipo != 'hecho' else 'ningún dato'} guardad{'o' if tipo == 'hecho' else 'a'}."
+    return elementos, ""
+
+def _resolver_multiples(referencia: str) -> tuple[list, str]:
+    """«olvida todo lo de mis gatos»: TODOS los elementos (de cualquier tipo) cuyo texto contiene el tema (por raíces,
+    no por subcadena: «gato» no coincide con «gatillo»). Devuelve (elementos, mensaje si no se puede). Nunca borra
+    «todo»: sin un tema pide uno; con más de MAX_OLVIDO_MULTIPLE coincidencias pide afinar."""
+    todos_categoria = _resolver_todos_de_categoria(referencia)
+    if todos_categoria is not None:
+        return todos_categoria
+    datos = _rag_listar_memoria()
+    util = " ".join(_tema_util_olvido(_palabras_normalizadas(referencia)))
+    if not any(len(p) >= 4 for p in util.split()):
+        return [], MSG_PEDIR_TEMA_OLVIDO
+    candidatos = _candidatos_memoria(datos)
+    ids_hechos = {x[1] for x in candidatos if x[0] == "hecho"}
+    candidatos += [("hecho", h["id"], h["contenido"]) for h in buscar_hechos_por_texto(util, limite=20) if h["id"] not in ids_hechos]
+    coinciden = [x for x in candidatos if _cobertura_en_frase(util, x[2]) >= UMBRAL_MULTIPLE]
+    if not coinciden:
+        return [], "No encontré nada sobre eso en mi memoria."
+    if len(coinciden) > MAX_OLVIDO_MULTIPLE:
+        return [], (f"Encontré {len(coinciden)} cosas sobre eso, son demasiadas para olvidarlas juntas. "
+                    "Dime más detalle y las acoto.")
+    return coinciden, ""
+
+def _enrutar_eleccion(comando: str) -> str | None:
+    """Respuesta del usuario a «¿cuál?». Elección válida -> continúa la acción; «no/cancela» -> cancela; número
+    fuera de rango -> vuelve a preguntar SIN hacer nada; cualquier otra frase -> cancela el diálogo y la frase sigue su
+    camino normal (None): el diálogo nunca se queda colgado."""
+    global _dialogo_eleccion
+    d = _dialogo_eleccion
+    if d is None:
+        return None
+    if _reloj_olvido() - d["creado"] > TTL_OLVIDO_S:
+        print("[Memoria: la elección pendiente caducó sin respuesta; no se hace nada]")
+        _dialogo_eleccion = None
+        return None
+    if d.get("confirmar"):   # «¿te refieres a esto?»: sí/no, no un número
+        decision = _clasificar_si_no(comando)
+        _dialogo_eleccion = None
+        if decision == "si":
+            return _continuar_con_elegidos(d, d["candidatos"])
+        if decision == "no":
+            return "De acuerdo, lo dejo como está."
+        print("[Memoria: la respuesta no fue sí ni no; se cancela la corrección pendiente]")
+        return None
+    n = len(d["candidatos"])
+    tipo, numeros = _interpretar_eleccion(comando, n)
+    if tipo is None:
+        print("[Memoria: la respuesta no era una elección; se cancela el diálogo]")
+        _dialogo_eleccion = None
+        return None
+    if tipo == "cancelar":
+        _dialogo_eleccion = None
+        return "De acuerdo, lo dejo como está."
+    if tipo == "fuera":
+        return f"No tengo el {numeros[0]}. Dime un número del 1 al {n}."
+    if tipo == "ambiguo":
+        return f"¿Cuál de las {n}? Dime el número."
+    elegidos = [d["candidatos"][i - 1] for i in numeros]
+    _dialogo_eleccion = None
+    return _continuar_con_elegidos(d, elegidos)
+
+def _continuar_con_elegidos(d: dict, elegidos: list) -> str:
+    """Sigue la acción que originó la elección con lo que el usuario escogió."""
+    global _dialogo_eleccion
+    if d["accion"] == "olvidar":
+        return _pedir_confirmacion_olvido(elegidos)
+    if d["accion"] in ("corregir", "ampliar"):
+        if len(elegidos) != 1:
+            _dialogo_eleccion = d   # corregir exige UN elemento
+            return "Para corregir dime un solo número."
+        return _aplicar_correccion(elegidos[0], d["texto_nuevo"] or "", d["modo"] or "reemplazar")
+    return "No pude continuar con eso."
+
+def _enrutar_dialogo_memoria(comando: str) -> str | None:
+    """Único enrutador del diálogo de memoria, ANTES del LLM: elección entre candidatos o confirmación de olvido.
+    La decisión la toma siempre la frase REAL del usuario, clasificada por código; el modelo no puede confirmar nada."""
+    respuesta = _enrutar_eleccion(comando) if _dialogo_eleccion is not None else _enrutar_confirmacion_olvido(comando)
+    if respuesta is not None:
+        return respuesta
+    respuesta = _enrutar_accion_bloqueada(comando)
+    if respuesta is not None:
+        return respuesta
+    return _enrutar_deshacer(comando)
+
+_enrutar_olvido_pendiente = _enrutar_dialogo_memoria   # nombre histórico (main.py y las pruebas lo usan)
+
+def hay_confirmacion_pendiente() -> bool:
+    """True si hay algo esperando la respuesta del usuario y aún no caducó (TTL de 60 s, que NO se renueva): un olvido,
+    una elección, una acción bloqueada por el modo memoria o un guardado de ventana."""
+    ahora = _reloj_olvido()
+    if any(e is not None and ahora - e["creado"] <= TTL_OLVIDO_S for e in (_olvido_pendiente, _dialogo_eleccion, _accion_bloqueada)):
+        return True
+    return estado_guardado_pendiente() is not None
+
+def decidir_captura_vacia(texto: str | None, ya_reintentado: bool) -> str:
+    """Qué hace el bucle de main.py cuando la captura de voz llega vacía (None o sin texto): 'seguir' (hay texto),
+    'reintentar' (hay una confirmación pendiente y es la 1.ª vez: vuelve a escuchar, sin tocar el TTL) o 'reposo'."""
+    if texto is not None and texto.strip():
+        return "seguir"
+    return "reintentar" if (hay_confirmacion_pendiente() and not ya_reintentado) else "reposo"
 
 def listar_memoria() -> str:
     """Dice lo que Chronnos recuerda del usuario: su nombre, sus reglas permanentes, sus preferencias y otros datos guardados, numerados para poder olvidarlos. Úsala cuando el usuario pregunte qué recuerdas o qué sabes de él."""
@@ -502,7 +922,7 @@ def listar_memoria() -> str:
                                            ("Otros datos que recuerdo", "hechos", "contenido", "dato")):
         if datos[clave]:
             # Hechos de confianza baja (posibles errores del reconocimiento de voz): se dicen, marcados.
-            elementos = ". ".join(f"{etiqueta} {i}: {x[campo].rstrip('.')}"
+            elementos = ". ".join(f"{etiqueta} {i}: {_texto_hablado('hecho' if clave == 'hechos' else clave, x[campo])}"
                                   + (", no confirmado" if x.get("confianza") == "baja" else "")
                                   for i, x in enumerate(datos[clave], 1))
             partes.append(f"{titulo}. {elementos[0].upper()}{elementos[1:]}.")
@@ -510,30 +930,177 @@ def listar_memoria() -> str:
         partes.append(f"Y tengo {datos['total_hechos'] - len(datos['hechos'])} datos más guardados.")
     if not partes:
         return "Todavía no tengo nada guardado sobre ti."
+    _fijar_referente(_candidatos_memoria(datos))   # varios elementos: un «eso» posterior preguntará cuál
     return " ".join(partes) + " Si quieres que olvide algo, dime por ejemplo: olvida la regla 1."
+
+UMBRAL_CORREGIR_DIRECTO = 0.6   # un candidato con menos parecido que esto se confirma antes de corregir
+_RE_DESHACER = re.compile(r"^(?:deshaz(?:lo)?|deshacer|revierte|revertir|retrocede|vuelve atras|vuelve a como estaba)"
+                          r"(?: eso| lo| el cambio| la correccion| lo ultimo| lo que hiciste)?(?: por favor| gracias)?$")
+
+def _texto_de_elemento(tipo: str, id_elemento) -> str | None:
+    """Texto ACTUAL de un elemento de la memoria (None si ya no existe)."""
+    datos = _rag_listar_memoria(limite_hechos=200)
+    if tipo in ("nombre", "trato"):
+        return datos.get(tipo) or None
+    return next((x[2] for x in _candidatos_memoria(datos) if x[0] == tipo and str(x[1]) == str(id_elemento)), None)
+
+def _aplicar_correccion(elemento: tuple, contenido_nuevo: str, modo: str) -> str:
+    """Corrige o amplía EN EL SITIO un elemento ya resuelto. El texto nuevo se valida contra lo que el usuario dijo de
+    verdad (su frase, sus 2 turnos anteriores y el texto que se corrige): el modelo propone, el código verifica."""
+    tipo, id_elemento, actual = elemento
+    frase = _frase_usuario_actual or ""
+    es_frase = tipo in ("regla", "preferencia")
+    if modo == "ampliar":
+        if not es_frase:
+            return "Solo puedo ampliar reglas y preferencias. Si quieres cambiar un dato, dime cómo es ahora."
+        anadido = limpiar_regla(contenido_nuevo)
+        veredicto = verificar_contenido_nuevo(anadido, _fuentes_del_usuario(frase))
+        if not anadido or not veredicto["ok"]:
+            print(f"[Memoria: no se amplía {tipo}: {veredicto['motivo']} (frase {frase!r})]")
+            return "No logré entender bien lo que quieres añadir; repítemelo."
+        limite = MAX_CARACTERES_REGLA if tipo == "regla" else MAX_CARACTERES_FRASE
+        nuevo = actual.rstrip(" .;,") + "; " + anadido
+        if len(nuevo) > limite:
+            return (f"{'La regla' if tipo == 'regla' else 'La preferencia'} quedaría muy larga; "
+                    f"¿quieres que la guarde como {'otra regla' if tipo == 'regla' else 'otra preferencia'}?")
+    else:
+        nuevo = limpiar_regla(contenido_nuevo) if es_frase else " ".join((contenido_nuevo or "").split())
+        veredicto = verificar_contenido_nuevo(nuevo, _fuentes_del_usuario(frase, (actual,)))
+        if not nuevo or not veredicto["ok"]:
+            print(f"[Memoria: se rechaza la corrección de {tipo}={nuevo!r}: {veredicto['motivo']} (frase {frase!r})]")
+            return "No logré entender bien el dato; repítemelo."
+    try:
+        res = corregir_elemento(tipo, id_elemento, nuevo, _limpiar_frase_usuario(frase) if tipo == "hecho" else None)
+    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as e:
+        print(f"[Memoria: error al corregir {tipo}: {type(e).__name__}: {e}]")
+        return "No pude cambiarlo: hubo un error al escribir en la memoria."
+    if not res["ok"]:
+        return res["mensaje"]
+    guardar_accion_deshacer({"tipo": tipo, "id": id_elemento, "anterior": res["anterior"] or actual, "nuevo": nuevo,
+                             "evidencia_anterior": res.get("evidencia_anterior")})
+    _fijar_referente([(tipo, id_elemento, nuevo)])
+    if modo == "ampliar":
+        return f"Cambié {'esa regla' if tipo == 'regla' else 'esa preferencia'}: ahora además {_texto_hablado(tipo, anadido)}."
+    return f"Cambié {_resumen_hablado(tipo, res['anterior'] or actual, 12)} por {_resumen_hablado(tipo, nuevo, 25)}."
+
+def corregir_dato(referencia: str, contenido_nuevo: str, modo: str = "reemplazar") -> str:
+    """Corrige o amplía algo que Chronnos YA recordaba del usuario (un dato, una regla, una preferencia, su nombre o su trato) en lugar de añadir uno nuevo. 'referencia': qué se corrige, con sus palabras, por número ('regla 2', 'dato 1'), 'mi nombre' o 'eso' si acaban de hablar de ello. 'contenido_nuevo': cómo debe quedar, en una frase corta con SOLO lo que el usuario dijo (sin inventar nombres ni cifras); con modo 'ampliar', solo lo que se AÑADE a la regla. 'modo': 'reemplazar' (por defecto) o 'ampliar'. Con varias coincidencias el sistema le pregunta cuál al usuario."""
+    global _olvido_pendiente, _dialogo_eleccion
+    modo_l = "ampliar" if (modo or "").strip().lower().startswith("ampl") else "reemplazar"
+    nuevo = (contenido_nuevo or "").strip()
+    if not nuevo:
+        return "¿Cómo debe quedar? Dímelo con tus palabras."
+    try:
+        candidatos, claro, mensaje, puntaje = _resolver_candidatos_puntuado((referencia or "").strip() or "eso")
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as e:
+        print(f"[Memoria: error al buscar qué corregir: {type(e).__name__}: {e}]")
+        return "No pude revisar mi memoria en este momento."
+    _olvido_pendiente = None
+    _dialogo_eleccion = None
+    if not candidatos:
+        return mensaje.replace("quieres que olvide", "quieres corregir").replace("de lo que quieres olvidar", "de lo que quieres corregir")
+    if claro and puntaje >= UMBRAL_CORREGIR_DIRECTO:
+        return _aplicar_correccion(candidatos[0], nuevo, modo_l)   # un candidato claro: se corrige y se dice qué cambió
+    if claro:   # parecido débil: se confirma antes de tocar nada
+        _dialogo_eleccion = {"accion": "corregir" if modo_l == "reemplazar" else "ampliar", "candidatos": list(candidatos),
+                             "texto_nuevo": nuevo, "modo": modo_l, "confirmar": True, "creado": _reloj_olvido()}
+        return f"¿Te refieres a esto: {_texto_hablado(candidatos[0][0], candidatos[0][2])}? Di sí o no."
+    return _iniciar_eleccion("corregir" if modo_l == "reemplazar" else "ampliar", candidatos, nuevo, modo_l)
+
+def _enrutar_deshacer(comando: str) -> str | None:
+    """«Deshaz eso»: revierte SOLO la última corrección, durante la sesión abierta (el buffer se vacía al cerrar).
+    Solo se intercepta la frase corta y exacta; cualquier otra («deshaz el commit») sigue su camino normal."""
+    if not _RE_DESHACER.match(" ".join(_palabras_normalizadas(_limpiar_frase_usuario(comando)))):
+        return None
+    accion = tomar_accion_deshacer()
+    if accion is None:
+        return "No tengo nada reciente que deshacer."
+    try:
+        actual = _texto_de_elemento(accion["tipo"], accion["id"])
+        if actual is None or _palabras_normalizadas(actual) != _palabras_normalizadas(accion["nuevo"]):
+            return "Ya no puedo deshacerlo: eso cambió después."
+        res = corregir_elemento(accion["tipo"], accion["id"], accion["anterior"], accion.get("evidencia_anterior"), restaurando=True)
+    except (OSError, RuntimeError, ValueError, TypeError, sqlite3.Error) as e:
+        print(f"[Memoria: error al deshacer: {type(e).__name__}: {e}]")
+        return "No pude deshacerlo: hubo un error al escribir en la memoria."
+    if not res["ok"]:
+        return res["mensaje"]
+    _fijar_referente([(accion["tipo"], accion["id"], accion["anterior"])])
+    return f"Listo, volví a dejar: {_resumen_hablado(accion['tipo'], accion['anterior'], 25)}."
+
+_NUM_TOKEN = r"(?:\d+|" + "|".join(sorted(_NUMEROS_PALABRA, key=len, reverse=True)) + r")"
+_RE_LISTA_NUMEROS = re.compile(r"\b(regla|preferencia|dato|hecho)s?\s+(?:numeros?\s+)?(" + _NUM_TOKEN + r"(?:(?:\s*,\s*|\s+y\s+|\s+e\s+|\s+)"
+                               + _NUM_TOKEN + r")+)\b")
+
+def _resolver_lista_numeros(referencia: str) -> tuple[list, str] | None:
+    """«la regla uno, dos y tres» / «reglas 1, 2, 3»: TODOS los números se resuelven contra UNA sola lectura de la memoria
+    (la misma numeración que oyó el usuario), antes de borrar nada: borrar la 1 no renumera la 2 ni la 3. None si la frase
+    no es una lista de >= 2 números; si algún número no existe, no se resuelve ninguno (mensaje)."""
+    m = _RE_LISTA_NUMEROS.search(_sin_tildes((referencia or "").lower()))
+    if not m:
+        return None
+    numeros = list(dict.fromkeys(int(t) if t.isdigit() else _NUMEROS_PALABRA[t] for t in re.findall(_NUM_TOKEN, m.group(2))))
+    if len(numeros) < 2:
+        return None
+    tipo = {"dato": "hecho"}.get(m.group(1), m.group(1))
+    lista = [x for x in _candidatos_memoria(_rag_listar_memoria()) if x[0] == tipo]   # una sola lista, fija, para todos
+    nombre = "dato" if tipo == "hecho" else tipo
+    fuera = [n for n in numeros if not 1 <= n <= len(lista)]
+    if fuera:
+        return [], f"No tengo {nombre} número {fuera[0]}; tengo {len(lista)}. No borro nada."
+    return [lista[n - 1] for n in numeros], ""
 
 def olvidar_hecho(referencia: str) -> str:
     """Pide olvidar algo de la memoria de Chronnos. 'referencia': lo que el usuario quiere que olvides, con sus palabras o por su número en la lista ('regla 2', 'dato 3', 'mi nombre'). NO borra nada por sí sola: el sistema le pregunta al usuario si lo confirma y solo su respuesta lo borra."""
-    global _olvido_pendiente
+    global _olvido_pendiente, _dialogo_eleccion
     ref = (referencia or "").strip() or _limpiar_frase_usuario(_frase_usuario_actual)
     try:
-        elegido, mensaje = _resolver_referencia_olvido(ref)
+        multiple = bool(_PALABRAS_TODO & set(_palabras_normalizadas(ref)))
+        lista = _resolver_lista_numeros(ref)
+        # Categoría entera dicha sin «todas» (el modelo a veces pasa solo «preferencias»): se mira también la frase real.
+        categoria = None
+        if lista is None and not _RE_REFERENCIA_NUMERO.search(_sin_tildes(ref.lower())):
+            categoria = _resolver_todos_de_categoria(ref)
+            if categoria is None:
+                categoria = _resolver_todos_de_categoria(_frase_usuario_actual)
+        if lista is None and _RE_REFERENCIA_NUMERO.search(_sin_tildes(ref.lower())):
+            lista = _resolver_lista_numeros(_limpiar_frase_usuario(_frase_usuario_actual))   # el modelo pasó solo el primero
+        if lista is not None:
+            candidatos, mensaje = lista
+            claro = len(candidatos) >= 1
+        elif categoria is not None:
+            candidatos, mensaje = categoria
+            claro = len(candidatos) >= 1
+        elif multiple:
+            candidatos, mensaje = _resolver_multiples(ref)
+            claro = len(candidatos) >= 1   # una sola confirmación, diga cuántas son
+        else:
+            candidatos, claro, mensaje = _resolver_candidatos(ref)
     except (OSError, RuntimeError, ValueError, sqlite3.Error) as e:
         print(f"[Memoria: error al buscar qué olvidar: {type(e).__name__}: {e}]")
         return "No pude revisar mi memoria en este momento."
-    if elegido is None:
-        _olvido_pendiente = None
+    _olvido_pendiente = None
+    _dialogo_eleccion = None
+    if not candidatos:
         return mensaje
-    tipo, id_elemento, texto = elegido
-    _olvido_pendiente = {"tipo": tipo, "id": id_elemento, "texto": texto, "creado": _reloj_olvido()}
-    return f"¿Quieres que olvide esto: {texto.rstrip('.')}? Di sí o no."
+    if claro:
+        return _pedir_confirmacion_olvido(candidatos)
+    return _iniciar_eleccion("olvidar", candidatos)
 
 class RespuestaFalsa:
     def __init__(self, mensaje):
         self.text = mensaje
         self.function_calls = None
 
-def _convertir_herramientas_a_json():
+def _convertir_herramientas_a_json(solo=None):
+    """Herramientas en formato OpenAI (todos los proveedores salvo Gemini). `solo`: nombres a ofrecer (None = todas; en
+    un turno de memoria, solo las de memoria; con un guardado pendiente se añade la confirmación de cierre)."""
+    todas = _todas_las_herramientas_json()
+    if solo is None and _modo_memoria_turno:
+        solo = set(HERRAMIENTAS_MEMORIA) | ({"resolver_confirmacion_cierre"} if estado_guardado_pendiente() is not None else set())
+    return todas if solo is None else [h for h in todas if h["function"]["name"] in solo]
+
+def _todas_las_herramientas_json():
     """Registra todas las herramientas en formato compatible con OpenAI."""
     return [
         {"type": "function", "function": {"name": "abrir_aplicacion", "description": "Abre programas locales de Windows (Bloc de notas, Calculadora, Paint, Terminal).", "parameters": {"type": "object", "properties": {"aplicacion": {"type": "string"}}, "required": ["aplicacion"]}}},
@@ -575,7 +1142,8 @@ def _convertir_herramientas_a_json():
         {"type": "function", "function": {"name": "entrar_en_reposo", "description": "Pone a Chronnos en reposo esperando la palabra de activación; el programa sigue abierto. Úsala cuando el usuario diga que descanses o te quedes en segundo plano.", "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "recordar_dato_usuario", "description": "Guarda AL INSTANTE algo que el usuario quiere que recuerdes siempre: su nombre, cómo quiere que lo trates, una preferencia, una regla permanente («cada vez que te pida X, haz Y», «de ahora en adelante...») u otro dato personal duradero. Para 'regla' y 'preferencia' el sistema guarda la frase exacta del usuario.", "parameters": {"type": "object", "properties": {"tipo": {"type": "string", "enum": ["nombre", "trato", "preferencia", "regla", "dato"], "description": "Qué se guarda."}, "contenido": {"type": "string", "description": "El nombre, el trato o el dato, en una frase corta."}}, "required": ["tipo", "contenido"]}}},
         {"type": "function", "function": {"name": "listar_memoria", "description": "Dice lo que Chronnos recuerda del usuario (nombre, reglas permanentes, preferencias y otros datos), numerado para poder olvidarlo. Úsala cuando pregunte qué recuerdas o qué sabes de él.", "parameters": {"type": "object", "properties": {}}}},
-        {"type": "function", "function": {"name": "olvidar_hecho", "description": "Pide olvidar algo de la memoria. NO borra nada por sí sola: el sistema le pregunta al usuario si lo confirma y solo su respuesta lo borra.", "parameters": {"type": "object", "properties": {"referencia": {"type": "string", "description": "Lo que el usuario quiere que olvides, con sus palabras o por su número en la lista ('regla 2', 'dato 3', 'mi nombre')."}}, "required": ["referencia"]}}}
+        {"type": "function", "function": {"name": "olvidar_hecho", "description": "Pide olvidar algo de la memoria. NO borra nada por sí sola: el sistema le pregunta al usuario si lo confirma y solo su respuesta lo borra.", "parameters": {"type": "object", "properties": {"referencia": {"type": "string", "description": "Lo que el usuario quiere que olvides, con sus palabras o por su número en la lista ('regla 2', 'dato 3', 'mi nombre')."}}, "required": ["referencia"]}}},
+        {"type": "function", "function": {"name": "corregir_dato", "description": "Corrige o amplía algo que ya recordabas del usuario (un dato, una regla, una preferencia, su nombre o su trato) en lugar de añadir uno nuevo. Con varias coincidencias el sistema le pregunta cuál.", "parameters": {"type": "object", "properties": {"referencia": {"type": "string", "description": "Qué se corrige: con sus palabras, por número ('regla 2', 'dato 1'), 'mi nombre' o 'eso' si acaban de hablar de ello."}, "contenido_nuevo": {"type": "string", "description": "Cómo debe quedar, en una frase corta con SOLO lo que el usuario dijo (sin inventar nombres ni cifras); con modo 'ampliar', solo lo que se añade."}, "modo": {"type": "string", "enum": ["reemplazar", "ampliar"], "description": "'reemplazar' (por defecto) o 'ampliar' (añade algo a una regla o preferencia)."}}, "required": ["referencia", "contenido_nuevo"]}}}
     ]
 
 class LectorFunctionCall:
@@ -791,13 +1359,13 @@ DIAGNOSTICO_REACT = False
 HERRAMIENTAS_CON_EFECTO = frozenset({
     "escribir_texto", "presionar_tecla", "abrir_aplicacion",
     "crear_o_modificar_archivo", "agendar_evento", "establecer_temporizador",
-    "recordar_dato_usuario", "listar_memoria", "olvidar_hecho",
+    "recordar_dato_usuario", "listar_memoria", "olvidar_hecho", "corregir_dato",
 })
 
 # Herramientas de memoria: su resultado ya es la respuesta para el usuario. Si TODAS las llamadas de una respuesta del
 # modelo son de memoria, se entrega tal cual, sin una segunda petición al LLM (cuota). No cuentan como hábito ni se
 # mandan a la consolidación (la consolidación no debe re-extraer de sus resultados).
-HERRAMIENTAS_MEMORIA = frozenset({"recordar_dato_usuario", "listar_memoria", "olvidar_hecho"})
+HERRAMIENTAS_MEMORIA = frozenset({"recordar_dato_usuario", "listar_memoria", "olvidar_hecho", "corregir_dato"})
 
 _NEGADORES_GUARDADO = frozenset({"no", "sin", "nunca", "ni", "tampoco"})
 _RELLENO_GUARDADO = frozenset({"eh", "ehh", "ehm", "mm", "mmm", "bueno", "pues", "este", "ya", "oye", "okay"})
@@ -1145,6 +1713,7 @@ def _ejecutar_herramienta_individual(fn: str, args: dict) -> tuple[str, Image.Im
     elif fn == "recordar_dato_usuario": resultado = recordar_dato_usuario(args.get("tipo", ""), args.get("contenido", ""))
     elif fn == "listar_memoria": resultado = listar_memoria()
     elif fn == "olvidar_hecho": resultado = olvidar_hecho(args.get("referencia", ""))
+    elif fn == "corregir_dato": resultado = corregir_dato(args.get("referencia", ""), args.get("contenido_nuevo", ""), args.get("modo", "reemplazar"))
     elif fn == "apagar_chronnos": resultado = apagar_chronnos()
     elif fn == "entrar_en_reposo": resultado = entrar_en_reposo()
     elif fn == "capturar_pantalla":
@@ -1225,6 +1794,8 @@ _RESPALDO_RECORDAR = frozenset({"recordar_dato_usuario"})
 # Olvidar: el borrado real ocurre en _enrutar_olvido_pendiente (sin LLM). Un texto del modelo que afirme haber
 # olvidado algo solo es legítimo si en el turno corrió olvidar_hecho (que únicamente pregunta).
 _RESPALDO_OLVIDAR = frozenset({"olvidar_hecho"})
+# Corregir: «lo corregí» solo es legítimo si en el turno corrió corregir_dato (que aplica el cambio o pregunta).
+_RESPALDO_CORREGIR = frozenset({"corregir_dato"})
 _RESPALDO_BORRAR = frozenset({"resolver_confirmacion_cierre", "crear_o_modificar_archivo", "cerrar_ventana",
                               "cerrar_ventana_especifica", "cerrar_grupo_ventanas", "olvidar_hecho"})
 _RESPALDO_ABRIR = frozenset({"abrir_aplicacion", "navegar_a_url", "buscar_y_reproducir_youtube", "buscar_mercadolibre",
@@ -1241,6 +1812,8 @@ _AFIRMACIONES_ACCION = [
     # Memoria: prometer recordar sin haberlo guardado era la mentira de fondo (no había herramienta para hacerlo).
     (re.compile(r"\b(?:lo recordaré|lo voy a recordar|anoté|lo he anotado|lo tengo anotado|lo guardaré en mi memoria)\b"),
      _RESPALDO_RECORDAR),
+    (re.compile(r"\b(?:lo corregí|ya lo corregí|lo he corregido|corregí (?:tu|el|la|ese|esa|eso) (?:dato|regla|preferencia|nombre)|"
+                r"cambié (?:tu|la|el|esa|ese) (?:dato|regla|preferencia|nombre))\b"), _RESPALDO_CORREGIR),
     # Solo frases de MEMORIA: «olvidé decirte...» no es una afirmación de borrado.
     (re.compile(r"\b(?:ya lo olvidé|lo he olvidado|lo olvidé|ya lo he olvidado|"
                 r"(?:lo |la |eso )?(?:borré|eliminé|he borrado|he eliminado) de mi memoria)\b"), _RESPALDO_OLVIDAR),
@@ -1268,9 +1841,12 @@ def _detectar_imitacion(comando: str, texto: str, herramientas_ok, hay_pendiente
     if _RE_CONSULTA_PASADA.search(_sin_tildes((comando or "").lower())):
         return None
     t = texto.lower()
+    herramientas_ok = set(herramientas_ok)
+    if _modo_memoria_turno:
+        herramientas_ok.discard("navegar_a_url")   # «te abrí tu memoria» no es verdad aunque se hubiera abierto una web
     for patron, respaldo in _AFIRMACIONES_ACCION:
         m = patron.search(t)
-        if m and not (set(herramientas_ok) & respaldo):
+        if m and not (herramientas_ok & respaldo):
             return f"afirma «{m.group(0)}» sin una herramienta que lo respalde"
     return None
 
@@ -1361,10 +1937,14 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
         ejecutadas_respuesta = set()
         repeticion_fallida = ""   # resultado de una llamada ya fallida que el modelo quiso repetir
         resultados_iteracion: list[str] = []   # resultados de ESTA respuesta del modelo (respuesta directa de memoria)
+        bloqueadas: list = []   # acciones pedidas por el modelo en un turno de memoria (no se ejecutan: se pregunta)
         print(f"\n[Arnés ReAct: Iteración {iteracion}/{MAX_ITERACIONES_REACT}]")
         if DIAGNOSTICO_REACT:
             print(f"[ReAct diag] iteración {iteracion}: {len(respuesta_actual.function_calls)} llamada(s) en esta respuesta")
         for fc in respuesta_actual.function_calls:
+            if not _herramienta_permitida_en_turno(fc.name):
+                bloqueadas.append(fc)   # segunda barrera: algunos proveedores ignoran la lista de herramientas
+                continue
             args = fc.args if isinstance(fc.args, dict) else {}
             clave_dup = _clave_llamada(fc.name, args)
             if clave_dup in fallos_turno:
@@ -1392,6 +1972,8 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
                 herramientas_ok.add(fc.name)
             # Registrar el resultado de la herramienta en memoria a corto plazo
             agregar_resultado_herramienta(fc.name, res_accion, args=args)
+            if fc.name not in HERRAMIENTAS_MEMORIA:
+                _invalidar_referente()   # otra acción rompe el hilo: «eso» ya no es de la memoria
             _registrar_ruta_accion(fc.name, args, res_accion)
             # Fase 4 (Parte 3): Registrar uso de herramienta y notificar actividad para hábitos y consolidación.
             # Las de memoria no: no son un hábito y la consolidación no debe re-extraer de sus resultados.
@@ -1409,6 +1991,11 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
                                    .replace("REQUIERE_NOMBRE_GUARDADO:", "").strip())
                 agregar_turno_asistente(pregunta_cierre, herramientas=pasos_resumen)
                 return pregunta_cierre
+
+        if bloqueadas:
+            texto_bloqueo = " ".join([r.strip() for r in resultados_iteracion if r.strip()] + [_preguntar_accion_bloqueada(bloqueadas[0])])
+            agregar_turno_asistente(texto_bloqueo, herramientas=pasos_resumen)
+            return texto_bloqueo
 
         # Orden de apagado/reposo: se corta el ciclo ReAct; main.py ejecuta el flujo (voz propia).
         if _orden_sistema_pendiente:
@@ -1461,12 +2048,127 @@ def _ejecutar_react(comando: str, respuesta, configuracion_herramientas, clave_e
     return texto_respuesta
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Modo memoria (rama fix/memoria-calidad, punto 8). Cuando el usuario habla de SU MEMORIA («edita mi memoria», «qué
+# recuerdas de mí», «cambia la regla 2»), ese turno solo ofrece las herramientas de memoria: con las ~40 herramientas
+# a la vista, el modelo llegó a abrir el navegador. Lo decide un clasificador por código ANTES del LLM; el modo dura UN
+# turno. Segunda barrera: _ejecutar_react no ejecuta nada que no sea de memoria en ese turno (algunos proveedores
+# ignoran la lista de herramientas). Si el modelo pide algo bloqueado, se PREGUNTA al usuario.
+# ---------------------------------------------------------------------------------------------------------------
+_modo_memoria_turno = False
+_accion_bloqueada = None   # {"nombre", "args", "creado"}: la acción que el modelo pidió en un turno de memoria
+_RE_NO_ES_DE_MEMORIA = r"(?!\s+(?:ram|usb|flash|virtual|de video|grafica|externa|interna|del equipo|del pc|del sistema|del ordenador))"
+_RE_VERBO_MEMORIA = (r"(?:edita|editar|cambia|cambiar|corrige|corregir|actualiza|actualizar|modifica|modificar|borra|borrar|elimina|"
+                     r"eliminar|limpia|limpiar|vacia|vaciar|resetea|abre|abrir|muestra|mostrar|muestrame|ensename|ver|revisa|revisar|"
+                     r"dime|lee|leeme|leer|lista|listame|consulta|consultar|accede)")
+_NUM_REGLA = r"(?:\d+|uno|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)"
+_PATRONES_MEMORIA = [re.compile(p) for p in (
+    rf"\b{_RE_VERBO_MEMORIA}\s+(?:\w+\s+){{0,2}}(?:mi|tu)\s+memoria\b{_RE_NO_ES_DE_MEMORIA}",
+    r"\b(?:que|lo que)\s+(?:recuerdas|sabes|guardas|recuerda|sabe)\s+(?:de|sobre|acerca de)\s+mi\b",
+    r"\b(?:mis|mi)\s+(?:reglas?|preferencias?|datos guardados|datos personales)\b",
+    r"\bque\s+(?:reglas|preferencias|datos)\s+(?:tengo|tienes)\s+guardad",
+    rf"\b(?:olvida|olvidar|borra|borrar|cambia|cambiar|corrige|corregir|edita|editar|actualiza|actualizar|elimina|eliminar|quita|quitar|amplia|ampliar)"
+    rf"\s+(?:\w+\s+){{0,2}}(?:regla|preferencia|dato)\s+(?:numero\s+)?{_NUM_REGLA}\b",
+    r"^(?:\w+\s+)?(?:olvida|olvidar|olvidalo|olvidala|olvidame)\b",
+    r"\b(?:borra|borrar|elimina|eliminar|quita|quitar)\s+(?:todo\s+)?lo\s+(?:de|que)\s+(?:mi|mis|te\s+dije|te\s+conte)\b",
+    r"\b(?:sumale|agregale|anadele|ponle|amplia|ampliar)\s+(?:a\s+)?(?:esa|esta|la)\s+(?:regla|preferencia)\b",
+    r"\b(?:cambia|corrige|actualiza|edita|modifica)\s+(?:mi|el)\s+(?:nombre|trato)\b",
+)]
+_RE_CORRECCION_ELIPTICA = re.compile(r"^(?:no|mejor|corrijo|perdon)\b")
+_RE_CORREGIR_ESO = re.compile(r"^(?:corrige|cambia|edita|actualiza|modifica)\s+(?:eso|ese|esa|lo)\b")
+_RE_ABRIR_MEMORIA_AMBIGUA = re.compile(rf"\b(?:abre|abrir|abreme|muestra|mostrar|muestrame|ve a|ir a)\s+(?:\w+\s+){{0,1}}(?:la|el)\s+memoria\b{_RE_NO_ES_DE_MEMORIA}")
+_DESCRIPCION_ACCION = {
+    "navegar_a_url": "abrir una página web", "escribir_y_buscar_web": "buscar en internet", "hacer_clic_web": "hacer clic en una web",
+    "abrir_aplicacion": "abrir una aplicación", "buscar_y_reproducir_youtube": "poner un video", "buscar_mercadolibre": "buscar en Mercado Libre",
+    "crear_o_modificar_archivo": "escribir un archivo", "cerrar_ventana": "cerrar una ventana",
+    "cerrar_ventana_especifica": "cerrar una ventana", "cerrar_grupo_ventanas": "cerrar ventanas", "escribir_texto": "escribir un texto",
+    "presionar_tecla": "pulsar una tecla", "leer_archivo_local": "leer un archivo", "buscar_archivo_en_disco": "buscar un archivo",
+}
+
+def _es_intencion_memoria(comando: str) -> bool:
+    """¿El usuario habla de administrar SU memoria (qué recuerdas, editar/borrar/corregir/ampliar lo guardado)? Es
+    conservador: exige vocabulario propio de la memoria (no basta «borra» o «abre»); ante la duda, False (el turno
+    conserva todas las herramientas)."""
+    n = " ".join(_palabras_normalizadas(_limpiar_frase_usuario(comando)))
+    if not n:
+        return False
+    if any(p.search(n) for p in _PATRONES_MEMORIA):
+        return True
+    if _referente_vigente() and (_RE_CORRECCION_ELIPTICA.match(n) or _RE_CORREGIR_ESO.match(n)):
+        return True   # «no, son Moka y Cokoa» justo después de hablar de un dato de la memoria
+    return False
+
+def _es_apertura_ambigua_memoria(comando: str) -> bool:
+    """«abre la memoria»: puede ser lo que Chronnos recuerda o un programa/pestaña del equipo. Solo es ambigua si no hay
+    ninguna ventana abierta con «memoria» en el título (entonces es evidente a qué se refiere)."""
+    n = " ".join(_palabras_normalizadas(_limpiar_frase_usuario(comando)))
+    if not _RE_ABRIR_MEMORIA_AMBIGUA.search(n):
+        return False
+    return "memoria" not in _sin_tildes(_obtener_resumen_ventanas().lower())
+
+def _herramienta_permitida_en_turno(nombre: str) -> bool:
+    """En un turno de memoria solo se ejecutan herramientas de memoria (y la confirmación de guardado si hay una pendiente)."""
+    if not _modo_memoria_turno:
+        return True
+    return nombre in HERRAMIENTAS_MEMORIA or (nombre == "resolver_confirmacion_cierre" and estado_guardado_pendiente() is not None)
+
+def _preguntar_accion_bloqueada(fc) -> str:
+    """El modelo pidió otra acción en un turno de memoria: no se ejecuta; se deja pendiente y se PREGUNTA (solo el «sí»
+    real del usuario la ejecuta)."""
+    global _accion_bloqueada
+    _accion_bloqueada = {"nombre": fc.name, "args": dict(fc.args) if isinstance(fc.args, dict) else {}, "creado": _reloj_olvido()}
+    print(f"[Modo memoria: se bloquea {fc.name}; se pregunta al usuario]")
+    return (f"Hablabas de mi memoria, así que no ejecuté la acción de "
+            f"{_DESCRIPCION_ACCION.get(fc.name, fc.name.replace('_', ' '))}. ¿Querías que la hiciera? Di sí o no.")
+
+def _enrutar_accion_bloqueada(comando: str) -> str | None:
+    """Respuesta del usuario a «¿querías que la hiciera?». Sí -> se ejecuta SOLO esa acción; no -> se descarta; otra
+    frase (o pasados 60 s) -> se descarta y la frase sigue su camino normal."""
+    global _accion_bloqueada
+    pendiente, _accion_bloqueada = _accion_bloqueada, None
+    if pendiente is None or _reloj_olvido() - pendiente["creado"] > TTL_OLVIDO_S:
+        return None
+    decision = _clasificar_si_no(comando)
+    if decision == "si":
+        resultado, _ = _ejecutar_herramienta_individual(pendiente["nombre"], pendiente["args"])
+        agregar_resultado_herramienta(pendiente["nombre"], resultado, args=pendiente["args"])
+        return resultado
+    if decision == "no":
+        return "De acuerdo, no hago nada."
+    return None
+
+def _herramientas_gemini() -> list:
+    """Herramientas que se ofrecen a Gemini en este turno: todas, o solo las de memoria en un turno de memoria."""
+    if _modo_memoria_turno:
+        solo = [recordar_dato_usuario, listar_memoria, olvidar_hecho, corregir_dato]
+        if estado_guardado_pendiente() is not None:
+            solo.append(_herramienta_resolver_confirmacion_cierre)
+        return solo
+    return [
+        abrir_aplicacion, escribir_texto, presionar_tecla, cerrar_ventana,
+        listar_ventanas_activas, obtener_ventana_activa,
+        cerrar_ventana_especifica, cerrar_grupo_ventanas,
+        _herramienta_resolver_confirmacion_cierre, obtener_especificaciones_hardware,
+        consultar_estado_pc, subir_volumen, bajar_volumen, silenciar_audio, pausar_multimedia,
+        buscar_y_reproducir_youtube, buscar_mercadolibre,
+        navegar_a_url, hacer_clic_web, escribir_y_buscar_web,
+        cerrar_pestanas_secundarias, leer_pagina_actual,
+        buscar_archivo_en_disco, explorar_carpeta, explorar_archivo_comprimido,
+        leer_archivo_local, crear_o_modificar_archivo, comparar_archivos_locales,
+        obtener_fecha_y_hora_actual, obtener_ubicacion_actual, consultar_clima, establecer_temporizador,
+        agendar_evento, consultar_agenda, capturar_pantalla,
+        apagar_chronnos, entrar_en_reposo, recordar_dato_usuario, listar_memoria, olvidar_hecho, corregir_dato
+    ]
+
 def procesar_respuesta(comando):
-    global _frase_usuario_actual, _bloque_memoria_turno
+    global _frase_usuario_actual, _bloque_memoria_turno, _modo_memoria_turno
     _frase_usuario_actual = comando or ""
+    _modo_memoria_turno = False   # el modo memoria dura UN turno (se decide más abajo, antes del LLM)
     _bloque_memoria_turno = ""   # los recuerdos del turno anterior no deben colarse en este (p. ej. ruta de visión)
     # Registrar el turno del usuario en la memoria viva de corto plazo
     agregar_turno_usuario(comando)
+    global _turno_usuario_n
+    _turno_usuario_n += 1
     comando_limpio = comando.lower()
 
     # Caché volátil (12s) para consultas repetitivas de estado inmediato (hora, fecha, clima)
@@ -1493,10 +2195,18 @@ def procesar_respuesta(comando):
         return res_guardado
 
     # Olvido pendiente de confirmación: la respuesta del usuario se clasifica por código, nunca la decide el LLM.
-    res_olvido = _enrutar_olvido_pendiente(comando)
+    res_olvido = _enrutar_dialogo_memoria(comando)
     if res_olvido is not None:
         agregar_turno_asistente(res_olvido)
         return res_olvido
+
+    # Hablar de la memoria no ejecuta otras acciones: el turno solo ofrece herramientas de memoria. «Abre la memoria»
+    # sin ninguna ventana que lo aclare es ambigua: se pregunta en vez de abrir algo.
+    _modo_memoria_turno = _es_intencion_memoria(comando)
+    if not _modo_memoria_turno and _es_apertura_ambigua_memoria(comando):
+        pregunta_memoria = "¿Te refieres a lo que recuerdo de ti o a abrir algo en el equipo?"
+        agregar_turno_asistente(pregunta_memoria)
+        return pregunta_memoria
 
     # «¿Dónde guardaste ese archivo?»: se responde desde el registro, sin LLM (un modelo pequeño llegó a decir
     # «no tengo registro» teniendo el dato en el historial).
@@ -1553,21 +2263,7 @@ def procesar_respuesta(comando):
         configuracion_herramientas = types.GenerateContentConfig(
             system_instruction=prompt_sistema_completo,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            tools=[
-                abrir_aplicacion, escribir_texto, presionar_tecla, cerrar_ventana,
-                listar_ventanas_activas, obtener_ventana_activa,
-                cerrar_ventana_especifica, cerrar_grupo_ventanas,
-                _herramienta_resolver_confirmacion_cierre, obtener_especificaciones_hardware,
-                consultar_estado_pc, subir_volumen, bajar_volumen, silenciar_audio, pausar_multimedia,
-                buscar_y_reproducir_youtube, buscar_mercadolibre,
-                navegar_a_url, hacer_clic_web, escribir_y_buscar_web,
-                cerrar_pestanas_secundarias, leer_pagina_actual,
-                buscar_archivo_en_disco, explorar_carpeta, explorar_archivo_comprimido,
-                leer_archivo_local, crear_o_modificar_archivo, comparar_archivos_locales,
-                obtener_fecha_y_hora_actual, obtener_ubicacion_actual, consultar_clima, establecer_temporizador,
-                agendar_evento, consultar_agenda, capturar_pantalla,
-                apagar_chronnos, entrar_en_reposo, recordar_dato_usuario, listar_memoria, olvidar_hecho
-            ]
+            tools=_herramientas_gemini()
         )
         
     respuesta = None

@@ -103,9 +103,10 @@ _SQL_CONFIANZA_ALTA = "COALESCE(confianza, 'alta') = 'alta'"   # filas antiguas 
 
 MAX_REGLAS = 10
 MAX_PREFERENCIAS = 20
-MAX_CARACTERES_FRASE = 200
+MAX_CARACTERES_FRASE = 200   # preferencias
+MAX_CARACTERES_REGLA = 300   # reglas (decisión del usuario, plan §8): una regla ampliada se acerca enseguida al tope
 MAX_CARACTERES_NOMBRE = 60
-TOPE_BLOQUE_USUARIO = 2300   # caracteres máximos del bloque [USUARIO]+[REGLAS] del prompt
+TOPE_BLOQUE_USUARIO = 3500   # caracteres máximos del bloque [USUARIO]+[REGLAS] del prompt (10 reglas de 300 caben sin sacar las preferencias)
 
 
 def _perfil_por_defecto() -> Dict[str, Any]:
@@ -793,7 +794,7 @@ def recuperar_contexto_relevante(consulta_usuario: str, top_k: int = 3, umbral: 
 
 def _formatear_bloque_usuario(perfil: Dict[str, Any]) -> str:
     """Bloque [USUARIO] + [REGLAS PERMANENTES]: SIEMPRE va en el prompt de todos los proveedores y no depende del RAG ni
-    de embeddings. Las reglas nunca se recortan (máx. 10 de 200 caracteres); las preferencias entran de la más
+    de embeddings. Las reglas nunca se recortan (máx. 10 de 300 caracteres); las preferencias entran de la más
     reciente a la más antigua mientras quepan en TOPE_BLOQUE_USUARIO."""
     identidad = perfil.get("identidad", {}) or {}
     preferencias = perfil.get("preferencias", {}) or {}
@@ -805,6 +806,7 @@ def _formatear_bloque_usuario(perfil: Dict[str, Any]) -> str:
         lineas.append("- Nombre: aún no lo sabes; no lo inventes. Si te lo dice, guárdalo con recordar_dato_usuario.")
     if identidad.get("trato"):
         lineas.append(f"- Trato: {identidad['trato']}")
+    lineas.append("- Habla con él en segunda persona (tú) o por su nombre; nunca lo llames «el usuario».")
     if preferencias.get("navegador"):
         lineas.append(f"- Navegador preferido: {preferencias['navegador']}")
     proyectos = perfil.get("proyectos_activos") or []
@@ -877,6 +879,162 @@ def cobertura_en_texto(contenido: str, texto: str) -> float:
     return sum(r in raices_texto for r in raices) / len(raices)
 
 
+# ----------------------------------------------------------------------------------------------------------------
+# Rama fix/memoria-calidad. Dos utilidades puras (sin E/S, sin LLM):
+#   verificar_contenido_nuevo : valida lo que el modelo dice que el usuario dijo, mirando también el contexto previo
+#   a_segunda_persona / a_tercera_con_nombre : cómo se MUESTRA un hecho antiguo «El usuario ...» (nunca se reescribe en la base)
+# ----------------------------------------------------------------------------------------------------------------
+_NUMEROS_PALABRA_DURA = {"dos": "2", "tres": "3", "cuatro": "4", "cinco": "5", "seis": "6", "siete": "7", "ocho": "8",
+                         "nueve": "9", "diez": "10", "once": "11", "doce": "12", "trece": "13", "catorce": "14",
+                         "quince": "15", "veinte": "20", "treinta": "30", "cuarenta": "40", "cincuenta": "50",
+                         "cien": "100", "mil": "1000"}
+# Raíces de verbos puente («tienes», «llamados», «gusta»...) que no aportan información propia al dato.
+_RAICES_RELLENO = _RAICES_NARRADOR | frozenset({"llam", "gust", "ere", "est", "hab", "son", "fue"})
+_UMBRAL_RESPALDO_CONTENIDO = 0.6
+_FIN_ORACION = _re.compile(r"[.!?\n]\s*$")
+
+
+def _coincide_raiz(a: str, b: str) -> bool:
+    """Dos palabras comparten raíz: mismas 4 primeras letras o, si una es corta (<= 4), las 3 primeras («vivo»/«vives»)."""
+    return a[:4] == b[:4] or (min(len(a), len(b)) <= 4 and a[:3] == b[:3])
+
+
+def _detalles_duros(contenido: str) -> List[str]:
+    """Cifras, números en letra y nombres propios (palabra con mayúscula inicial que no abre oración) del contenido,
+    normalizados y con los números en letra pasados a cifra."""
+    duros: List[str] = []
+    for m in _re.finditer(r"[0-9]+|[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+", contenido or ""):
+        palabra = m.group(0)
+        if palabra.isdigit():
+            duros.append(palabra)
+            continue
+        norm = _normalizar_texto(palabra)
+        if norm in _NUMEROS_PALABRA_DURA:
+            duros.append(_NUMEROS_PALABRA_DURA[norm])
+        elif palabra[0].isupper() and not palabra.isupper():
+            antes = (contenido or "")[:m.start()].rstrip()
+            if antes and not _FIN_ORACION.search(antes):
+                duros.append(norm)
+    return duros
+
+
+def _duros_de_fuentes(fuentes: List[str]) -> set:
+    conjunto = set()
+    for palabra in _normalizar_texto(" ".join(fuentes)).split():
+        conjunto.add(_NUMEROS_PALABRA_DURA.get(palabra, palabra))
+    return conjunto
+
+
+def verificar_contenido_nuevo(contenido: str, fuentes: List[str]) -> Dict[str, Any]:
+    """Valida el texto que el MODELO propone guardar contra lo que el usuario dijo de verdad (`fuentes`: su frase, sus
+    dos turnos anteriores y, si corrige algo, el texto que se corrige). Reglas, en orden:
+      1. Detalles duros al 100 %: toda cifra, número en letra y nombre propio del contenido debe estar en las fuentes.
+      2. Palabras de contenido (raíz, sin verbos puente) con >= 60 % de respaldo.
+      3. Palabras sin respaldo: 0 si el contenido tiene <= 3 palabras de contenido; 1 si tiene entre 4 y 8 (más estricto
+         que «a lo sumo 1» del plan: con 3 palabras un solo invento («de raza») ya es un tercio del dato).
+      4. Longitud: <= 1,5 veces la de las fuentes que lo respaldan (o su longitud + 20 en frases cortas).
+    Devuelve {'ok', 'motivo', 'sin_respaldo'}. El motivo es para el log y las pruebas, no para el usuario."""
+    contenido = " ".join((contenido or "").split())
+    fuentes = [f for f in (fuentes or []) if f]
+    if not contenido:
+        return {"ok": False, "motivo": "contenido vacío", "sin_respaldo": []}
+    if not fuentes:
+        return {"ok": False, "motivo": "sin fuentes del usuario", "sin_respaldo": []}
+
+    duros_fuente = _duros_de_fuentes(fuentes)
+    sin_duros = [d for d in _detalles_duros(contenido) if d not in duros_fuente]
+    if sin_duros:
+        return {"ok": False, "motivo": f"detalle que el usuario no dijo: {', '.join(sin_duros)}", "sin_respaldo": sin_duros}
+
+    palabras_fuente = [p for f in fuentes for p in _normalizar_texto(f).split() if len(p) >= 3]
+    palabras = [p for p in _normalizar_texto(contenido).split() if len(p) >= 4 and _raiz(p) not in _RAICES_RELLENO]
+    if not palabras:
+        todas = _normalizar_texto(contenido).split()
+        ok = bool(todas) and all(p in set(_normalizar_texto(" ".join(fuentes)).split()) for p in todas)
+        return {"ok": ok, "motivo": "" if ok else "palabras sin respaldo", "sin_respaldo": [] if ok else todas}
+    sin_respaldo = [p for p in palabras if not any(_coincide_raiz(p, s) for s in palabras_fuente)]
+    cobertura = 1 - len(sin_respaldo) / len(palabras)
+    permitidas = 0 if len(palabras) <= 3 else (1 if len(palabras) <= 8 else len(palabras))
+    if cobertura < _UMBRAL_RESPALDO_CONTENIDO or (len(palabras) <= 8 and len(sin_respaldo) > permitidas):
+        return {"ok": False, "motivo": f"sin respaldo ({len(sin_respaldo)}/{len(palabras)}): {', '.join(sin_respaldo)}",
+                "sin_respaldo": sin_respaldo}
+
+    respaldan = [f for f in fuentes if any(_coincide_raiz(p, s) for p in palabras for s in _normalizar_texto(f).split() if len(s) >= 3)]
+    largo_fuentes = sum(len(f) for f in respaldan)
+    if len(contenido) > max(1.5 * largo_fuentes, largo_fuentes + 20):
+        return {"ok": False, "motivo": f"más largo que lo que lo respalda ({len(contenido)} > {largo_fuentes})",
+                "sin_respaldo": sin_respaldo}
+    return {"ok": True, "motivo": "", "sin_respaldo": sin_respaldo}
+
+
+# Verbos de 3.ª persona -> 2.ª persona (con «se»/«le» en los reflexivos y de gusto). Cerrada a propósito: lo que no
+# esté aquí NO se conjuga (así nunca sale una frase mal conjugada).
+_VERBOS_2P = {
+    "tiene": "tienes", "tenía": "tenías", "es": "eres", "era": "eras", "está": "estás", "estaba": "estabas",
+    "vive": "vives", "vivía": "vivías", "trabaja": "trabajas", "trabajaba": "trabajabas", "estudia": "estudias",
+    "estudiaba": "estudiabas", "prefiere": "prefieres", "quiere": "quieres", "usa": "usas", "juega": "juegas",
+    "necesita": "necesitas", "practica": "practicas", "toca": "tocas", "ve": "ves", "come": "comes", "bebe": "bebes",
+    "hace": "haces", "sabe": "sabes", "puede": "puedes", "suele": "sueles", "odia": "odias", "ama": "amas",
+    "adora": "adoras", "desea": "deseas", "planea": "planeas", "nació": "naciste", "sueña": "sueñas",
+    "se llama": "te llamas", "se dedica": "te dedicas", "se mudó": "te mudaste", "se encuentra": "te encuentras",
+    "se interesa": "te interesas", "se siente": "te sientes", "se levanta": "te levantas", "se acuesta": "te acuestas",
+    "le gusta": "te gusta", "le gustan": "te gustan", "le encanta": "te encanta", "le encantan": "te encantan",
+    "le interesa": "te interesa", "le molesta": "te molesta", "le apasiona": "te apasiona", "le preocupa": "te preocupa",
+}
+_VERBOS_2P_SIN_TILDE = {_normalizar_texto(k): v for k, v in _VERBOS_2P.items()}
+_CONJ_SUBORDINADA = _re.compile(r"\b(mientras|cuando|porque|aunque|donde|pues|apenas)\b", _re.IGNORECASE)
+_RE_SUJETO_USUARIO = _re.compile(
+    r"^\s*(?:(?P<al>al)|(?:el|la))\s+usuari[oa]\s+(?P<neg>no\s+)?(?P<adv>(?:también|tambien|siempre|nunca|ya|actualmente|todavía)\s+)?"
+    r"(?P<verbo>(?:se\s+|le\s+)?\w+)(?P<resto>.*)$", _re.IGNORECASE | _re.DOTALL)
+
+
+def _mayuscula_inicial(texto: str) -> str:
+    return texto[:1].upper() + texto[1:] if texto else texto
+
+
+def a_segunda_persona(texto: str, nombre: str = "") -> str:
+    """Muestra un hecho antiguo «El usuario tiene...» como «Tienes...». SOLO para mostrar: nunca se guarda así.
+    Verbo no cubierto por la tabla (o frase con subordinadas que no se pueden conjugar con seguridad): no se conjuga;
+    con `nombre` queda «<nombre> <resto>» y sin nombre «Sobre ti: <resto>»."""
+    original = (texto or "").strip()
+    if not original or not _re.search(r"\busuari[oa]\b", original, _re.IGNORECASE):
+        return original
+    m = _RE_SUJETO_USUARIO.match(original)
+    if m:
+        resto = m.group("resto")
+        verbo = _re.sub(r"\s+", " ", m.group("verbo").lower())
+        conj = _VERBOS_2P.get(verbo) or _VERBOS_2P_SIN_TILDE.get(_normalizar_texto(verbo))
+        # «Al usuario le gusta» solo es válido con «le + verbo»; «el usuario le gusta» no es una frase real.
+        valido = conj is not None and (bool(m.group("al")) == verbo.startswith("le "))
+        if valido and not _CONJ_SUBORDINADA.search(resto):
+            frase = f"{(m.group('neg') or '')}{(m.group('adv') or '')}{conj}{resto}"
+            return _mayuscula_inicial(_re.sub(r"\s+", " ", frase).strip())
+        cuerpo = f"{(m.group('neg') or '')}{(m.group('adv') or '')}{m.group('verbo')}{resto}"
+        cuerpo = _re.sub(r"\s+", " ", cuerpo).strip()
+        return f"{nombre} {cuerpo}".strip() if nombre else f"Sobre ti: {cuerpo}"
+    # El usuario aparece dentro de la frase («El perro del usuario...»): se sustituye sin conjugar nada.
+    salida = _re.sub(r"\bdel usuari[oa]\b", "tuyo", original, flags=_re.IGNORECASE)
+    salida = _re.sub(r"\bal usuari[oa]\b", "a ti", salida, flags=_re.IGNORECASE)
+    salida = _re.sub(r"\b(?:el|la) usuari[oa]\b", "tú", salida, flags=_re.IGNORECASE)
+    return _mayuscula_inicial(_re.sub(r"\busuari[oa]\b", "tú", salida, flags=_re.IGNORECASE))
+
+
+def a_tercera_con_nombre(texto: str, nombre: str) -> str:
+    """Para el prompt: «El usuario tiene...» -> «<Nombre> tiene...» (3.ª persona, no hace falta conjugar). Sin nombre
+    usa la 2.ª persona de a_segunda_persona."""
+    nombre = (nombre or "").strip()
+    original = (texto or "").strip()
+    if not nombre:
+        return a_segunda_persona(original)
+    if not _re.search(r"\busuari[oa]\b", original, _re.IGNORECASE):
+        return original
+    salida = _re.sub(r"^\s*al usuari[oa]\b", f"A {nombre}", original, flags=_re.IGNORECASE)
+    salida = _re.sub(r"\bal usuari[oa]\b", f"a {nombre}", salida, flags=_re.IGNORECASE)
+    salida = _re.sub(r"\bdel usuari[oa]\b", f"de {nombre}", salida, flags=_re.IGNORECASE)
+    salida = _re.sub(r"\b(?:el|la) usuari[oa]\b", nombre, salida, flags=_re.IGNORECASE)
+    return _mayuscula_inicial(_re.sub(r"\busuari[oa]\b", nombre, salida, flags=_re.IGNORECASE))
+
+
 def _agregar_frase(lista: List[Dict[str, Any]], texto: str, campo_fecha: str) -> Dict[str, Any]:
     nuevo_id = max([int(x.get("id", 0)) for x in lista if isinstance(x, dict)] or [0]) + 1
     item = {"id": nuevo_id, "texto": texto, campo_fecha: datetime.now().isoformat()}
@@ -903,25 +1061,27 @@ def recordar_dato(tipo: str, texto: str) -> Dict[str, Any]:
         return {"ok": True, "mensaje": (f"Listo, a partir de ahora sé que te llamas {texto}." if tipo == "nombre"
                                         else f"Listo, te trataré de {texto}.")}
     if tipo in ("regla", "preferencia"):
-        if len(texto) > MAX_CARACTERES_FRASE:
-            return {"ok": False, "mensaje": f"No lo guardé: la frase es muy larga (máximo {MAX_CARACTERES_FRASE} caracteres). Dímela más corta."}
         es_regla = tipo == "regla"
+        limite_caracteres = MAX_CARACTERES_REGLA if es_regla else MAX_CARACTERES_FRASE
+        if len(texto) > limite_caracteres:
+            return {"ok": False, "mensaje": f"No lo guardé: la frase es muy larga (máximo {limite_caracteres} caracteres). Dímela más corta."}
 
-        def _agregar(perfil: Dict[str, Any]) -> str:
+        def _agregar(perfil: Dict[str, Any]):
             lista = perfil["reglas_permanentes"] if es_regla else perfil["preferencias"]["personales"]
             if any(_normalizar_texto(x.get("texto", "")) == _normalizar_texto(texto) for x in lista if isinstance(x, dict)):
                 return "duplicada"
             if len(lista) >= (MAX_REGLAS if es_regla else MAX_PREFERENCIAS):
                 return "tope"
             _agregar_frase(lista, texto, "creada_en" if es_regla else "creado_en")
-            return "ok"
+            return len(lista)   # su número en la lista (el mismo que dice listar_memoria)
         estado = _modificar_perfil(_agregar)
         if estado == "duplicada":
             return {"ok": True, "mensaje": f"Ya tenía guardada {'esa regla' if es_regla else 'esa preferencia'}."}
         if estado == "tope":
             return {"ok": False, "mensaje": (f"No lo guardé: ya tienes {MAX_REGLAS} reglas permanentes, que es el máximo. Pídeme olvidar alguna antes de añadir otra."
                                              if es_regla else f"No lo guardé: ya tienes {MAX_PREFERENCIAS} preferencias guardadas. Pídeme olvidar alguna antes.")}
-        return {"ok": True, "mensaje": f"Listo, guardé {'la regla' if es_regla else 'tu preferencia'}: {texto}."}
+        # Confirmación CORTA: la regla entera se oye con «léeme mis reglas» (antes se leía de nuevo en voz alta).
+        return {"ok": True, "mensaje": f"Listo, guardé {'la regla' if es_regla else 'tu preferencia'} número {estado}.", "numero": estado}
     if tipo == "dato":
         if len(texto) > 400:
             return {"ok": False, "mensaje": "No lo guardé: el dato es demasiado largo."}
@@ -1059,7 +1219,7 @@ def _borrar_hecho_con_evidencia(id_hecho: int) -> Optional[tuple]:
     return descifrar_texto(fila["contenido"]), (descifrar_texto(fila["evidencia"]) if fila["evidencia"] else None)
 
 
-def olvidar_elemento(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:
+def _olvidar_sin_aplicar(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:
     """Borra de verdad un elemento ya CONFIRMADO por el usuario. `tipo`: regla | preferencia | hecho | nombre | trato.
     Reglas, preferencias y hechos pasan además a la lista de olvidos (texto completo) para que el historial no los
     vuelva a traer. Devuelve {'ok': bool, 'texto': str}."""
@@ -1097,17 +1257,160 @@ def olvidar_elemento(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:
         return {"ok": False, "texto": ""}
     if texto is None:
         return {"ok": False, "texto": ""}
-    aplicar_olvidos()
     return {"ok": True, "texto": texto}
+
+
+def actualizar_hecho(id_hecho: int, contenido: str, evidencia: Optional[str] = None) -> Optional[tuple]:
+    """Reemplaza EN EL SITIO el texto de un hecho (mismo id e importancia): contenido y evidencia cifrados, nuevo
+    embedding, confianza 'alta' y su fila FTS5 re-sincronizada. Devuelve (contenido_anterior, evidencia_anterior) ya
+    descifrados, o None si el hecho no existe."""
+    _inicializar_almacen()
+    inicializar_seguridad()
+    vec = _calcular_embedding(contenido)
+    with _db_lock:
+        conn = _obtener_conexion_db()
+        try:
+            fila = conn.execute("SELECT contenido, evidencia FROM hechos_cognitivos WHERE id_hecho = ? AND activo = 1;",
+                                (int(id_hecho),)).fetchone()
+            if fila is None:
+                return None
+            with conn:
+                conn.execute(
+                    "UPDATE hechos_cognitivos SET contenido = ?, embedding = ?, confianza = 'alta', ultimo_acceso = ?, "
+                    "evidencia = COALESCE(?, evidencia) WHERE id_hecho = ?;",
+                    (cifrar_texto(contenido), vec.tobytes(), datetime.now().isoformat(),
+                     cifrar_texto(evidencia) if evidencia else None, int(id_hecho)))
+        finally:
+            conn.close()
+    with _fts5_lock:
+        if _fts5_conn is not None:
+            _fts5_conn.execute("DELETE FROM indice_fts WHERE fuente = 'hecho' AND doc_id = ?;", (str(int(id_hecho)),))
+            _fts5_conn.execute("INSERT INTO indice_fts (doc_id, fuente, contenido) VALUES (?, 'hecho', ?);",
+                               (str(int(id_hecho)), contenido))
+            _fts5_conn.commit()
+    return descifrar_texto(fila["contenido"]), (descifrar_texto(fila["evidencia"]) if fila["evidencia"] else None)
+
+
+def _quitar_olvido_en(perfil: Dict[str, Any], texto: str) -> None:
+    """Quita un texto de la lista de olvidos (al deshacer una corrección, el texto anterior vuelve a ser legítimo)."""
+    norm = _normalizar_texto(texto)
+    perfil["olvidos"] = [o for o in (perfil.get("olvidos") or [])
+                         if not (isinstance(o, dict) and _normalizar_texto(o.get("texto", "")) == norm)]
+
+
+def corregir_elemento(tipo: str, id_elemento: Any, texto_nuevo: str, evidencia: Optional[str] = None,
+                      restaurando: bool = False) -> Dict[str, Any]:
+    """Cambia EN EL SITIO un elemento ya existente (mismo id). `tipo`: nombre | trato | regla | preferencia | hecho.
+    El texto viejo pasa a la lista de olvidos (completo) para que el historial no resucite el dato equivocado; con
+    `restaurando=True` (deshacer) el texto nuevo sale de esa lista. Devuelve {'ok', 'anterior', 'mensaje'}."""
+    tipo = (tipo or "").strip().lower()
+    texto = " ".join((texto_nuevo or "").split())
+    fallo = lambda m: {"ok": False, "anterior": "", "evidencia_anterior": None, "mensaje": m}   # noqa: E731
+    if not texto:
+        return fallo("No cambié nada: no recibí el texto nuevo.")
+    if tipo in ("nombre", "trato"):
+        if len(texto) > MAX_CARACTERES_NOMBRE:
+            return fallo(f"No cambié nada: el {tipo} es demasiado largo.")
+
+        def _poner(perfil: Dict[str, Any]) -> str:
+            anterior = perfil["identidad"].get(tipo, "")
+            perfil["identidad"][tipo] = texto
+            perfil["_origen"][f"identidad.{tipo}"] = "usuario"
+            return anterior
+        anterior = _modificar_perfil(_poner)
+    elif tipo in ("regla", "preferencia"):
+        limite = MAX_CARACTERES_REGLA if tipo == "regla" else MAX_CARACTERES_FRASE
+        if len(texto) > limite:
+            return fallo(f"No cambié nada: quedaría de más de {limite} caracteres.")
+
+        def _reemplazar(perfil: Dict[str, Any]) -> Optional[str]:
+            lista = perfil["reglas_permanentes"] if tipo == "regla" else perfil["preferencias"]["personales"]
+            item = next((x for x in lista if isinstance(x, dict) and str(x.get("id")) == str(id_elemento)), None)
+            if item is None:
+                return None
+            anterior_ = item.get("texto", "")
+            item["texto"] = texto
+            item["modificada_en"] = datetime.now().isoformat()
+            if restaurando:
+                _quitar_olvido_en(perfil, texto)
+            return anterior_
+        anterior = _modificar_perfil(_reemplazar)
+        if anterior is None:
+            return fallo("No cambié nada: eso ya no estaba en mi memoria.")
+    elif tipo == "hecho":
+        if len(texto) > 400:
+            return fallo("No cambié nada: el dato es demasiado largo.")
+        previo = actualizar_hecho(int(id_elemento), texto, evidencia)
+        if previo is None:
+            return fallo("No cambié nada: eso ya no estaba en mi memoria.")
+        anterior = previo[0]
+        viejos = [t for t in previo if t]
+        if viejos or restaurando:
+            def _anotar(perfil: Dict[str, Any]) -> None:
+                for t in viejos:
+                    _agregar_olvido_en(perfil, t)
+                if restaurando:   # lo que se restaura (texto y su evidencia original) vuelve a ser legítimo
+                    _quitar_olvido_en(perfil, texto)
+                    if evidencia:
+                        _quitar_olvido_en(perfil, evidencia)
+            _modificar_perfil(_anotar)
+        aplicar_olvidos()
+        return {"ok": True, "anterior": anterior, "evidencia_anterior": previo[1], "mensaje": ""}
+    else:
+        return fallo("No cambié nada: ese tipo de dato no se puede corregir.")
+    if anterior:
+        _modificar_perfil(lambda perfil: _agregar_olvido_en(perfil, anterior))
+    aplicar_olvidos()
+    return {"ok": True, "anterior": anterior or "", "evidencia_anterior": None, "mensaje": ""}
+
+
+def olvidar_elemento(tipo: str, id_elemento: Any = None) -> Dict[str, Any]:
+    """Borra de verdad un elemento ya CONFIRMADO por el usuario (ver _olvidar_sin_aplicar) y oculta del historial los
+    turnos que contenían su texto completo. Devuelve {'ok': bool, 'texto': str}."""
+    resultado = _olvidar_sin_aplicar(tipo, id_elemento)
+    if resultado["ok"]:
+        aplicar_olvidos()
+    return resultado
+
+
+def olvidar_elementos(elementos: List[tuple]) -> Dict[str, Any]:
+    """Borra varios elementos ya CONFIRMADOS por el usuario con UNA sola confirmación y UNA sola pasada de
+    aplicar_olvidos() (recorrer el índice una vez, no una por elemento). `elementos`: [(tipo, id), ...].
+    Devuelve {'ok': bool (se borró alguno), 'borrados': int, 'no_encontrados': int, 'textos': [str]}."""
+    textos: List[str] = []
+    no_encontrados = 0
+    for tipo, id_elemento in elementos:
+        res = _olvidar_sin_aplicar(tipo, id_elemento)
+        if res["ok"]:
+            textos.append(res["texto"])
+        else:
+            no_encontrados += 1
+    if textos:
+        aplicar_olvidos()
+    return {"ok": bool(textos), "borrados": len(textos), "no_encontrados": no_encontrados, "textos": textos}
+
+
+def _nombre_del_usuario() -> str:
+    """Nombre guardado en el perfil ('' si no se sabe o el perfil no se puede leer: nunca rompe el prompt)."""
+    try:
+        return str((cargar_perfil().get("identidad") or {}).get("nombre") or "").strip()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as e:
+        print(f"[RAG_MEMORIA] No se pudo leer el nombre para el bloque de recuerdos: {type(e).__name__}: {e}")
+        return ""
 
 
 def _bloque_recuerdos(recuerdos: List[Dict[str, Any]]) -> str:
     if not recuerdos:
         return ""
     lineas = []
+    nombre = _nombre_del_usuario() if any(r.get("fuente", "hecho") == "hecho" for r in recuerdos) else ""
     for r in recuerdos:
-        etiqueta = "[Hecho]" if r.get("fuente", "hecho") == "hecho" else "[Historial]"
-        lineas.append(f"- {etiqueta} {r['contenido']}")
+        es_hecho = r.get("fuente", "hecho") == "hecho"
+        etiqueta = "[Hecho]" if es_hecho else "[Historial]"
+        # Los hechos antiguos dicen «El usuario ...»: al MOSTRARLOS (no en la base) se traducen. Con nombre, 3.ª persona
+        # («Benjamin tiene...»); sin nombre, 2.ª («Tienes...»).
+        contenido = a_tercera_con_nombre(r["contenido"], nombre) if es_hecho else r["contenido"]
+        lineas.append(f"- {etiqueta} {contenido}")
     return "[MEMORIA RELEVANTE (RAG)]:\n" + "\n".join(lineas)
 
 
@@ -1164,7 +1467,7 @@ PLANTILLA_CONSOLIDACION = (
     "4. Si no hay nada duradero, devuelve las listas vacías y los campos en null.\n"
     "Formato exacto:\n"
     '{"perfil_updates": {"identidad.nombre": null, "preferencias.temas_interes": null}, '
-    '"hechos": [{"contenido": "hecho atómico en tercera persona", "categoria": "episodica|semantica|procedimental", '
+    '"hechos": [{"contenido": "hecho atómico en segunda persona, dirigido al usuario (ej.: Tienes dos gatos: Moka y Cokoa)", "categoria": "episodica|semantica|procedimental", '
     '"importancia": 3, "evidencia": "cita literal del usuario", "confianza": "alta|baja"}]}\n\n'
     "CONVERSACIÓN:\n"
 )

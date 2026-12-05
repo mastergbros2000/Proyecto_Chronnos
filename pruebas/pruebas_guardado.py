@@ -146,7 +146,9 @@ def _cargar_funciones_cerebro() -> dict:
               "_AFIRMACIONES_ACCION", "_RE_PREGUNTA_GUARDADO", "_RE_CONSULTA_PASADA",
               "_ULTIMA_ACCION_RUTA", "_RE_DONDE_GUARDASTE", "_responder_donde_guardaste",
               "_registrar_turno_conversacional",   # usado por _verificar_stream (historial + cola de consolidación)
-              "HERRAMIENTAS_MEMORIA", "_RESPALDO_RECORDAR", "_RESPALDO_OLVIDAR"}   # usados por _ejecutar_react / _AFIRMACIONES_ACCION
+              "HERRAMIENTAS_MEMORIA", "_RESPALDO_RECORDAR", "_RESPALDO_OLVIDAR",
+              "_invalidar_referente", "_RESPALDO_CORREGIR",
+              "_modo_memoria_turno", "_herramienta_permitida_en_turno", "_preguntar_accion_bloqueada"}   # usados por _ejecutar_react / _AFIRMACIONES_ACCION
     from PIL import Image   # solo para evaluar la anotación de _ejecutar_herramienta_individual
     ns = {"re": re, "unicodedata": unicodedata, "Image": Image, "_frase_usuario_actual": "", "json": json,
           "notificar_actividad": lambda texto="": None}   # la cola de consolidación no se prueba aquí
@@ -884,7 +886,8 @@ def _nivel1_ruta_inventada(filas: list[dict], cs, ns: dict, k: int) -> int:
                     [a.arg for a in wrapper.args.args] == ["accion"], str([a.arg for a in wrapper.args.args])))
     linea_json = next(l for l in src.splitlines() if '"name": "resolver_confirmacion_cierre"' in l)
     pruebas.append(("esquema JSON (OpenAI/SambaNova/...): sin 'ruta_guardado'", "ruta_guardado" not in linea_json, ""))
-    tools = src[src.index("tools=["):src.index("tools=[") + 900]
+    # La lista de Gemini vive en _herramientas_gemini() (rama fix/memoria-calidad: un turno de memoria ofrece solo un subconjunto).
+    tools = src[src.index("def _herramientas_gemini"):src.index("def procesar_respuesta")]
     pruebas.append(("lista de herramientas de Gemini usa la versión sin ruta",
                     "_herramienta_resolver_confirmacion_cierre" in tools and " resolver_confirmacion_cierre," not in tools, ""))
 

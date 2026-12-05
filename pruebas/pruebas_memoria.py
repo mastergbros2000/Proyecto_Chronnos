@@ -541,9 +541,10 @@ def pruebas_recordar_literal(env: Entorno):
     with _Frase("Chronnos, cada vez que te pida música, ábrela en YouTube") as c:
         r = c.recordar_dato_usuario("regla", "x")
     prueba("regla repetida: no se duplica", r.startswith("Ya tenía") and len(rag.cargar_perfil()["reglas_permanentes"]) == 1, r)
-    with _Frase("cada vez que " + "te pida algo muy largo " * 12) as c:
+    # Decisión del usuario (rama fix/memoria-calidad, plan §8): el tope de una regla sube de 200 a 300 caracteres.
+    with _Frase("cada vez que " + "te pida algo muy largo " * 16) as c:
         r = c.recordar_dato_usuario("regla", "x")
-    prueba(f"regla de más de {rag.MAX_CARACTERES_FRASE} caracteres: no se guarda y se pide más corta",
+    prueba(f"regla de más de {rag.MAX_CARACTERES_REGLA} caracteres: no se guarda y se pide más corta",
            r.startswith("No lo guardé") and "corta" in r, r[:60])
     for i in range(2, rag.MAX_REGLAS + 1):
         rag.recordar_dato("regla", f"regla de prueba número {i} con texto distinto")
@@ -706,7 +707,7 @@ def pruebas_listar(env: Entorno):
     texto = c.listar_memoria()
     prueba("listar_memoria dice nombre, reglas, preferencias y datos, NUMERADOS para poder olvidarlos",
            all(s in texto for s in ("Te llamas Benjamín", "Regla 1: cada vez que te pida música", "regla 2: de ahora en adelante",
-                                    "Preferencia 1: me gusta", "Dato 1: El usuario tiene un perro llamado Rocky", "olvida la regla 1")),
+                                    "Preferencia 1: me gusta", "Dato 1: Tienes un perro llamado Rocky", "olvida la regla 1")),
            texto[:70])
     prueba("listar_memoria no usa símbolos que el TTS leería (sin markdown ni viñetas)", not re.search(r"[*#`•]|^\s*-", texto), "")
 
