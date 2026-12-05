@@ -488,8 +488,10 @@ _RE_REFERENCIA_NUMERO = re.compile(
 _PALABRAS_DE_ORDEN_OLVIDO = {"olvida", "olvidar", "olvidalo", "olvidala", "olvides", "borra", "borrar", "borralo", "elimina",
                              "eliminar", "quita", "quitar", "regla", "preferencia", "dato", "hecho", "recuerdo", "memoria",
                              "corrige", "corregir", "cambia", "cambiar", "actualiza", "edita", "amplia", "ampliar", "suma", "sumale"}
-_SI_OLVIDO = {"si", "claro", "confirmo", "dale", "hazlo", "olvidalo", "olvidala", "borralo", "borrala", "adelante",
+_SI_OLVIDO = {"si", "claro", "confirmo", "dale", "hazlo", "olvidalo", "olvidala", "olvidalos", "olvidalas", "borralo", "borrala",
+              "borralos", "borralas", "eliminalo", "eliminala", "eliminalos", "eliminalas", "adelante",
               "exacto", "correcto", "ok", "vale", "afirmativo"}
+MSG_NO_ESCUCHE = "No te escuché. ¿Sí o no?"
 _NO_OLVIDO = {"no", "cancela", "cancelar", "cancelalo", "dejalo", "dejala", "espera", "nunca", "nada"}
 
 def _clasificar_si_no(texto: str) -> str | None:
@@ -554,9 +556,16 @@ def _enrutar_confirmacion_olvido(comando: str) -> str | None:
     if decision == "si":
         autorizar_olvido_por_usuario()   # única fuente de autorización: la frase real del usuario
         return _ejecutar_olvido_autorizado()
-    _olvido_pendiente = None
     if decision == "no":
+        _olvido_pendiente = None
         return "De acuerdo, no los olvido." if pendiente.get("elementos") else "De acuerdo, no lo olvido."
+    if len(_palabras_normalizadas(_limpiar_frase_usuario(comando))) <= 2 and not pendiente.get("reintento"):
+        # Frase de 1-2 palabras que no es sí ni no (típico del reconocimiento de voz mal oído): se repregunta UNA vez, con el
+        # mismo pendiente y su TTL original. Una frase larga es otra orden: cancela y sigue su camino.
+        pendiente["reintento"] = True
+        _olvido_pendiente = pendiente
+        return MSG_NO_ESCUCHE
+    _olvido_pendiente = None
     print("[Memoria: la respuesta no fue sí ni no; se cancela el olvido pendiente]")
     return None
 
