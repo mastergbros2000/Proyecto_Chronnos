@@ -758,9 +758,11 @@ def _tema_util_olvido(palabras) -> list[str]:
     return [p for p in palabras if p not in _PALABRAS_DE_ORDEN_OLVIDO and p not in _PALABRAS_GENERICAS_TEMA
             and p not in ("reglas", "preferencias", "datos", "hechos")]
 
-_RE_TODOS_CATEGORIA = re.compile(r"\b(?:todos|todas|toda|todo)\s+(?:(?:los|las|mis|tus|sus)\s+)?(regla|preferencia|dato|hecho)s?\b")
+# Categoría con o sin «todos/todas» y con o sin artículo, singular o plural: «todas las preferencias», «las preferencias»,
+# «la preferencia», «los datos». Números («regla 2») y temas («reglas de mis gatos») no entran: sobra una palabra.
+_RE_TODOS_CATEGORIA = re.compile(r"\b(?:(?:todos|todas|toda|todo)\s+)?(?:(?:los|las|el|la|mis|tus|sus)\s+)?(regla|preferencia|dato|hecho)s?\b")
 _RELLENO_TODOS_CATEGORIA = frozenset({"los", "las", "mis", "tus", "el", "la", "de", "que", "me", "te", "por", "favor", "quiero",
-                                      "puedes", "podrias", "necesito", "quisiera", "ahora", "chronnos", "oye", "gracias", "y"})
+                                      "puedes", "podrias", "necesito", "quisiera", "ahora", "chronnos", "oye", "gracias", "y", "ya", "pues", "entonces", "bien"})
 _NOMBRE_CATEGORIA = {"regla": ("reglas", "regla"), "preferencia": ("preferencias", "preferencia"), "hecho": ("datos", "dato")}
 
 def _resolver_todos_de_categoria(referencia: str) -> tuple[list, str] | None:
@@ -1032,10 +1034,19 @@ def olvidar_hecho(referencia: str) -> str:
     try:
         multiple = bool(_PALABRAS_TODO & set(_palabras_normalizadas(ref)))
         lista = _resolver_lista_numeros(ref)
+        # Categoría entera dicha sin «todas» (el modelo a veces pasa solo «preferencias»): se mira también la frase real.
+        categoria = None
+        if lista is None and not _RE_REFERENCIA_NUMERO.search(_sin_tildes(ref.lower())):
+            categoria = _resolver_todos_de_categoria(ref)
+            if categoria is None:
+                categoria = _resolver_todos_de_categoria(_frase_usuario_actual)
         if lista is None and _RE_REFERENCIA_NUMERO.search(_sin_tildes(ref.lower())):
             lista = _resolver_lista_numeros(_limpiar_frase_usuario(_frase_usuario_actual))   # el modelo pasó solo el primero
         if lista is not None:
             candidatos, mensaje = lista
+            claro = len(candidatos) >= 1
+        elif categoria is not None:
+            candidatos, mensaje = categoria
             claro = len(candidatos) >= 1
         elif multiple:
             candidatos, mensaje = _resolver_multiples(ref)

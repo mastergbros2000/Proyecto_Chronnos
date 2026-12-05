@@ -580,7 +580,31 @@ def pruebas_olvidar_categoria(env: Entorno):
         r = c._enrutar_dialogo_memoria("no")
         prueba("Q-cat-07 «no» no borra ninguna regla", r == "De acuerdo, no los olvido." and len(rag.cargar_perfil()["reglas_permanentes"]) == 2, r)
 
+        # Q-cat-08..: reconocimiento de categorías (singular/plural, con y sin «todas», con artículo), con una frase real de usuario
+        rag.recordar_dato("preferencia", "me gusta el te verde")   # (la prueba 05 la pudo dejar en pendiente; se repone si hace falta)
+        frases = ["Borra todas las preferencias", "Ya borra todas las preferencia", "borra las preferencias", "olvida la preferencia",
+                  "borra los datos", "elimina todo el dato", "borra todas las reglas", "borra la regla", "olvida el hecho"]
+        fallos = []
+        for f in frases:
+            c._olvido_pendiente = None
+            c._frase_usuario_actual = f
+            r = c.olvidar_hecho(f)
+            if MSG_TEMA in r:
+                fallos.append(f)
+        prueba("Q-cat-08 ninguna forma de nombrar una categoría pregunta «¿Sobre qué tema…?»", not fallos, str(fallos))
+        c._olvido_pendiente = None
+        c._frase_usuario_actual = "Ya borra todas las preferencia"
+        r = c.olvidar_hecho("preferencias")   # el modelo pasó solo la palabra suelta
+        prueba("Q-cat-09 referencia suelta «preferencias»: es la categoría y pide confirmación",
+               "olvide" in r.lower() and (c._olvido_pendiente or {}).get("tipo") in ("preferencia", "multiple"), r[:80])
+        c._olvido_pendiente = None
+        c._frase_usuario_actual = "borra las preferencias de mis gatos"
+        r = c.olvidar_hecho("las preferencias de mis gatos")
+        prueba("Q-cat-10 con un tema («de mis gatos») NO es la categoría completa", (c._olvido_pendiente or {}).get("tipo") != "multiple"
+               or all("gatos" in x[2].lower() for x in c._olvido_pendiente["elementos"]), r[:80])
 
+
+MSG_TEMA = "¿Sobre qué tema quieres que olvide?"
 REGLAS_DISTINTAS = ("saluda siempre con entusiasmo", "responde las cuentas en euros", "evita mencionar la politica",
                     "resume los correos largos", "habla despacio por las noches")
 
