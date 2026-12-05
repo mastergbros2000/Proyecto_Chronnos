@@ -616,6 +616,46 @@ def pruebas_olvidar_lista_numeros(env: Entorno):
 
 
 @con_entorno
+def pruebas_numeracion_estable(env: Entorno):
+    poblar_gatos(env, n_gatos=2)
+    textos = _poblar_reglas(5)
+    llamadas = _contar_aplicar_olvidos(env)
+    with Dialogo() as d:
+        c = d.c
+        r = c.olvidar_hecho("regla 1, 3 y 5")
+        elegidos = [x[2] for x in c._olvido_pendiente["elementos"]]
+        prueba("Q-est-01 «regla 1, 3 y 5» resuelve contra la MISMA lista: son las reglas 1, 3 y 5 originales (no renumeradas)",
+               elegidos == [textos[0], textos[2], textos[4]], str(elegidos)[:90])
+        c._enrutar_dialogo_memoria("sí")
+        resto = [x["texto"] for x in rag.cargar_perfil()["reglas_permanentes"]]
+        prueba("Q-est-02 tras borrar quedan exactamente la 2 y la 4 y fue una sola pasada", resto == [textos[1], textos[3]] and len(llamadas) == 1, str(resto)[:80])
+
+    textos = _poblar_reglas(5)
+    textos = [r["texto"] for r in rag.cargar_perfil()["reglas_permanentes"]]
+    with Dialogo() as d:
+        c = d.c
+        c.olvidar_hecho("lo de la politica y los correos")   # varios candidatos -> pregunta cuál (lista dicha, fija)
+        dichos = [x[2] for x in (c._dialogo_eleccion or {"candidatos": []})["candidatos"]]
+        if len(dichos) >= 2:
+            rag.olvidar_elemento(*c._dialogo_eleccion["candidatos"][0][:2])   # la memoria cambia mientras el usuario piensa
+            r = c._enrutar_dialogo_memoria("uno, dos")
+            prueba("Q-est-03 en una elección «uno, dos» se resuelve contra la lista que el usuario OYÓ, aunque la memoria cambie",
+                   [x[2] for x in c._olvido_pendiente["elementos"]] == dichos[:2], r[:80])
+        else:
+            prueba("Q-est-03 (preparación) la frase produjo varios candidatos", False, str(dichos))
+    with Dialogo() as d:
+        c = d.c
+        c.olvidar_hecho("lo de mis gatos")
+        n = len(c._dialogo_eleccion["candidatos"])
+        for frase in ("1, 2", "uno, dos", "el uno y el dos", "1 y 2"):
+            c._dialogo_eleccion = {"accion": "olvidar", "candidatos": c._candidatos_memoria(rag.listar_memoria())[:3], "texto_nuevo": None,
+                                   "modo": None, "creado": d.reloj()}
+            r = c._enrutar_dialogo_memoria(frase)
+            prueba(f"Q-est-04 elección «{frase}»: una confirmación con 2 elementos", r is not None and "2 cosas" in r, str(r)[:60])
+        c._olvido_pendiente = None
+
+
+@con_entorno
 def pruebas_olvidar_tope_y_evidencia(env: Entorno):
     env._poner(rag, "_calcular_embedding", embedding_falso)
     rag._inicializar_almacen()
@@ -1278,7 +1318,7 @@ def main():
     for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona,
               pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente,
               pruebas_olvidar_varios, pruebas_olvidar_categoria, pruebas_olvidar_lista_numeros,
-              pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
+              pruebas_numeracion_estable, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
               pruebas_corregir_dato, pruebas_corregir_tipos, pruebas_corregir_desambiguar,
               pruebas_corregir_referente_y_registro, pruebas_reglas_limpias, pruebas_reglas_ampliar_y_tope, pruebas_deshacer,
               pruebas_sin_el_usuario, pruebas_modo_memoria_clasificador, pruebas_modo_memoria_herramientas,
