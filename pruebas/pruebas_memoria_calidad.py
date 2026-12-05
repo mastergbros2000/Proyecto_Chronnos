@@ -525,6 +525,52 @@ def pruebas_olvidar_varios(env: Entorno):
 
 
 @con_entorno
+def pruebas_olvidar_categoria(env: Entorno):
+    poblar_gatos(env, n_gatos=2)
+    for nombre in ("alfa", "beta", "gamma", "delta", "epsilon"):
+        rag.recordar_dato("regla", f"regla de prueba {nombre} sobre cafe")
+    rag.recordar_dato("preferencia", "me gusta el te verde")
+    for i, t in enumerate(("Vives en Valparaiso", "Trabajas de noche", "Estudias ingenieria", "Corres los domingos",
+                           "Cocinas pasta con frecuencia", "Tocas la guitarra", "Odias el invierno", "Naciste en marzo",
+                           "Manejas una bicicleta azul", "Lees novelas historicas")):
+        rag.indexar_hecho(t, "semantica", 1.0 + i * 0.01)
+    llamadas = _contar_aplicar_olvidos(env)
+    with Dialogo() as d:
+        c = d.c
+        r = c.olvidar_hecho("todas las reglas")
+        pend = c._olvido_pendiente or {}
+        n_reglas = len([x for x in pend.get("elementos", []) if x[0] == "regla"])
+        prueba("Q-cat-01 «todas las reglas»: UNA confirmación que dice 5 y lee solo 3; nada se borra aún",
+               "5 cosas" in r and r.count("Di sí o no") == 1 and r.count(";") == 2 and n_reglas == 5
+               and len(pend["elementos"]) == 5 and len(rag.cargar_perfil()["reglas_permanentes"]) == 5, r[:110])
+        r = c._enrutar_dialogo_memoria("sí")
+        perfil = rag.cargar_perfil()
+        prueba("Q-cat-02 «sí» borra las 5 reglas con UNA pasada y deja la preferencia",
+               "5 cosas" in r and len(llamadas) == 1 and not perfil["reglas_permanentes"] and perfil["preferencias"]["personales"], r)
+        r = c.olvidar_hecho("todas las reglas")
+        prueba("Q-cat-03 sin reglas: lo dice y no deja nada pendiente", r.startswith("No tengo ninguna regla") and c._olvido_pendiente is None, r)
+        r = c.olvidar_hecho("elimina todos los datos")
+        pend = c._olvido_pendiente or {}
+        prueba("Q-cat-04 «todos los datos» incluye TODOS los hechos (más de los 8 que se dicen al listar): los cuenta",
+               len(pend.get("elementos", [])) >= 12 and all(x[0] == "hecho" for x in pend["elementos"])
+               and f"{len(pend['elementos'])} cosas" in r, r[:80])
+        c._olvido_pendiente = None
+        r = c.olvidar_hecho("todas mis preferencias")
+        prueba("Q-cat-05 una sola preferencia: confirmación simple (no dice «cosas»)",
+               "olvide esto" in r and c._olvido_pendiente["tipo"] == "preferencia", r)
+        c._olvido_pendiente = None
+        rag.recordar_dato("regla", "avisame cuando mis gatos tengan hambre")
+        rag.recordar_dato("regla", "habla de cafe con entusiasmo")
+        r = c.olvidar_hecho("todas las reglas de mis gatos")
+        prueba("Q-cat-06 «todas las reglas de mis gatos» lleva tema: NO es la categoría completa",
+               "gatos" in r.lower() and "cafe" not in r.lower(), r[:100])
+        c._olvido_pendiente = None
+        c.olvidar_hecho("todas las reglas")
+        r = c._enrutar_dialogo_memoria("no")
+        prueba("Q-cat-07 «no» no borra ninguna regla", r == "De acuerdo, no los olvido." and len(rag.cargar_perfil()["reglas_permanentes"]) == 2, r)
+
+
+@con_entorno
 def pruebas_olvidar_tope_y_evidencia(env: Entorno):
     env._poner(rag, "_calcular_embedding", embedding_falso)
     rag._inicializar_almacen()
@@ -1186,7 +1232,7 @@ def pruebas_transversal(env: Entorno):
 def main():
     for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona,
               pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente,
-              pruebas_olvidar_varios, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
+              pruebas_olvidar_varios, pruebas_olvidar_categoria, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
               pruebas_corregir_dato, pruebas_corregir_tipos, pruebas_corregir_desambiguar,
               pruebas_corregir_referente_y_registro, pruebas_reglas_limpias, pruebas_reglas_ampliar_y_tope, pruebas_deshacer,
               pruebas_sin_el_usuario, pruebas_modo_memoria_clasificador, pruebas_modo_memoria_herramientas,

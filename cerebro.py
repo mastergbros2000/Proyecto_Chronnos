@@ -740,14 +740,39 @@ def _pedir_confirmacion_olvido(elegidos: list) -> str:
             f"¿Quieres que las olvide todas? Di sí o no.")
 
 _PALABRAS_TODO = frozenset({"todo", "todos", "todas", "toda"})
+_RE_TODOS_CATEGORIA = re.compile(r"\b(?:todos|todas|toda|todo)\s+(?:(?:los|las|mis|tus|sus)\s+)?(regla|preferencia|dato|hecho)s?\b")
+_RELLENO_TODOS_CATEGORIA = frozenset({"los", "las", "mis", "tus", "el", "la", "de", "que", "me", "te", "por", "favor", "quiero",
+                                      "puedes", "podrias", "necesito", "quisiera", "ahora", "chronnos", "oye", "gracias", "y"})
+_NOMBRE_CATEGORIA = {"regla": ("reglas", "regla"), "preferencia": ("preferencias", "preferencia"), "hecho": ("datos", "dato")}
+
+def _resolver_todos_de_categoria(referencia: str) -> tuple[list, str] | None:
+    """«olvida todas las reglas / preferencias / datos»: los candidatos son TODOS los de esa categoría (sin tope: la única
+    confirmación dice cuántos son y lee solo los 3 primeros). None si la frase no es de ese tipo (p. ej. «todas las reglas
+    de mis gatos» lleva un tema y sigue el camino normal)."""
+    frase = " ".join(_palabras_normalizadas(_limpiar_frase_usuario(referencia)))
+    m = _RE_TODOS_CATEGORIA.search(frase)
+    if not m:
+        return None
+    resto = (frase[:m.start()] + " " + frase[m.end():]).split()
+    if any(p not in _PALABRAS_DE_ORDEN_OLVIDO and p not in _RELLENO_TODOS_CATEGORIA and p not in _PALABRAS_TODO for p in resto):
+        return None
+    tipo = {"dato": "hecho"}.get(m.group(1), m.group(1))
+    elementos = [x for x in _candidatos_memoria(_rag_listar_memoria(limite_hechos=100000)) if x[0] == tipo]
+    if not elementos:
+        return [], f"No tengo {'ninguna ' + tipo if tipo != 'hecho' else 'ningún dato'} guardad{'o' if tipo == 'hecho' else 'a'}."
+    return elementos, ""
 
 def _resolver_multiples(referencia: str) -> tuple[list, str]:
     """«olvida todo lo de mis gatos»: TODOS los elementos (de cualquier tipo) cuyo texto contiene el tema (por raíces,
     no por subcadena: «gato» no coincide con «gatillo»). Devuelve (elementos, mensaje si no se puede). Nunca borra
     «todo»: sin un tema pide uno; con más de MAX_OLVIDO_MULTIPLE coincidencias pide afinar."""
+    todos_categoria = _resolver_todos_de_categoria(referencia)
+    if todos_categoria is not None:
+        return todos_categoria
     datos = _rag_listar_memoria()
     util = " ".join(p for p in _palabras_normalizadas(referencia)
-                    if p not in _PALABRAS_DE_ORDEN_OLVIDO and p not in _PALABRAS_TODO)
+                    if p not in _PALABRAS_DE_ORDEN_OLVIDO and p not in _PALABRAS_TODO
+                    and p not in ("reglas", "preferencias", "datos", "hechos"))
     if not any(len(p) >= 4 for p in util.split()):
         return [], "¿Todo sobre qué? Dime el tema, por ejemplo: olvida todo lo de mis gatos."
     candidatos = _candidatos_memoria(datos)
