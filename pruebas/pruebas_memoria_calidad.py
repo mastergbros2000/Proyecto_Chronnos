@@ -300,11 +300,15 @@ class Dialogo:
         self.c._reloj_olvido, self.c._olvido_pendiente, self.c._olvido_autorizado_ts = self.reloj, None, 0.0
         self.c._dialogo_eleccion, self.c._ultimo_referente, self.c._turno_usuario_n = None, None, 0
         memoria_nueva.memoria_activa.limpiar_buffer()
+        # Determinismo: sin consultar las ventanas reales del escritorio (un VS Code con «memoria» en el título cambiaba el resultado).
+        self._ventanas_orig = self.c._obtener_resumen_ventanas
+        self.c._obtener_resumen_ventanas = lambda: "Ventanas abiertas: Bloc de notas"
         return self
 
     def __exit__(self, *exc):
         for k, v in self.antes.items():
             setattr(self.c, k, v)
+        self.c._obtener_resumen_ventanas = self._ventanas_orig
         memoria_nueva.memoria_activa.limpiar_buffer()
 
     def decir(self, frase: str) -> None:
