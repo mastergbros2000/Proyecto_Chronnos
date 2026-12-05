@@ -494,15 +494,27 @@ _SI_OLVIDO = {"si", "claro", "confirmo", "dale", "hazlo", "olvidalo", "olvidala"
 MSG_NO_ESCUCHE = "No te escuché. ¿Sí o no?"
 _NO_OLVIDO = {"no", "cancela", "cancelar", "cancelalo", "dejalo", "dejala", "espera", "nunca", "nada"}
 
+# Lista CERRADA: la confirmación solo vale si TODAS las palabras son afirmativos (o cortesía). Un verbo contrario («guárdalos»,
+# típico de «bórralos» mal oído por el STT) nunca confirma un borrado: se vuelve a preguntar.
+_RELLENO_SI = {"por", "favor", "supuesto", "gracias"}
+_CONTRARIO_OLVIDO = {"guarda", "guardalo", "guardalos", "guardala", "guardalas", "guardar", "conserva", "conservalo", "conservalos",
+                     "conservala", "conservalas", "manten", "mantenlo", "mantenlos", "mantenla", "mantenlas", "mantener"}
+MSG_SEGURO_BORRAR = "¿Seguro que quieres borrarlo? Di sí o no."
+
 def _clasificar_si_no(texto: str) -> str | None:
-    """'si' | 'no' | None (otra cosa). Frase corta (≤5 palabras sin la palabra de activación). Ante cualquier señal de
-    negación gana el 'no': ante la duda NUNCA se borra."""
+    """'si' | 'no' | 'contrario' | None (otra cosa). Frase corta (≤5 palabras sin la palabra de activación). Ante cualquier
+    señal de negación gana el 'no'; un verbo contrario (guarda, conserva, mantén) da 'contrario'; 'si' solo si TODAS las
+    palabras están en la lista cerrada (repeticiones como «sí sí» incluidas): ante la duda NUNCA se borra."""
     palabras = _palabras_normalizadas(_limpiar_frase_usuario(texto))
+    if not palabras:   # «ok» / «vale» solos: la limpieza los toma por relleno inicial; aquí SON la respuesta
+        palabras = [p for p in _palabras_normalizadas(texto) if p not in _VARIANTES_ACTIVACION]
     if not palabras or len(palabras) > 5:
         return None
     if any(p in _NO_OLVIDO for p in palabras) or "mejor no" in " ".join(palabras):
         return "no"
-    if any(p in _SI_OLVIDO for p in palabras) or " ".join(palabras) in ("por supuesto", "si por favor"):
+    if any(p in _CONTRARIO_OLVIDO for p in palabras):
+        return "contrario"
+    if all(p in _SI_OLVIDO or p in _RELLENO_SI for p in palabras) and any(p in _SI_OLVIDO for p in palabras):
         return "si"
     return None
 
@@ -559,6 +571,8 @@ def _enrutar_confirmacion_olvido(comando: str) -> str | None:
     if decision == "no":
         _olvido_pendiente = None
         return "De acuerdo, no los olvido." if pendiente.get("elementos") else "De acuerdo, no lo olvido."
+    if decision == "contrario":   # «sí guárdalos»: no se borra; el pendiente sigue vivo
+        return MSG_SEGURO_BORRAR
     if len(_palabras_normalizadas(_limpiar_frase_usuario(comando))) <= 2 and not pendiente.get("reintento"):
         # Frase de 1-2 palabras que no es sí ni no (típico del reconocimiento de voz mal oído): se repregunta UNA vez, con el
         # mismo pendiente y su TTL original. Una frase larga es otra orden: cancela y sigue su camino.

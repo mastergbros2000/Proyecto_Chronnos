@@ -604,6 +604,44 @@ def pruebas_olvidar_categoria(env: Entorno):
                or all("gatos" in x[2].lower() for x in c._olvido_pendiente["elementos"]), r[:80])
 
 
+        # Q-conf-*: confirmación de lista cerrada
+        def _pend():
+            c._olvido_pendiente = None
+            rag.recordar_dato("regla", "regla temporal para confirmar")
+            c.olvidar_hecho("la regla temporal para confirmar")
+            return c._olvido_pendiente is not None
+        malos = []
+        for f in ("Sí guárdalos", "sí guárdalo", "sí conserva eso", "sí mantenlo", "guárdalos"):
+            if not _pend():
+                malos.append("sin pendiente"); break
+            r = c._enrutar_dialogo_memoria(f)
+            if r != "¿Seguro que quieres borrarlo? Di sí o no." or c._olvido_pendiente is None:
+                malos.append(f)
+        prueba("Q-conf-01 un verbo contrario (guarda, conserva, mantén) no confirma: repregunta y el pendiente sigue", not malos, str(malos))
+        r = c._enrutar_dialogo_memoria("sí")
+        prueba("Q-conf-02 tras la repregunta, «sí» sí borra", r.startswith("Listo"), r)
+        malos = []
+        for f in ("sí", "si", "ok", "dale", "claro", "confirmo", "adelante", "hazlo", "elimínalo", "elimínalos", "olvídalo", "olvídalos",
+                  "bórralo", "bórralos", "Sí sí bórralos", "sí sí", "ok ok dale", "Chronnos, sí, por favor"):
+            if not _pend():
+                malos.append("sin pendiente"); break
+            r = c._enrutar_dialogo_memoria(f)
+            if not r.startswith("Listo"):
+                malos.append(f)
+        prueba("Q-conf-03 toda la lista cerrada y sus repeticiones confirman", not malos, str(malos))
+        _pend()
+        r = c._enrutar_dialogo_memoria("sí no")
+        prueba("Q-conf-04 «sí no» cancela", r.startswith("De acuerdo") and c._olvido_pendiente is None, r)
+        _pend()
+        r = c._enrutar_dialogo_memoria("sí bueno quizá")
+        prueba("Q-conf-05 palabra fuera de la lista («sí bueno quizá») no confirma", not r or not r.startswith("Listo"), str(r))
+        _pend()
+        r1 = c._enrutar_dialogo_memoria("mmm")
+        r2 = c._enrutar_dialogo_memoria("eh")
+        prueba("Q-conf-06 frase corta ininteligible: «No te escuché. ¿Sí o no?» una sola vez; la segunda cancela",
+               r1 == "No te escuché. ¿Sí o no?" and r2 is None and c._olvido_pendiente is None, f"{r1} / {r2}")
+        c._olvido_pendiente = None
+
 MSG_TEMA = "¿Sobre qué tema quieres que olvide?"
 REGLAS_DISTINTAS = ("saluda siempre con entusiasmo", "responde las cuentas en euros", "evita mencionar la politica",
                     "resume los correos largos", "habla despacio por las noches")
