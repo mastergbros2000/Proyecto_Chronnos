@@ -570,6 +570,51 @@ def pruebas_olvidar_categoria(env: Entorno):
         prueba("Q-cat-07 «no» no borra ninguna regla", r == "De acuerdo, no los olvido." and len(rag.cargar_perfil()["reglas_permanentes"]) == 2, r)
 
 
+REGLAS_DISTINTAS = ("saluda siempre con entusiasmo", "responde las cuentas en euros", "evita mencionar la politica",
+                    "resume los correos largos", "habla despacio por las noches")
+
+
+def _poblar_reglas(n: int = 5) -> list[str]:
+    for t in REGLAS_DISTINTAS[:n]:
+        rag.recordar_dato("regla", t)
+    return [r["texto"] for r in rag.cargar_perfil()["reglas_permanentes"]]
+
+
+@con_entorno
+def pruebas_olvidar_lista_numeros(env: Entorno):
+    poblar_gatos(env, n_gatos=2)
+    textos = _poblar_reglas(5)
+    llamadas = _contar_aplicar_olvidos(env)
+    with Dialogo() as d:
+        c = d.c
+        for frase in ("la regla uno, dos y tres", "reglas 1, 2, 3", "regla 1 2 3", "elimina las reglas uno, dos y tres"):
+            r = c.olvidar_hecho(frase)
+            pend = c._olvido_pendiente or {}
+            ok = [x[2] for x in pend.get("elementos", [])] == textos[:3] and "3 cosas" in r and r.count("Di sí o no") == 1
+            prueba(f"Q-lis-01 «{frase}»: UNA confirmación con las 3 reglas, sin borrar", ok and len(rag.cargar_perfil()["reglas_permanentes"]) == 5, r[:70])
+        r = c.olvidar_hecho("las reglas 1 y 3")
+        prueba("Q-lis-02 «las reglas 1 y 3»: 2 cosas", "2 cosas" in r and [x[2] for x in c._olvido_pendiente["elementos"]] == [textos[0], textos[2]], r[:70])
+        r = c.olvidar_hecho("regla 2, 2 y 3")
+        prueba("Q-lis-03 un número repetido cuenta una vez", len(c._olvido_pendiente["elementos"]) == 2, r[:70])
+        r = c.olvidar_hecho("regla 1, 2 y 9")
+        prueba("Q-lis-04 un número que no existe: no resuelve ninguno, no deja nada pendiente y lo dice",
+               "No tengo regla número 9" in r and "No borro nada" in r and c._olvido_pendiente is None and c._dialogo_eleccion is None, r)
+        r = c.olvidar_hecho("regla 2")
+        prueba("Q-lis-05 un solo número sigue como antes (confirmación simple)", "olvide esto" in r and c._olvido_pendiente["texto"] == textos[1], r)
+        d.decir("elimina la regla uno, dos y tres")
+        r = c.olvidar_hecho("regla 1")   # el modelo solo pasó el primero
+        prueba("Q-lis-06 si el modelo pasa solo «regla 1», la frase real del usuario aporta la lista completa",
+               "3 cosas" in r and len(c._olvido_pendiente["elementos"]) == 3, r[:70])
+        r = c._enrutar_dialogo_memoria("sí")
+        resto = [x["texto"] for x in rag.cargar_perfil()["reglas_permanentes"]]
+        prueba("Q-lis-07 «sí» borra las 3 con UNA pasada; las reglas 4 y 5 siguen",
+               "3 cosas" in r and len(llamadas) == 1 and resto == textos[3:], f"{r} / {len(llamadas)} / {resto}")
+        c._frase_usuario_actual = ""
+        d.decir("hola")
+        r = c.olvidar_hecho("preferencia 1, 2")
+        prueba("Q-lis-08 sin preferencias guardadas: no inventa nada", "No tengo preferencia número 1" in r and c._olvido_pendiente is None, r)
+
+
 @con_entorno
 def pruebas_olvidar_tope_y_evidencia(env: Entorno):
     env._poner(rag, "_calcular_embedding", embedding_falso)
@@ -1232,7 +1277,8 @@ def pruebas_transversal(env: Entorno):
 def main():
     for f in (pruebas_buffer, pruebas_verificar_contenido, pruebas_segunda_persona,
               pruebas_dialogo_eleccion, pruebas_dialogo_muchos_candidatos, pruebas_referente,
-              pruebas_olvidar_varios, pruebas_olvidar_categoria, pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
+              pruebas_olvidar_varios, pruebas_olvidar_categoria, pruebas_olvidar_lista_numeros,
+              pruebas_olvidar_tope_y_evidencia, pruebas_olvidar_desde_eleccion,
               pruebas_corregir_dato, pruebas_corregir_tipos, pruebas_corregir_desambiguar,
               pruebas_corregir_referente_y_registro, pruebas_reglas_limpias, pruebas_reglas_ampliar_y_tope, pruebas_deshacer,
               pruebas_sin_el_usuario, pruebas_modo_memoria_clasificador, pruebas_modo_memoria_herramientas,

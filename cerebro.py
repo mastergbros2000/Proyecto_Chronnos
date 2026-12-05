@@ -972,13 +972,41 @@ def _enrutar_deshacer(comando: str) -> str | None:
     _fijar_referente([(accion["tipo"], accion["id"], accion["anterior"])])
     return f"Listo, volví a dejar: {_resumen_hablado(accion['tipo'], accion['anterior'], 25)}."
 
+_NUM_TOKEN = r"(?:\d+|" + "|".join(sorted(_NUMEROS_PALABRA, key=len, reverse=True)) + r")"
+_RE_LISTA_NUMEROS = re.compile(r"\b(regla|preferencia|dato|hecho)s?\s+(?:numeros?\s+)?(" + _NUM_TOKEN + r"(?:(?:\s*,\s*|\s+y\s+|\s+e\s+|\s+)"
+                               + _NUM_TOKEN + r")+)\b")
+
+def _resolver_lista_numeros(referencia: str) -> tuple[list, str] | None:
+    """«la regla uno, dos y tres» / «reglas 1, 2, 3»: TODOS los números se resuelven contra UNA sola lectura de la memoria
+    (la misma numeración que oyó el usuario), antes de borrar nada: borrar la 1 no renumera la 2 ni la 3. None si la frase
+    no es una lista de >= 2 números; si algún número no existe, no se resuelve ninguno (mensaje)."""
+    m = _RE_LISTA_NUMEROS.search(_sin_tildes((referencia or "").lower()))
+    if not m:
+        return None
+    numeros = list(dict.fromkeys(int(t) if t.isdigit() else _NUMEROS_PALABRA[t] for t in re.findall(_NUM_TOKEN, m.group(2))))
+    if len(numeros) < 2:
+        return None
+    tipo = {"dato": "hecho"}.get(m.group(1), m.group(1))
+    lista = [x for x in _candidatos_memoria(_rag_listar_memoria()) if x[0] == tipo]   # una sola lista, fija, para todos
+    nombre = "dato" if tipo == "hecho" else tipo
+    fuera = [n for n in numeros if not 1 <= n <= len(lista)]
+    if fuera:
+        return [], f"No tengo {nombre} número {fuera[0]}; tengo {len(lista)}. No borro nada."
+    return [lista[n - 1] for n in numeros], ""
+
 def olvidar_hecho(referencia: str) -> str:
     """Pide olvidar algo de la memoria de Chronnos. 'referencia': lo que el usuario quiere que olvides, con sus palabras o por su número en la lista ('regla 2', 'dato 3', 'mi nombre'). NO borra nada por sí sola: el sistema le pregunta al usuario si lo confirma y solo su respuesta lo borra."""
     global _olvido_pendiente, _dialogo_eleccion
     ref = (referencia or "").strip() or _limpiar_frase_usuario(_frase_usuario_actual)
     try:
         multiple = bool(_PALABRAS_TODO & set(_palabras_normalizadas(ref)))
-        if multiple:
+        lista = _resolver_lista_numeros(ref)
+        if lista is None and _RE_REFERENCIA_NUMERO.search(_sin_tildes(ref.lower())):
+            lista = _resolver_lista_numeros(_limpiar_frase_usuario(_frase_usuario_actual))   # el modelo pasó solo el primero
+        if lista is not None:
+            candidatos, mensaje = lista
+            claro = len(candidatos) >= 1
+        elif multiple:
             candidatos, mensaje = _resolver_multiples(ref)
             claro = len(candidatos) >= 1   # una sola confirmación, diga cuántas son
         else:
