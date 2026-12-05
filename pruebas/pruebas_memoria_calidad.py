@@ -517,7 +517,14 @@ def pruebas_olvidar_varios(env: Entorno):
         prueba("Q-var-07 el modelo no puede confirmar: sin la frase del usuario no se borra nada",
                r.startswith("No borré nada") and rag.cargar_perfil()["reglas_permanentes"], r)
         r = c.olvidar_hecho("todo")
-        prueba("Q-var-08 «olvida todo» sin tema NO borra «todo»: pide el tema", r.startswith("¿Todo sobre qué?") and c._olvido_pendiente is None, r)
+        prueba("Q-var-08 «olvida todo» sin tema NO borra «todo»: pide el tema", r == "¿Sobre qué tema quieres que olvide?" and c._olvido_pendiente is None, r)
+        # Frases cortadas por el micrófono: solo relleno -> pregunta el tema, no busca ni deja nada pendiente
+        for frase in ("elimina toda la información que tiene sobre", "olvida todo lo que sabes de", "borra la información"):
+            r = c.olvidar_hecho(frase)
+            prueba(f"Q-var-10 «{frase}» sin tema: pregunta el tema y no busca",
+                   r == "¿Sobre qué tema quieres que olvide?" and c._olvido_pendiente is None and c._dialogo_eleccion is None, r)
+        r = c.olvidar_hecho("toda la información que tienes sobre mis tortugas")
+        prueba("Q-var-11 con tema real tras quitar relleno sí busca (y no lo encuentra)", r.startswith("No encontré"), r)
         r = c.olvidar_hecho("todo lo de mis tortugas")
         prueba("Q-var-09 un tema que no está en la memoria: lo dice y no deja nada pendiente",
                r.startswith("No encontré nada") and c._olvido_pendiente is None, r)

@@ -649,6 +649,10 @@ def _resolver_candidatos_puntuado(referencia: str) -> tuple[list, bool, str, flo
         if len(referente) == 1:
             return referente, True, "", 1.0
         return [], False, "¿A cuál te refieres? Dime el número o con tus palabras.", 0.0
+    util_tema = " ".join(_tema_util_olvido(util.split()))
+    if not util_tema:
+        return [], False, MSG_PEDIR_TEMA_OLVIDO, 0.0   # solo relleno: no se busca nada
+    util = util_tema
     candidatos = _candidatos_memoria(datos)
     ids_hechos = {x[1] for x in candidatos if x[0] == "hecho"}
     candidatos += [("hecho", h["id"], h["contenido"]) for h in buscar_hechos_por_texto(util) if h["id"] not in ids_hechos]
@@ -740,6 +744,20 @@ def _pedir_confirmacion_olvido(elegidos: list) -> str:
             f"¿Quieres que las olvide todas? Di sí o no.")
 
 _PALABRAS_TODO = frozenset({"todo", "todos", "todas", "toda"})
+# Palabras que no son un tema («elimina toda la información que tiene sobre» cortada por el micrófono): se ignoran al
+# buscar qué olvidar; si no queda nada, se pregunta el tema en vez de buscar coincidencias con relleno.
+_PALABRAS_GENERICAS_TEMA = frozenset({
+    "informacion", "info", "sobre", "acerca", "sabes", "sabe", "sabias", "tiene", "tienes", "tengo", "guardas", "guardado",
+    "mi", "mis", "ti", "tu", "tus", "me", "te", "se", "datos", "dato", "cosas", "cosa", "todo", "toda", "todos", "todas",
+    "lo", "la", "los", "las", "el", "un", "una", "que", "de", "del", "en", "con", "y", "a", "al", "por", "favor",
+    "recuerdas", "recuerdo", "algo", "nada", "eso", "esto"}) | _PALABRAS_TODO
+MSG_PEDIR_TEMA_OLVIDO = "¿Sobre qué tema quieres que olvide?"
+
+def _tema_util_olvido(palabras) -> list[str]:
+    """Palabras que quedan tras quitar órdenes de olvidar y palabras genéricas; vacío = no hay tema."""
+    return [p for p in palabras if p not in _PALABRAS_DE_ORDEN_OLVIDO and p not in _PALABRAS_GENERICAS_TEMA
+            and p not in ("reglas", "preferencias", "datos", "hechos")]
+
 _RE_TODOS_CATEGORIA = re.compile(r"\b(?:todos|todas|toda|todo)\s+(?:(?:los|las|mis|tus|sus)\s+)?(regla|preferencia|dato|hecho)s?\b")
 _RELLENO_TODOS_CATEGORIA = frozenset({"los", "las", "mis", "tus", "el", "la", "de", "que", "me", "te", "por", "favor", "quiero",
                                       "puedes", "podrias", "necesito", "quisiera", "ahora", "chronnos", "oye", "gracias", "y"})
@@ -770,11 +788,9 @@ def _resolver_multiples(referencia: str) -> tuple[list, str]:
     if todos_categoria is not None:
         return todos_categoria
     datos = _rag_listar_memoria()
-    util = " ".join(p for p in _palabras_normalizadas(referencia)
-                    if p not in _PALABRAS_DE_ORDEN_OLVIDO and p not in _PALABRAS_TODO
-                    and p not in ("reglas", "preferencias", "datos", "hechos"))
+    util = " ".join(_tema_util_olvido(_palabras_normalizadas(referencia)))
     if not any(len(p) >= 4 for p in util.split()):
-        return [], "¿Todo sobre qué? Dime el tema, por ejemplo: olvida todo lo de mis gatos."
+        return [], MSG_PEDIR_TEMA_OLVIDO
     candidatos = _candidatos_memoria(datos)
     ids_hechos = {x[1] for x in candidatos if x[0] == "hecho"}
     candidatos += [("hecho", h["id"], h["contenido"]) for h in buscar_hechos_por_texto(util, limite=20) if h["id"] not in ids_hechos]
